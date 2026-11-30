@@ -513,7 +513,7 @@ class InstrumentManager:
 
     @property
     def control_ready(self) -> bool:
-        """所有参与控制的仪表均已连接且读数新鲜时为真。"""
+        """所有参与控制的仪表均已连接且主控读数有效、新鲜时为真。"""
 
         return self.control_block_reason() is None
 
@@ -537,6 +537,9 @@ class InstrumentManager:
                 return f"{config.display_name} has no connected reading"
             if snapshot.activity is InstrumentActivity.FAULT:
                 return snapshot.message
+            for panel in self._controller_panels(config):
+                if panel.role != "none" and snapshot.controls[panel.id].current is None:
+                    return f"{panel.display_name} has no current reading"
             if now - snapshot.timestamp > config.stale_after_seconds:
                 return f"{config.display_name} reading is stale"
         return None
