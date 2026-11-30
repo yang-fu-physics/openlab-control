@@ -535,6 +535,8 @@ class InstrumentManager:
             snapshot = self.latest.get(config.id)
             if snapshot is None or not snapshot.connected:
                 return f"{config.display_name} has no connected reading"
+            if snapshot.activity is InstrumentActivity.FAULT:
+                return snapshot.message
             if now - snapshot.timestamp > config.stale_after_seconds:
                 return f"{config.display_name} reading is stale"
         return None
@@ -585,13 +587,13 @@ class InstrumentManager:
         for control_state in snapshot.controls.values():
             control_state.activity = (
                 InstrumentActivity.FAULT
-                if state is InstrumentConnectionState.FAULTED
+                if state in {InstrumentConnectionState.FAULTED, InstrumentConnectionState.CONNECTED}
                 else InstrumentActivity.DISCONNECTED
             )
             control_state.stability = StabilityState.STALE
         snapshot.activity = (
             InstrumentActivity.FAULT
-            if state is InstrumentConnectionState.FAULTED
+            if state in {InstrumentConnectionState.FAULTED, InstrumentConnectionState.CONNECTED}
             else InstrumentActivity.DISCONNECTED
         )
         snapshot.stability = StabilityState.STALE
@@ -603,12 +605,20 @@ class InstrumentManager:
     def _recoverable_read_error(exc: InstrumentError) -> bool:
         """判断读失败能否尝试重连；非法数据本身不能靠重连掩盖。"""
 
-        return not isinstance(exc, SafetyViolation) and exc.code not in {
-            "INVALID_INSTRUMENT_SNAPSHOT",
-            "NONFINITE_INSTRUMENT_READING",
-            "INSTRUMENT_KIND_MISMATCH",
-            "UNKNOWN_INSTRUMENT",
-            "INSTRUMENT_IO_TIMEOUT_TOO_HIGH",
+        return not isinstance(exc, SafetyViolation) and exc.code in {
+            "INSTRUMENT_OPERATION_TIMEOUT",
+            "INSTRUMENT_WORKER_DISCONNECTED",
+            "INSTRUMENT_WORKER_EXITED",
+            "INSTRUMENT_WORKER_NOT_RUNNING",
+            "INSTRUMENT_REPORTED_DISCONNECTED",
+            "NOT_CONNECTED",
+            "LINK_LOST",
+            "CRYOCON_NOT_CONNECTED",
+            "CRYOCON_COMMUNICATION_FAILED",
+            "LAKESHORE340_IO_ERROR",
+            "ZLAN_NOT_CONNECTED",
+            "ZLAN_CONNECT_FAILED",
+            "ZLAN_STATUS_READ_FAILED",
         }
 
     @staticmethod
@@ -808,12 +818,11 @@ class InstrumentManager:
                     last_error = exc
                     await candidate.force_stop(0.25)  # type: ignore[attr-defined]
                     self._recovery_clients.pop(instrument_id, None)
-                    if (
-                        isinstance(exc, InstrumentError)
-                        and exc.code
-                        == "INSTRUMENT_STATE_MISMATCH_AFTER_RECONNECT"
+                    if not isinstance(exc, TimeoutError) and (
+                        not isinstance(exc, InstrumentError)
+                        or not self._recoverable_read_error(exc)
                     ):
-                        failure_code = exc.code
+                        failure_code = getattr(exc, "code", "CONNECT_FAILED")
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -822,7 +831,7 @@ class InstrumentManager:
             if self._generation[instrument_id] != generation or self._shutting_down:
                 return
             self._connection_states[instrument_id] = InstrumentConnectionState.FAULTED
-            if failure_code == "INSTRUMENT_STATE_MISMATCH_AFTER_RECONNECT":
+            if failure_code != "INSTRUMENT_RECONNECT_FAILED":
                 message = str(last_error)
             else:
                 message = (
@@ -1013,7 +1022,7 @@ class InstrumentManager:
             except InstrumentError as exc:
                 if exc.code == "INVALID_EVENT_RESPONSES":
                     raise
-                if self.isolate_processes and exc.code != "INSTRUMENT_IO_TIMEOUT_TOO_HIGH":
+                if self.isolate_processes and self._recoverable_read_error(exc):
                     self._begin_recovery(instrument_id, exc)
                     return
                 self._connection_states[instrument_id] = (
@@ -1297,15 +1306,14 @@ class InstrumentManager:
                 self.events.report(severity, instrument_id, code, str(result), context)
                 if (
                     not isinstance(result, InstrumentWarning)
-                    and isinstance(result, InstrumentError)
-                    and not self._recoverable_read_error(result)
-                ):
-                    self._connection_states[instrument_id] = (
-                        InstrumentConnectionState.FAULTED
+                    and (
+                        not isinstance(result, InstrumentError)
+                        or not self._recoverable_read_error(result)
                     )
+                ):
                     self._mark_snapshot_unavailable(
                         instrument_id,
-                        InstrumentConnectionState.FAULTED,
+                        InstrumentConnectionState.CONNECTED,
                         str(result),
                     )
             else:

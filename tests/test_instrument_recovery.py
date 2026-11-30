@@ -15,6 +15,7 @@ from labcontrol.instruments.base import InstrumentError  # noqa: E402
 from labcontrol.instruments.manifest import discover_system_instruments  # noqa: E402
 from labcontrol.events import EventManager  # noqa: E402
 from labcontrol.models import (  # noqa: E402
+    InstrumentActivity,
     InstrumentConnectionState,
     Severity,
 )
@@ -122,6 +123,125 @@ def _source(
 
 
 class InstrumentRecoveryTests(unittest.TestCase):
+    def test_only_communication_error_codes_are_recoverable(self) -> None:
+        for code in (
+            "INVALID_INSTRUMENT_READING", "CRYOCON_INVALID_READBACK",
+            "CRYOCON_CONFIGURATION_FAULT", "LAKESHORE340_INVALID_RESPONSE",
+            "ZLAN_INVALID_RESPONSE", "UNHANDLED_INSTRUMENT_EXCEPTION",
+            "INSTRUMENT_WORKER_START_FAILED", "INSTRUMENT_IPC_INVALID_MESSAGE",
+            "SOME_NEW_DRIVER_ERROR",
+        ):
+            with self.subTest(code=code):
+                self.assertFalse(InstrumentManager._recoverable_read_error(InstrumentError("error", code)))
+        for code in (
+            "CRYOCON_COMMUNICATION_FAILED", "CRYOCON_NOT_CONNECTED",
+            "LAKESHORE340_IO_ERROR", "ZLAN_STATUS_READ_FAILED",
+            "INSTRUMENT_OPERATION_TIMEOUT", "INSTRUMENT_WORKER_DISCONNECTED",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(InstrumentManager._recoverable_read_error(InstrumentError("error", code)))
+
+    def test_invalid_readback_keeps_worker_and_resumes_polling_on_same_connection(self) -> None:
+        async def scenario(root: Path) -> None:
+            failure = root / "failure.flag"
+            source = _source(failure_file=failure).replace(
+                "raise InstrumentError('temporary link failure', 'LINK_LOST')",
+                "raise InstrumentError('invalid readback', FAILURE.read_text(encoding='utf-8'))",
+            )
+            notices = []
+            events = EventManager()
+            events.subscribe(notices.append)
+            manager = self._manager(root, source, events)
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                original_pid = manager.instruments["temperature"].pid
+                for code in (
+                    "INVALID_INSTRUMENT_READING", "CRYOCON_INVALID_READBACK",
+                    "CRYOCON_CONFIGURATION_FAULT", "LAKESHORE340_INVALID_RESPONSE",
+                    "ZLAN_INVALID_RESPONSE", "UNHANDLED_INSTRUMENT_EXCEPTION",
+                ):
+                    for measurement in (False, True):
+                        failure.write_text(code, encoding="utf-8")
+                        if measurement:
+                            self.assertEqual(await manager.poll_measurement_all(), {})
+                        else:
+                            await manager.poll_all()
+                        self.assertEqual(manager.connection_state("temperature"), InstrumentConnectionState.CONNECTED)
+                        self.assertTrue(manager.latest["temperature"].connected)
+                        self.assertEqual(manager.latest["temperature"].activity, InstrumentActivity.FAULT)
+                        self.assertFalse(manager.control_ready)
+                        self.assertFalse(manager._recovery_tasks)
+                        self.assertEqual(manager.instruments["temperature"].pid, original_pid)
+                        self.assertIn(code, [notice.event.code for notice in notices])
+                        failure.unlink()
+                        recovered = await manager.poll_all()
+                        self.assertNotEqual(recovered["temperature"].activity, InstrumentActivity.FAULT)
+                        self.assertTrue(manager.control_ready)
+                self.assertNotIn("INSTRUMENT_RECONNECTING", [notice.event.code for notice in notices])
+            finally:
+                await manager.disconnect_all()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(scenario(Path(temporary)))
+
+    def test_connect_errors_are_reported_without_reconnect(self) -> None:
+        async def scenario(root: Path, code: str) -> None:
+            source = _source(failure_file=root / "unused.flag").replace(
+                "        self.connected = True\n",
+                f"        raise InstrumentError('invalid initial state', {code!r})\n",
+            )
+            notices = []
+            events = EventManager()
+            events.subscribe(notices.append)
+            manager = self._manager(root, source, events)
+            try:
+                await manager.connect_all()
+                self.assertFalse(manager._recovery_tasks)
+                self.assertEqual(manager.connection_state("temperature"), InstrumentConnectionState.FAULTED)
+                self.assertIn(code, [notice.event.code for notice in notices])
+                self.assertNotIn("INSTRUMENT_RECONNECTING", [notice.event.code for notice in notices])
+            finally:
+                await manager.disconnect_all()
+
+        for code in ("CRYOCON_INVALID_READBACK", "CRYOCON_IDENTITY_MISMATCH", "UNHANDLED_INSTRUMENT_EXCEPTION"):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as temporary:
+                asyncio.run(scenario(Path(temporary), code))
+
+    def test_reconnect_stops_on_invalid_readback_and_reports_original_error(self) -> None:
+        async def scenario(root: Path) -> None:
+            failure = root / "failure.flag"
+            attempts = root / "open-attempts.txt"
+            attempts.write_text("", encoding="utf-8")
+            source = _source(failure_file=failure).replace(
+                "raise InstrumentError('temporary link failure', 'LINK_LOST')",
+                "raise InstrumentError('invalid readback', FAILURE.read_text(encoding='utf-8'))",
+            ).replace(
+                "        self.connected = True\n",
+                f"        with Path({str(attempts)!r}).open('a', encoding='utf-8') as stream:\n"
+                "            stream.write('open\\n')\n"
+                "        self.connected = True\n",
+            )
+            notices = []
+            events = EventManager()
+            events.subscribe(notices.append)
+            manager = self._manager(root, source, events)
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                failure.write_text("LINK_LOST", encoding="utf-8")
+                await manager.poll_all()
+                failure.write_text("CRYOCON_INVALID_READBACK", encoding="utf-8")
+                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=2.0)
+                self.assertEqual(attempts.read_text(encoding="utf-8").splitlines(), ["open", "open"])
+                self.assertIn("CRYOCON_INVALID_READBACK", [notice.event.code for notice in notices])
+                self.assertNotIn("INSTRUMENT_RECONNECT_FAILED", [notice.event.code for notice in notices])
+            finally:
+                await manager.disconnect_all()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(scenario(Path(temporary)))
+
     def _manager(
         self,
         root: Path,
