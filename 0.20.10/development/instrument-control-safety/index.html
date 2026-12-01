@@ -2012,6 +2012,7 @@
 <h2 id="5">5. 断线重连与不可恢复故障<a class="headerlink" href="#5" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>普通读取断线</strong>：核心暂停依赖主温场的 SEQ 计时，按 <code>reconnect_interval_seconds</code>（默认 2 秒）自动重建子进程重连，最长持续 <code>reconnect_timeout_seconds</code>（默认 60 秒）；连回后会读回核对真实状态。</li>
+<li><strong>错误分类</strong>：只有明确的通信故障代码进入重连；非法回读、配置错误和未处理的驱动异常直接上报原错误。启动和重连过程中也遵循此规则，不能用反复连接掩盖错误。轮询中的数据或安全错误保留通信会话并标记读数故障，后续正常轮询解除故障。</li>
 <li><strong>立即停机（不重连）</strong>：型号不符、传感器故障报警、超出硬安全边界、写入结果不确定、以及驱动明确抛出 <code>SafetyViolation</code> 时，应立即中止，绝不反复重试。</li>
 </ul>
 <h2 id="6-warning-error">6. Warning 与 Error 的使用界限<a class="headerlink" href="#6-warning-error" title="Permanent link">&para;</a></h2>
