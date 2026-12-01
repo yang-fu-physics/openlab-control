@@ -335,10 +335,10 @@ class InstrumentWorkerTests(unittest.TestCase):
                 await manager.connect_all()
                 snapshots = await manager.poll_all()
 
-                self.assertFalse(snapshots[instrument.id].connected)
+                self.assertTrue(snapshots[instrument.id].connected)
                 self.assertEqual(
                     manager.connection_state(instrument.id).value,
-                    "faulted",
+                    "connected",
                 )
                 self.assertNotIn(instrument.id, manager._recovery_tasks)
                 await manager.disconnect_all()

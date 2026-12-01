@@ -231,6 +231,43 @@ class InstrumentRuntimeV4Tests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_missing_primary_reading_blocks_run_without_reconnecting(self) -> None:
+        class Client(_RecordingClient):
+            current = None
+
+            async def read_status(self):
+                reading = await super().read_status()
+                return dict(reading, value=self.current, ready=False, auxiliary={"heater": None})
+
+        async def scenario():
+            manager = InstrumentManager(_multi_panel_config(), EventManager(), isolate_processes=False)
+            client = Client()
+            manager.instruments["temperature"] = client
+            try:
+                await manager.connect_all()
+                snapshot = (await manager.poll_all())["temperature"]
+                self.assertTrue(snapshot.connected)
+                self.assertIsNone(snapshot.current)
+                self.assertFalse(snapshot.ready)
+                self.assertNotEqual(snapshot.activity, InstrumentActivity.FAULT)
+                self.assertFalse(manager.control_ready)
+                self.assertIsNotNone(manager.control_block_reason())
+                with self.assertRaises(InstrumentError) as caught:
+                    manager.ensure_run_ready()
+                self.assertEqual(caught.exception.code, "PRIMARY_INSTRUMENT_NOT_READY")
+                self.assertFalse(manager._recovery_tasks)
+
+                for current in (0.0, 300.0):
+                    client.current = current
+                    await manager.poll_all()
+                    self.assertTrue(manager.control_ready)
+                    manager.ensure_run_ready()
+                self.assertEqual(client.open_count, 1)
+            finally:
+                await manager.disconnect_all()
+
+        asyncio.run(scenario())
+
     def test_one_physical_instance_opens_once_and_routes_control_by_role(self) -> None:
         async def scenario() -> None:
             config = _multi_panel_config()

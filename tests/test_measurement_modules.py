@@ -1063,6 +1063,40 @@ class ModuleWorkerTimeoutTests(unittest.TestCase):
                 [child.name for child in multiprocessing.active_children()],
             )
 
+    def test_protocol_and_driver_errors_preserve_the_worker_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            descriptor = self._descriptor(root)
+            backend = root / "backend.py"
+            backend.write_text(
+                "from labcontrol.module_api import ModuleError\n"
+                + backend.read_text(encoding="utf-8").replace(
+                    "        time.sleep(float(settings.get('delay_seconds', 0.0)))",
+                    "        if settings.get('error') == 'protocol':\n"
+                    "            raise ModuleError('bad readback', 'INVALID_READBACK')\n"
+                    "        if settings.get('error') == 'driver':\n"
+                    "            raise ValueError('driver bug')",
+                ),
+                encoding="utf-8",
+            )
+            client = ModuleWorkerClient(descriptor)
+            try:
+                client.start(timeout_seconds=2.0)
+                process, connection = client._process, client._connection
+                for error, code in (
+                    ("protocol", "INVALID_READBACK"),
+                    ("driver", "UNHANDLED_MODULE_EXCEPTION"),
+                ):
+                    with self.subTest(error=error), self.assertRaises(WorkerRequestError) as caught:
+                        client.request("configure", {"settings": {"error": error}}, timeout_seconds=1.0)
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertIs(client._process, process)
+                    self.assertIs(client._connection, connection)
+                    self.assertTrue(process.is_alive())
+                    self.assertEqual(client.request("configure", {"settings": {}}, timeout_seconds=1.0), {})
+            finally:
+                client.close(timeout_seconds=1.0)
+
     def test_close_preempts_an_inflight_worker_request(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             client = ModuleWorkerClient(self._descriptor(Path(temp)))

@@ -374,7 +374,8 @@ class SequenceEngineTests(unittest.TestCase):
             await manager.connect_all()
             await manager.poll_all()
             before = manager.latest["field"].controls["main"].target
-            manager.latest["field"].controls["main"].current = None
+            snapshots = manager.snapshots()
+            snapshots["field"].controls["main"].current = None
             engine.state = RunState.RUNNING
             scan = Command(
                 CommandType.SCAN_FIELD,
@@ -389,7 +390,8 @@ class SequenceEngineTests(unittest.TestCase):
                 },
             )
             try:
-                with self.assertRaises(InstrumentError) as raised:
+                # Simulate readback loss after the readiness checkpoint.
+                with patch.object(manager, "snapshots", return_value=snapshots), self.assertRaises(InstrumentError) as raised:
                     await engine._scan_controlled(
                         scan,
                         InstrumentKind.FIELD,
@@ -524,6 +526,12 @@ class SequenceEngineTests(unittest.TestCase):
                 isolate_processes=False,
             )
             await manager.connect_all()
+            await manager.poll_all()
+            snapshot = manager.latest["temperature"]
+            snapshot.current = None
+            snapshot.ready = False
+            snapshot.controls["main"].current = None
+            snapshot.controls["main"].ready = False
             engine = SequenceEngine(
                 config,
                 manager,
