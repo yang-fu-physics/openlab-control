@@ -4422,8 +4422,7 @@ class MainWindow(QMainWindow):
             f"OpenLab Control {__version__}\n\n"
             "Control framework for external temperature and magnetic-field instruments, "
             "with process-isolated measurement modules.\n"
-            "Configured System Instruments and Measurement Modules may communicate with external instruments. "
-            "This application does not control PPMS.\n"
+            "Configured System Instruments and Measurement Modules may communicate with external instruments.\n"
             f"UI scale: {self.ui_scale:.2f}x ({self.ui_scale_mode}).\n"
             f"Text scale: {self.font_scale:.0%}.",
         )

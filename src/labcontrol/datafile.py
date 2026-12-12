@@ -967,11 +967,13 @@ class DatRunLogger:
                     if not panel.enabled or panel.role != "sample_temp":
                         continue
                     snapshot = snapshots.get(instrument.id)
-                    value = (
-                        None
-                        if snapshot is None or not snapshot.connected
-                        else snapshot.current
-                    )
+                    value = None
+                    if snapshot is not None and snapshot.connected:
+                        value = (
+                            snapshot.current
+                            if panel.reading == instrument.main_reading
+                            else snapshot.metrics[panel.reading].value
+                        )
                     reading = instrument.reading(panel.reading)
                     decimals = (
                         reading.decimals
