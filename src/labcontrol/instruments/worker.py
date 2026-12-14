@@ -160,7 +160,7 @@ def _reading_payload(reading: object) -> dict[str, Any]:
                 "Instrument reading controls must be a dictionary",
                 "INVALID_INSTRUMENT_READING",
             )
-        control_allowed = {"target", "rate", "moving", "ready"}
+        control_allowed = {"target", "rate", "moving", "ready", "use_commanded_target"}
         normalized_controls: dict[str, dict[str, Any]] = {}
         for control_id, raw_state in raw_controls.items():
             if not isinstance(control_id, str) or not isinstance(raw_state, dict):
@@ -173,6 +173,14 @@ def _reading_payload(reading: object) -> dict[str, Any]:
                 raise InstrumentError(
                     f"Instrument control {control_id!r} contains unknown fields: "
                     + ", ".join(sorted(unknown_control_fields)),
+                    "INVALID_INSTRUMENT_READING",
+                )
+            use_commanded = raw_state.get("use_commanded_target", False)
+            if not isinstance(use_commanded, bool) or (
+                use_commanded and ("target" in raw_state or "rate" in raw_state)
+            ):
+                raise InstrumentError(
+                    f"Instrument control {control_id!r} has invalid target source",
                     "INVALID_INSTRUMENT_READING",
                 )
             for key in ("target", "rate"):
@@ -905,8 +913,8 @@ class IsolatedInstrumentClient:
             },
         )
 
-    async def hold(self, *, control: str) -> None:
-        await self._request("hold", {"control": control})
+    async def hold(self, *, control: str) -> dict[str, float] | None:
+        return await self._request("hold", {"control": control}) or None
 
     async def execute_sequence_command(self, command_id: str) -> None:
         await self._request(
@@ -1003,8 +1011,8 @@ class InProcessInstrumentClient:
             control=control,
         )
 
-    async def hold(self, *, control: str) -> None:
-        await asyncio.to_thread(self.backend.hold, control=control)
+    async def hold(self, *, control: str) -> dict[str, float] | None:
+        return await asyncio.to_thread(self.backend.hold, control=control)
 
     async def execute_sequence_command(self, command_id: str) -> None:
         await asyncio.to_thread(

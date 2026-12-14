@@ -706,6 +706,9 @@ class InstrumentManager:
             if expected_target is None:
                 continue
             states = self._states_for_control(config, snapshot, control)
+            if states[0].use_commanded_target:
+                # 此回路没有独立的目标回读，不能用框架记录自证重连前后目标一致。
+                continue
             actual_target = states[0].target
             tolerance = max(1e-9, abs(expected_target) * 1e-9)
             if (
@@ -1601,22 +1604,19 @@ class InstrumentManager:
                     "INVALID_INSTRUMENT_READING",
                     panel.key,
                 )
+            use_commanded = payload.get("use_commanded_target", False)
+            if use_commanded:
+                key = (instrument_id, panel.control_id)
+                target = self._expected_targets.get(key)
+                rate = self._expected_rates.get(key)
+            else:
+                target = payload.get("target")
+                rate = payload.get("rate")
             snapshot.controls[panel.id] = InstrumentControlState(
-                current=(
-                    None
-                    if current_value is None
-                    else float(current_value)
-                ),
-                target=(
-                    None
-                    if payload.get("target") is None
-                    else float(payload["target"])
-                ),
-                rate_per_minute=(
-                    None
-                    if payload.get("rate") is None
-                    else float(payload["rate"])
-                ),
+                current=None if current_value is None else float(current_value),
+                target=None if target is None else float(target),
+                rate_per_minute=None if rate is None else float(rate),
+                use_commanded_target=use_commanded,
                 activity=(
                     InstrumentActivity.MOVING
                     if moving_value
@@ -2311,13 +2311,25 @@ class InstrumentManager:
         """在同一个仪表锁内执行 Hold 并回读实际设定，供重连核对。"""
 
         client = self.instruments[instrument_id]
-        await client.hold(control=control)
+        command = await client.hold(control=control)
         config = self.instrument_configs[instrument_id]
         key = (instrument_id, control)
         # Hold 已改变目标，旧目标不再可用于重连校验。
         self._expected_targets.pop(key, None)
         self._expected_rates.pop(key, None)
         try:
+            if command is not None:
+                if not isinstance(command, dict) or any(
+                    isinstance(command.get(name), bool)
+                    or not isinstance(command.get(name), (int, float))
+                    or not math.isfinite(command[name])
+                    for name in ("target", "rate")
+                ):
+                    raise InstrumentError(
+                        "Hold returned an invalid target or rate", "HOLD_UNCONFIRMED", instrument_id
+                    )
+                self._expected_targets[key] = command["target"]
+                self._expected_rates[key] = command["rate"]
             reading = await client.read_status()
             snapshot = self._snapshot_from_reading(instrument_id, reading, measurement=False)
             self._validate_snapshot(instrument_id, snapshot)

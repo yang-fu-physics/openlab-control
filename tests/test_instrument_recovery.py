@@ -395,6 +395,58 @@ class InstrumentRecoveryTests(unittest.TestCase):
                         scenario(Path(temporary), monitor)
                     )
 
+    def test_commanded_target_survives_worker_restart_and_hold(self) -> None:
+        async def scenario(root: Path) -> None:
+            failure = root / "failure.flag"
+            source = f"""
+from pathlib import Path
+from labcontrol.instruments.base import InstrumentError, SystemInstrument
+
+class RecoveryInstrument(SystemInstrument):
+    def open(self):
+        self.current = 300.0
+
+    def close(self):
+        pass
+
+    def read_status(self):
+        if Path({str(failure)!r}).exists():
+            raise InstrumentError("offline", "LINK_LOST")
+        return {{"value": self.current, "controls": {{"main": {{
+            "use_commanded_target": True, "ready": True, "moving": False
+        }}}}}}
+
+    def set_target(self, value, rate_per_minute, mode="Settle", *, control):
+        self.current = value
+
+    def hold(self, *, control):
+        return {{"target": self.current, "rate": 2.0}}
+"""
+            manager = self._manager(root, source, EventManager())
+            try:
+                await manager.connect_all()
+                initial = (await manager.poll_all())["temperature"]
+                self.assertIsNone(initial.target)
+                await manager.set_target("temperature", 245, 5, control="main")
+                commanded = (await manager.poll_all())["temperature"]
+                self.assertEqual((commanded.target, commanded.rate_per_minute), (245, 5))
+                failure.touch()
+                await manager.poll_all()
+                failure.unlink()
+                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=3)
+                recovered = (await manager.poll_all())["temperature"]
+                self.assertTrue(recovered.connected)
+                self.assertEqual(recovered.current, 300)
+                self.assertEqual((recovered.target, recovered.rate_per_minute), (245, 5))
+                await manager.hold_instrument("temperature", control="main")
+                held = (await manager.poll_all())["temperature"]
+                self.assertEqual((held.target, held.rate_per_minute), (300, 2))
+            finally:
+                await manager.disconnect_all()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(scenario(Path(temporary)))
+
     def test_recovered_target_mismatch_is_a_terminal_fault(self) -> None:
         async def scenario(root: Path) -> None:
             failure = root / "failure.flag"

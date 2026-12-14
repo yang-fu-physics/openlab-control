@@ -32,6 +32,8 @@ return {
 
 > **多回路控制器**：若同一物理实例启用了多个不同的 `control`，顶层仍返回 `value` 和 `auxiliary`，但每个回路各自的 `target / rate / moving / ready` 必须放进 `controls[control_id]` 返回，详见 [多个独立控制回路](system-instrument.md#multiple-controls)。
 
+如某回路使用框架记录的目标，在对应的 `controls[control_id]` 中返回 `use_commanded_target=True`、`moving` 和 `ready`，省略 `target` 和 `rate`。框架按仪表和回路保存本次程序运行中成功下发的目标与速率，首次设定前留空。此时 `hold()` 应返回本次实际写入的 `{"target": value, "rate": rate_per_minute}`。自动重连保留记录，不重发指令，也无法凭此记录确认外部修改。其他回路仍按仪表回读核对目标。
+
 名称、单位和小数位统一来自 `instrument.toml`，后端不需要重复返回。即使操作员在界面上隐藏了某个辅助读数，`read_status()` 也仍应照常检查该仪表的关键安全状态。
 
 ## 2. `read_measurement()`：测量时刻的快速读取
