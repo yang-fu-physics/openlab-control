@@ -1139,20 +1139,20 @@ class SequenceEngine:
         return None
 
     async def _execute_wait(self, command: Command) -> None:
-        """先等待全部勾选控制面板同时稳定，再执行附加延时。"""
+        """只等待已设定目标的勾选面板稳定，再执行延时。"""
 
         p = command.params
         targets: list[tuple[str, InstrumentPanelConfig]] = []
-        if p.get("wait_temperature", False) is True:
-            panel = self.instruments.resolve_control_panel(
-                InstrumentKind.TEMPERATURE
-            )
-            targets.append((panel.instrument_id, panel))
-        if p.get("wait_field", False) is True:
-            panel = self.instruments.resolve_control_panel(
-                InstrumentKind.FIELD
-            )
-            targets.append((panel.instrument_id, panel))
+        for option, kind in (
+            ("wait_temperature", InstrumentKind.TEMPERATURE),
+            ("wait_field", InstrumentKind.FIELD),
+        ):
+            if p.get(option) is not True:
+                continue
+            panel = self.instruments.resolve_control_panel(kind)
+            state = self.instruments.latest[panel.instrument_id].controls[panel.id]
+            if state.target is not None or panel.key in self._requested_targets:
+                targets.append((panel.instrument_id, panel))
         if targets:
             await self._wait_for_all_stability(tuple(targets))
         delay_seconds = float(p.get("seconds", 0.0))
@@ -1200,7 +1200,7 @@ class SequenceEngine:
                 )
                 if control_state is not None and control_state.target is None:
                     raise InstrumentError(
-                        f"{panel.display_name} has no target. Set a target before Wait For.",
+                        f"{panel.display_name} stopped reporting its target while waiting for stability.",
                         "CONTROL_TARGET_UNAVAILABLE",
                         panel.key,
                     )

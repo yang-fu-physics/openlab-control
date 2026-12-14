@@ -79,13 +79,45 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
         self.modules.measure_all.assert_not_awaited()
 
-    async def test_wait_without_reported_target_fails_promptly(self) -> None:
-        state = self.manager.latest["temperature"].controls["main"]
-        state.ready = True
-        state.target = None
+    async def test_wait_without_targets_only_runs_delay(self) -> None:
+        for instrument in ("temperature", "field"):
+            self.manager.latest[instrument].controls["main"].target = None
+        self.engine._interruptible_sleep = AsyncMock()
+        for seconds in (10.0, 0.0):
+            command = Command(
+                CommandType.WAIT,
+                {"wait_temperature": True, "wait_field": True, "seconds": seconds},
+            )
+            await self.engine._execute_wait(command)
+            self.engine._interruptible_sleep.assert_awaited_once_with(seconds)
+            self.engine._interruptible_sleep.reset_mock()
+
+    async def test_wait_skips_unset_temperature_but_waits_for_zero_field_before_delay(self) -> None:
+        self.manager.latest["temperature"].controls["main"].target = None
+        field = self.manager.latest["field"].controls["main"]
+        field.target = 0.0
+        field.stability = StabilityState.SETTLING
+        delays = []
+
+        async def advance(seconds):
+            delays.append(seconds)
+            self.assertLessEqual(len(delays), 2)
+            field.stability = StabilityState.STABLE
+
+        self.engine._interruptible_sleep = advance
+        command = Command(
+            CommandType.WAIT,
+            {"wait_temperature": True, "wait_field": True, "seconds": 5.0},
+        )
+        await self.engine._execute_wait(command)
+        self.assertEqual(delays, [self.config.control_poll_interval_seconds, 5.0])
+
+    async def test_wait_does_not_skip_lost_sequence_target(self) -> None:
+        self.engine._requested_targets["temperature.main"] = 300
+        self.manager.latest["temperature"].controls["main"].target = None
         command = Command(CommandType.WAIT, {"wait_temperature": True})
         with self.assertRaises(InstrumentError) as error:
-            await asyncio.wait_for(self.engine._execute_wait(command), 1)
+            await self.engine._execute_wait(command)
         self.assertEqual(error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
 
     async def test_failed_measurement_leaves_dat_temperature_blank(self) -> None:
