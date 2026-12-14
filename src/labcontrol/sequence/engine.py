@@ -27,7 +27,7 @@ from ..models import InstrumentActivity, InstrumentKind, EventNotice, RunProgres
 from ..measurement.service import MeasurementModuleService
 from ..module_commands import estimate_module_scan_points, resolve_module_scan_points
 from ..instrument_manager import InstrumentManager
-from ..units import convert_value
+from ..units import UnitConversionError, convert_value
 from .model import (
     Command,
     CommandType,
@@ -89,6 +89,7 @@ class SequenceEngine:
         self._current_command_id = ""
         self._call_depth = 0
         self._call_stack: list[Path] = []
+        self._requested_targets: dict[str, float] = {}
         self._called_sequences: dict[Path, ParseResult] = {}
         self.events.subscribe_occurrences(self._on_event)
 
@@ -129,6 +130,7 @@ class SequenceEngine:
         self._completed_steps = 0
         self._call_stack.clear()
         self._called_sequences.clear()
+        self._requested_targets.clear()
         self._call_depth = 0
         self._current_command_id = ""
         if document.path is not None:
@@ -157,11 +159,23 @@ class SequenceEngine:
             if self._call_stack
             else self.config.project_root
         )
-        invalid_dynamic_command = self._find_invalid_dynamic_command(
-            document.commands,
-            base_directory,
-            frozenset(self._call_stack),
-        )
+        try:
+            invalid_dynamic_command = self._find_invalid_dynamic_command(
+                document.commands,
+                base_directory,
+                frozenset(self._call_stack),
+            )
+        except (InstrumentError, UnitConversionError) as exc:
+            self.state = RunState.FAULTED
+            self._fatal_abort = True
+            self._abort_message = str(exc)
+            self.events.report(
+                Severity.ERROR, "sequence",
+                exc.code if isinstance(exc, InstrumentError) else "INVALID_SEQUENCE_PARAMETER",
+                str(exc),
+            )
+            self._publish(self._abort_message)
+            return self.state
         if invalid_dynamic_command is not None:
             command, issues = invalid_dynamic_command
             instrument_command = (
@@ -530,28 +544,12 @@ class SequenceEngine:
         if command.type is CommandType.WAIT:
             await self._execute_wait(command)
             return
-        if command.type is CommandType.SET_TEMPERATURE:
-            await self.instruments.set_target_by_kind(
-                InstrumentKind.TEMPERATURE,
-                float(p.get("target", 300.0)),
-                float(p.get("rate", 5.0)),
-            )
-            return
-        if command.type is CommandType.SET_FIELD:
-            panel = self.instruments.resolve_control_panel(
-                InstrumentKind.FIELD
-            )
-            instrument_id = panel.instrument_id
-            instrument = self.instruments.instrument_configs[instrument_id]
-            instrument_unit = instrument.reading(panel.reading).unit
-            source_unit = str(p.get("unit", instrument_unit))
-            target = convert_value(float(p.get("target", 0.0)), source_unit, instrument_unit)
-            rate = convert_value(float(p.get("rate", 5000.0)), source_unit, instrument_unit)
-            await self.instruments.set_target_by_kind(
-                InstrumentKind.FIELD,
-                target,
-                rate,
-            )
+        if command.type in (CommandType.SET_TEMPERATURE, CommandType.SET_FIELD):
+            panel, target, rate = self._set_parameters(command)
+            if await self.instruments.set_target(
+                panel.instrument_id, target, rate, control=panel.control_id
+            ):
+                self._requested_targets[panel.key] = target
             return
         if command.type is CommandType.SCAN_TEMPERATURE:
             await self._scan_controlled(command, InstrumentKind.TEMPERATURE, path)
@@ -612,12 +610,24 @@ class SequenceEngine:
             self._current_path,
         )
 
-    async def _scan_controlled(
-        self,
-        command: Command,
-        kind: InstrumentKind,
-        path: list[str],
-    ) -> None:
+    def _set_parameters(self, command: Command) -> tuple[InstrumentPanelConfig, float, float]:
+        p = command.params
+        if command.type is CommandType.SET_TEMPERATURE:
+            panel = self.instruments.resolve_control_panel(InstrumentKind.TEMPERATURE)
+            return panel, float(p.get("target", 300.0)), float(p.get("rate", 5.0))
+        panel = self.instruments.resolve_control_panel(InstrumentKind.FIELD)
+        config = self.instruments.instrument_configs[panel.instrument_id]
+        unit = config.reading(panel.reading).unit
+        source = str(p.get("unit", unit))
+        return (
+            panel,
+            convert_value(float(p.get("target", 0.0)), source, unit),
+            convert_value(float(p.get("rate", 5000.0)), source, unit),
+        )
+
+    def _scan_parameters(
+        self, command: Command, kind: InstrumentKind,
+    ) -> tuple[InstrumentPanelConfig, float, list[float]]:
         p = command.params
         panel = self.instruments.resolve_control_panel(kind)
         instrument_id = panel.instrument_id
@@ -625,8 +635,6 @@ class SequenceEngine:
         instrument_unit = config.reading(panel.reading).unit
         source_unit = "K" if kind is InstrumentKind.TEMPERATURE else str(p.get("unit", instrument_unit))
         rate = convert_value(float(p.get("rate", panel.default_rate_per_minute)), source_unit, instrument_unit)
-        mode = str(p.get("mode", "Settle"))
-        sweep = mode.casefold() == "sweep"
         point_mode = (
             str(p.get("point_mode", "Linear")).casefold()
             if kind is InstrumentKind.TEMPERATURE
@@ -643,7 +651,6 @@ class SequenceEngine:
                     instrument_id,
                 ) from exc
             points = [convert_value(point, source_unit, instrument_unit) for point in source_points]
-            steps = len(points)
         elif point_mode == "log":
             start = convert_value(float(p.get("start", 0.0)), source_unit, instrument_unit)
             stop = convert_value(float(p.get("stop", 0.0)), source_unit, instrument_unit)
@@ -662,6 +669,58 @@ class SequenceEngine:
             steps = int(p.get("steps", 1))
             points = self._linspace(start, stop, steps)
 
+        return panel, rate, points
+
+    def _validate_scan_points(
+        self, command: Command, panel: InstrumentPanelConfig, rate: float, points: list[float],
+    ) -> tuple[list[float], int]:
+        is_list_mode = str(command.params.get("point_mode", "Linear")).casefold() == "list"
+        sweep = str(command.params.get("mode", "Settle")).casefold() == "sweep"
+        # 插值点按面板精度量化，手写 List 点保留原值严格校验。
+        if not is_list_mode:
+            quantized: list[float] = []
+            for point in points:
+                precision = panel.target_precision(point)
+                if precision is not None:
+                    rounded = round(point, precision)
+                    point = 0.0 if rounded == 0.0 else rounded
+                quantized.append(point)
+            points = quantized
+
+        instrument_id = panel.instrument_id
+        direction = 1 if points[-1] > points[0] else -1
+        if sweep and any((b - a) * direction < 0 for a, b in zip(points, points[1:])):
+            raise InstrumentError(
+                "Sweep points must follow one direction toward the final target",
+                "INVALID_SWEEP_SCAN",
+                instrument_id,
+            )
+
+        # 在移动第一个设定点之前验证完整路径。后面的坏点不能让实验停在“已执行一半”
+        # 的中间状态。
+        for point in points:
+            self.instruments.validate_target(
+                instrument_id,
+                point,
+                rate,
+                control=panel.control_id,
+            )
+        return points, direction
+
+    async def _scan_controlled(
+        self,
+        command: Command,
+        kind: InstrumentKind,
+        path: list[str],
+    ) -> None:
+        panel, rate, points = self._scan_parameters(command, kind)
+        instrument_id = panel.instrument_id
+        config = self.instruments.instrument_configs[instrument_id]
+        instrument_unit = config.reading(panel.reading).unit
+        steps = len(points)
+        p = command.params
+        mode = str(p.get("mode", "Settle"))
+        sweep = mode.casefold() == "sweep"
         if (
             kind is InstrumentKind.FIELD
             and p.get("nearest_polarity", False) is True
@@ -720,35 +779,7 @@ class SequenceEngine:
                 self._current_path,
             )
 
-        # 线性插值产生的非整除中间点按控制面板声明的目标精度量化，避免 300->10 K
-        # 等常见扫描被浮点循环小数拦截；用户手写 List 点仍保持原样严格校验。
-        if not is_list_mode:
-            quantized: list[float] = []
-            for point in points:
-                precision = panel.target_precision(point)
-                if precision is not None:
-                    rounded = round(point, precision)
-                    point = 0.0 if rounded == 0.0 else rounded
-                quantized.append(point)
-            points = quantized
-
-        direction = 1 if points[-1] > points[0] else -1
-        if sweep and any((b - a) * direction < 0 for a, b in zip(points, points[1:])):
-            raise InstrumentError(
-                "Sweep points must follow one direction toward the final target",
-                "INVALID_SWEEP_SCAN",
-                instrument_id,
-            )
-
-        # 在移动第一个设定点之前验证完整路径。后面的坏点不能让实验停在“已执行一半”
-        # 的中间状态。
-        for point in points:
-            self.instruments.validate_target(
-                instrument_id,
-                point,
-                rate,
-                control=panel.control_id,
-            )
+        points, direction = self._validate_scan_points(command, panel, rate, points)
         scan_label = format_command(command)
         decimals = control_decimals(kind, instrument_unit)
         executed_points = 0
@@ -787,6 +818,7 @@ class SequenceEngine:
                     if sweep:
                         break
                     continue
+                self._requested_targets[panel.key] = point
                 await self._wait_for_stability(instrument_id, panel)
             await self._execute_commands(command.children, point_path)
             executed_points += 1
@@ -796,10 +828,13 @@ class SequenceEngine:
                 if point_index == 1:
                     if points[0] == points[-1]:
                         break
+                    # 首点最后一个子命令执行期间也可能收到 Pause、Stop 或 Error。
+                    await self._checkpoint()
                     if not await self.instruments.set_target(
                         instrument_id, points[-1], rate, mode, control=panel.control_id
                     ):
                         break
+                    self._requested_targets[panel.key] = points[-1]
                 elif point_index < steps and self._at_sweep_end(
                     instrument_id, panel, points[-1], direction
                 ):
@@ -1028,7 +1063,22 @@ class SequenceEngine:
             effective_enabled = parent_enabled and command.enabled
             if not effective_enabled:
                 continue
-            if command.type is CommandType.INSTRUMENT_COMMAND:
+            if command.type in (CommandType.SET_TEMPERATURE, CommandType.SET_FIELD):
+                panel, target, rate = self._set_parameters(command)
+                self.instruments.validate_target(
+                    panel.instrument_id, target, rate, control=panel.control_id
+                )
+            elif command.type in (CommandType.SCAN_TEMPERATURE, CommandType.SCAN_FIELD):
+                kind = (
+                    InstrumentKind.FIELD if command.type is CommandType.SCAN_FIELD
+                    else InstrumentKind.TEMPERATURE
+                )
+                panel, rate, points = self._scan_parameters(command, kind)
+                self._validate_scan_points(command, panel, rate, points)
+                # 执行时才知道实际极性，预检必须覆盖两种可能的路径。
+                if kind is InstrumentKind.FIELD and command.params.get("nearest_polarity"):
+                    self._validate_scan_points(command, panel, rate, [-v for v in points])
+            elif command.type is CommandType.INSTRUMENT_COMMAND:
                 if not self.instruments.has_sequence_command(
                     command.instrument_id,
                     command.instrument_command_id,
@@ -1148,10 +1198,26 @@ class SequenceEngine:
                     if snapshot is None
                     else snapshot.controls.get(panel.id)
                 )
+                if control_state is not None and control_state.target is None:
+                    raise InstrumentError(
+                        f"{panel.display_name} has no target. Set a target before Wait For.",
+                        "CONTROL_TARGET_UNAVAILABLE",
+                        panel.key,
+                    )
                 if (
                     control_state is not None
                     and control_state.stability is StabilityState.STABLE
                 ):
+                    requested = self._requested_targets.get(panel.key)
+                    if requested is not None and not math.isclose(
+                        control_state.target, requested, rel_tol=1e-9, abs_tol=1e-9
+                    ):
+                        raise InstrumentError(
+                            f"{panel.display_name} reports target {control_state.target:g}, "
+                            f"but SEQ requested {requested:g}",
+                            "CONTROL_TARGET_MISMATCH",
+                            panel.key,
+                        )
                     unstable_since[panel.key] = None
                     continue
                 all_satisfied = False

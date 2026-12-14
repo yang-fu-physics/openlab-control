@@ -7,7 +7,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -43,6 +43,7 @@ from labcontrol.ui.dialogs import (  # noqa: E402
     CommandDialog,
     ManualControlDialog,
 )
+from labcontrol.ui.main_window import MainWindow  # noqa: E402
 from labcontrol.ui.trend import TrendCanvas, TrendDialog  # noqa: E402
 from tests.configuration_fixtures import load_simulated_config  # noqa: E402
 from labcontrol.ui.instrument_panels import (  # noqa: E402
@@ -1174,6 +1175,42 @@ class InstrumentPanelTests(unittest.TestCase):
                 self.assertEqual(dialog.result(), dialog.DialogCode.Rejected)
         finally:
             dialog.close()
+
+    def test_secondary_field_on_temperature_instrument_warns_on_card_and_toolbar(self) -> None:
+        config = load_simulated_config()
+        temp = config.instrument("temperature")
+        field = replace(
+            config.instrument("field").panel("main"),
+            id="magnet", instrument_id=temp.id, control_id="magnet",
+            role="none", reading="field", readings=("field",),
+        )
+        reading = InstrumentReadingConfig("field", "Magnet", "Oe", 1)
+        instrument = replace(
+            temp, panels=(*temp.panels, field), readings=(*temp.readings, reading),
+        )
+        window = Mock(config=replace(config, instrument_instances=(instrument,)))
+        snapshot = InstrumentSnapshot(
+            temp.id, temp.display_name, InstrumentKind.TEMPERATURE, time.monotonic(),
+            "K", 300, controls={
+                "main": InstrumentControlState(current=300),
+                "magnet": InstrumentControlState(current=-250),
+            },
+            metrics={"field": InstrumentMetric("Magnet", -250, "Oe")},
+        )
+        card = ControllerPanel(instrument, field)
+        readout = ReadoutPanel(reading, instrument.main_reading)
+        self.addCleanup(card.deleteLater)
+        self.addCleanup(readout.deleteLater)
+        card.update_snapshot(snapshot)
+        readout.update_snapshot(snapshot)
+        self.assertTrue(card.high_field_active)
+        self.assertTrue(readout.high_field_active)
+        MainWindow._update_high_field_indicator(window, {temp.id: snapshot})
+        window.high_field_action.setVisible.assert_called_with(True)
+        self.assertEqual(window._high_field_target, (temp.id, "magnet"))
+        snapshot.controls["magnet"].current = 100
+        MainWindow._update_high_field_indicator(window, {temp.id: snapshot})
+        window.high_field_action.setVisible.assert_called_with(False)
 
     def test_field_controller_panel_highlights_above_100_oe_and_preserves_fault_priority(
         self,

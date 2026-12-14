@@ -164,11 +164,7 @@ class ControllerPanel(QFrame):
                 StabilityState.STALE: "Stale",
             }.get(state.stability, state.activity.value)
         )
-        mag_oe = (
-            field_magnitude_oe(state.current, self.reading.unit)
-            if kind is InstrumentKind.FIELD
-            else None
-        )
+        mag_oe = field_magnitude_oe(state.current, self.reading.unit)
         high_field = mag_oe is not None and mag_oe > HIGH_FIELD_WARNING_OE
         self.high_field_active = high_field
         self.field_warning_label.setVisible(high_field)
@@ -270,8 +266,7 @@ class ReadoutPanel(QFrame):
         )
         mag_oe = (
             field_magnitude_oe(float(value), self.reading.unit)
-            if snapshot.kind is InstrumentKind.FIELD
-            and isinstance(value, (int, float))
+            if isinstance(value, (int, float))
             and not isinstance(value, bool)
             else None
         )
