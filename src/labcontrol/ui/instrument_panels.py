@@ -44,11 +44,11 @@ HIGH_FIELD_WARNING_OE = 100.0
 
 _FIELD_UNIT_TO_OE: dict[str, float] = {
     "oe": 1.0,
-    "g": 1.0,
+    "G": 1.0,
     "gauss": 1.0,
     "koe": 1000.0,
-    "kg": 1000.0,
-    "t": 10000.0,
+    "kG": 1000.0,
+    "T": 10000.0,
     "tesla": 10000.0,
     "mt": 10.0,
     "ut": 0.01,
@@ -61,7 +61,9 @@ def field_magnitude_oe(value: float | None, unit: str) -> float | None:
 
     if value is None or not math.isfinite(value):
         return None
-    factor = _FIELD_UNIT_TO_OE.get(unit.strip().lower())
+    symbol = unit.strip()
+    # G、kG、T 与质量单位 g、kg、t 不能混用。
+    factor = _FIELD_UNIT_TO_OE.get(symbol) or _FIELD_UNIT_TO_OE.get(symbol.lower())
     if factor is None:
         return None
     return abs(float(value)) * factor

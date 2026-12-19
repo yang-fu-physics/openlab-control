@@ -17,7 +17,7 @@ from labcontrol.config import load_config
 from labcontrol.datafile import DatRunLogger
 from labcontrol.events import EventManager
 from labcontrol.instrument_manager import InstrumentManager
-from labcontrol.instruments.base import InstrumentError
+from labcontrol.instruments.base import InstrumentError, InstrumentWarning
 from labcontrol.measurement.service import MeasurementModuleService
 from labcontrol.models import InstrumentActivity, RunState, StabilityState
 from labcontrol.sequence.engine import SequenceEngine
@@ -206,4 +206,200 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         sample.timestamp -= 60
         MainWindow._update_run_availability(window)
         window.run_button.setEnabled.assert_called_with(False)
+        self.assertFalse(self.manager.control_ready)
+
+    async def test_slow_polling_uses_instrument_stale_limit(self) -> None:
+        temp = self.config.instrument("temperature")
+        panel = temp.panel("main")
+        slow = replace(
+            temp, stale_after_seconds=10,
+            panels=(replace(panel, stability=replace(panel.stability, window_seconds=15)),),
+        )
+        manager = InstrumentManager(
+            replace(self.config, instrument_instances=(slow,)), EventManager(),
+            isolate_processes=False,
+        )
+        evaluator = manager._stability[panel.key]
+        for tick in range(5):
+            result = evaluator.update(300, 300, 4 * tick)
+        self.assertEqual(result.state, StabilityState.STABLE)
+        self.assertEqual(evaluator.update(300, 300, 27).state, StabilityState.SETTLING)
+
+    async def test_stale_resets_history_and_set_cannot_clear_it(self) -> None:
+        sample = self.manager.latest["temperature"]
+        evaluator = self.manager._stability["temperature.main"]
+        for i in range(12):
+            evaluator.update(300, 300, i / 4)
+        self.manager._update_stale_state("temperature", sample.timestamp + 60, poll_succeeded=False)
+        self.assertEqual(evaluator.update(300, 300, 3).state, StabilityState.SETTLING)
+        await self.manager.set_target("temperature", 290, 1, control="main", origin="manual")
+        self.assertEqual(sample.stability, StabilityState.STALE)
+        self.assertEqual(sample.controls["main"].stability, StabilityState.STALE)
+        self.assertFalse(self.manager.control_ready)
+
+    async def test_panel_fault_or_stale_blocks_run(self) -> None:
+        state = self.manager.latest["temperature"].controls["main"]
+        state.activity = InstrumentActivity.FAULT
+        self.assertFalse(self.manager.control_ready)
+        state.activity = InstrumentActivity.HOLDING
+        state.stability = StabilityState.STALE
+        self.assertFalse(self.manager.control_ready)
+
+    async def test_hold_uses_readback_instead_of_optional_command(self) -> None:
+        self.temp.backend._current = 301
+        self.temp.hold = AsyncMock(return_value={"target": 301.01, "rate": 5})
+        await self.manager.hold_instrument("temperature", control="main")
+        sample = self.manager.latest["temperature"]
+        self.assertNotEqual(sample.target, 301.01)
+        self.manager._validate_recovered_state("temperature", sample)
+
+    async def test_commanded_hold_requires_confirmed_write(self) -> None:
+        self.temp.hold = AsyncMock(return_value=None)
+        self.temp.read_status = AsyncMock(return_value={
+            "value": 298, "controls": {"main": {
+                "use_commanded_target": True, "ready": True, "moving": False,
+            }},
+        })
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "HOLD_UNCONFIRMED")
+        self.assertFalse(self.manager.control_ready)
+
+    async def test_hold_readback_exception_blocks_unverified_reconnect(self) -> None:
+        before = self.manager.snapshots()["temperature"]
+        with patch.object(self.temp, "read_status", side_effect=ValueError("malformed")):
+            with self.assertRaises(InstrumentError):
+                await self.manager.hold_instrument("temperature", control="main")
+        self.assertIn("HOLD_UNCONFIRMED", self.codes)
+        self.assertFalse(self.manager.control_ready)
+        with self.assertRaises(InstrumentError):
+            self.manager._validate_recovered_state("temperature", before)
+        await self.manager.poll_all()
+        self.manager._validate_recovered_state("temperature", self.manager.latest["temperature"])
+
+    async def test_hold_link_loss_does_not_replay(self) -> None:
+        self.temp.hold = AsyncMock(return_value=None)
+        self.temp.read_status = AsyncMock(side_effect=InstrumentError("offline", "LINK_LOST"))
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+        self.temp.hold.assert_awaited_once()
+
+    async def test_missing_panel_or_rejected_set_cannot_skip_wait(self) -> None:
+        wait = Command(CommandType.WAIT, {"wait_temperature": True})
+        sample = self.manager.latest["temperature"]
+        state = sample.controls.pop("main")
+        with self.assertRaises(InstrumentError):
+            await self.engine._execute_wait(wait)
+        sample.controls["main"] = state
+        state.target = None
+        self.temp.set_target = AsyncMock(side_effect=InstrumentWarning("rejected"))
+        command = Command(CommandType.SET_TEMPERATURE, {"target": 290, "rate": 5})
+        await self.engine._execute_command(command, [])
+        with self.assertRaises(InstrumentError) as error:
+            await self.engine._execute_wait(wait)
+        self.assertEqual(error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+    async def test_wait_preflight_checks_nested_sequence_before_set(self) -> None:
+        sub = self.config.project_root / "nested.seq"
+        sub.write_text("T Wait For Field\nT End Sequence\n", encoding="utf-8")
+        self.manager.config = replace(
+            self.config, instrument_instances=(self.config.instrument("temperature"),)
+        )
+        self.manager.set_target = AsyncMock(return_value=True)
+        commands = [
+            Command(CommandType.SET_TEMPERATURE, {"target": 290, "rate": 5}),
+            Command(CommandType.CALL_SEQUENCE, {"path": str(sub)}),
+        ]
+        result = await self.engine.run(SequenceDocument(commands))
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("INSTRUMENT_NOT_CONFIGURED", self.codes)
+        self.manager.set_target.assert_not_awaited()
+
+    async def test_sweep_waits_for_matching_target_before_measurement(self) -> None:
+        panel = self.config.instrument("temperature").panel("main")
+        sample = self.manager.latest["temperature"]
+        state = sample.controls["main"]
+        state.current = 295
+        state.target = 300
+        state.activity = InstrumentActivity.MOVING
+        state.stability = StabilityState.MOVING
+
+        async def advance(seconds):
+            sample.timestamp += 1
+            state.target = 290
+
+        self.engine._interruptible_sleep = AsyncMock(side_effect=advance)
+        self.assertFalse(await self.engine._wait_for_sweep_point("temperature", panel, 296, 290, -1))
+        self.engine._interruptible_sleep.assert_awaited_once()
+        state.target = None
+        with self.assertRaises(InstrumentError) as error:
+            await self.engine._wait_for_sweep_point("temperature", panel, 296, 290, -1)
+        self.assertEqual(error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+    async def test_moving_mismatch_counts_fresh_polls_only(self) -> None:
+        sample = self.manager.latest["temperature"]
+        state = sample.controls["main"]
+        state.activity = InstrumentActivity.MOVING
+        state.stability = StabilityState.MOVING
+        state.target = 300
+        self.engine._requested_targets["temperature.main"] = 290
+
+        async def advance(seconds):
+            if self.engine._interruptible_sleep.await_count == 2:
+                sample.timestamp += 1
+            self.assertLessEqual(self.engine._interruptible_sleep.await_count, 2)
+
+        self.engine._interruptible_sleep = AsyncMock(side_effect=advance)
+        with self.assertRaises(InstrumentError) as error:
+            await self.engine._execute_wait(Command(CommandType.WAIT, {"wait_temperature": True}))
+        self.assertEqual(error.exception.code, "CONTROL_TARGET_MISMATCH")
+        self.assertEqual(self.engine._interruptible_sleep.await_count, 2)
+
+    async def test_full_dat_and_api_omit_failed_temperature_only(self) -> None:
+        config = replace(self.config, logging=replace(self.config.logging, compact_measurement_data=False))
+        logger = DatRunLogger(config, EventManager())
+        paths = logger.open_run("test", "", instrument_snapshots=self.manager.snapshots())
+        self.temp.read_measurement = AsyncMock(side_effect=InstrumentError("bad", "BAD_VALUE"))
+        try:
+            fresh = await self.modules._fresh_system_payload()
+            self.assertNotIn("temperature", fresh)
+            self.assertIn("field", fresh)
+            await self.modules.measure_all(logger, "Measure")
+        finally:
+            logger.close()
+        data = paths.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
+        row, = csv.DictReader(data.splitlines())
+        self.assertEqual(row["Temp(K)"], "")
+        self.assertEqual(row["TempTarget(K)"], "")
+        self.assertNotEqual(row["Field(Oe)"], "")
+
+    async def test_nearest_polarity_preflight_checks_negative_path(self) -> None:
+        scan = Command(CommandType.SCAN_FIELD, {
+            "start": 100, "stop": 200, "steps": 2, "rate": 500,
+            "unit": "Oe", "nearest_polarity": True,
+        })
+        validate = self.manager.validate_target
+
+        def reject_negative(instrument_id, target, *args, **kwargs):
+            if target < 0:
+                raise InstrumentError("negative field disabled", "TARGET_OUT_OF_RANGE", "field.main")
+            return validate(instrument_id, target, *args, **kwargs)
+
+        self.manager.validate_target = Mock(side_effect=reject_negative)
+        self.manager.set_target = AsyncMock(return_value=True)
+        notices = []
+        self.manager.events.subscribe_occurrences(notices.append)
+        result = await asyncio.wait_for(self.engine.run(SequenceDocument([scan])), 3)
+        self.assertEqual(result, RunState.FAULTED)
+        self.manager.set_target.assert_not_awaited()
+        self.assertIn(("TARGET_OUT_OF_RANGE", "field.main"),
+                      [(n.event.code, n.event.context) for n in notices])
+
+    async def test_in_process_invalid_hold_marks_snapshot_unavailable(self) -> None:
+        with patch.object(self.temp.backend, "hold", return_value={}):
+            with self.assertRaises(InstrumentError) as error:
+                await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "HOLD_UNCONFIRMED")
+        self.assertNotIn(("temperature", "main"), self.manager._expected_targets)
         self.assertFalse(self.manager.control_ready)

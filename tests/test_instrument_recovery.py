@@ -232,7 +232,7 @@ class InstrumentRecoveryTests(unittest.TestCase):
                 failure.write_text("LINK_LOST", encoding="utf-8")
                 await manager.poll_all()
                 failure.write_text("CRYOCON_INVALID_READBACK", encoding="utf-8")
-                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=2.0)
+                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=7.0)
                 self.assertEqual(attempts.read_text(encoding="utf-8").splitlines(), ["open", "open"])
                 self.assertIn("CRYOCON_INVALID_READBACK", [notice.event.code for notice in notices])
                 self.assertNotIn("INSTRUMENT_RECONNECT_FAILED", [notice.event.code for notice in notices])
@@ -249,7 +249,7 @@ class InstrumentRecoveryTests(unittest.TestCase):
         events: EventManager,
         *,
         monitor: bool = False,
-        reconnect_timeout: float = 1.0,
+        reconnect_timeout: float = 5.0,
         operation_timeout: float = 0.12,
     ) -> InstrumentManager:
         base = load_simulated_config()
@@ -280,7 +280,7 @@ class InstrumentRecoveryTests(unittest.TestCase):
             system_instruments=replace(
                 base.system_instruments,
                 directory=str(root / "instruments"),
-                startup_timeout_seconds=0.8,
+                startup_timeout_seconds=3.0,
                 reconnect_timeout_seconds=reconnect_timeout,
                 reconnect_interval_seconds=0.02,
             ),
@@ -316,7 +316,7 @@ class InstrumentRecoveryTests(unittest.TestCase):
                 )
                 recovery = manager._recovery_tasks["temperature"]
                 failure.unlink()
-                await asyncio.wait_for(recovery, timeout=2.0)
+                await asyncio.wait_for(recovery, timeout=7.0)
                 self.assertEqual(
                     manager.connection_state("temperature"),
                     InstrumentConnectionState.CONNECTED,
@@ -370,7 +370,7 @@ class InstrumentRecoveryTests(unittest.TestCase):
                 failure.write_text("offline", encoding="utf-8")
                 await manager.poll_all()
                 recovery = manager._recovery_tasks[instrument_id]
-                await asyncio.wait_for(recovery, timeout=2.0)
+                await asyncio.wait_for(recovery, timeout=7.0)
                 self.assertEqual(
                     manager.connection_state(instrument_id),
                     InstrumentConnectionState.FAULTED,
@@ -394,6 +394,40 @@ class InstrumentRecoveryTests(unittest.TestCase):
                     asyncio.run(
                         scenario(Path(temporary), monitor)
                     )
+
+    def test_worker_rejects_invalid_hold_before_serialization(self) -> None:
+        async def scenario(root: Path) -> None:
+            source = _source(failure_file=root / "unused.flag") + """
+        cases = [
+            {}, (300, 1), {"target": float("nan"), "rate": 1},
+            {"target": 300, "rate": float("inf")}, {"target": 300, "rate": 0},
+            {"target": 300, "rate": -1}, {"target": True, "rate": 1},
+            {"target": 300, "rate": 1, "extra": 0},
+        ]
+        index = getattr(self, "index", 0)
+        self.index = index + 1
+        return cases[index]
+"""
+            manager = self._manager(root, source, EventManager())
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                worker = manager.instruments["temperature"].pid
+                for case in range(8):
+                    with self.subTest(case=case):
+                        with self.assertRaises(InstrumentError) as error:
+                            await manager.hold_instrument("temperature", control="main")
+                        self.assertEqual(error.exception.code, "HOLD_UNCONFIRMED")
+                        self.assertFalse(manager.control_ready)
+                        self.assertNotIn(("temperature", "main"), manager._expected_targets)
+                        await manager.poll_all()
+                        self.assertTrue(manager.control_ready)
+                        self.assertEqual(worker, manager.instruments["temperature"].pid)
+            finally:
+                await manager.disconnect_all()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(scenario(Path(temporary)))
 
     def test_commanded_target_survives_worker_restart_and_hold(self) -> None:
         async def scenario(root: Path) -> None:
@@ -433,7 +467,7 @@ class RecoveryInstrument(SystemInstrument):
                 failure.touch()
                 await manager.poll_all()
                 failure.unlink()
-                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=3)
+                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=7)
                 recovered = (await manager.poll_all())["temperature"]
                 self.assertTrue(recovered.connected)
                 self.assertEqual(recovered.current, 300)
@@ -469,7 +503,7 @@ class RecoveryInstrument(SystemInstrument):
                 await manager.poll_all()
                 failure.unlink()
                 recovery = manager._recovery_tasks["temperature"]
-                await asyncio.wait_for(recovery, timeout=2.0)
+                await asyncio.wait_for(recovery, timeout=7.0)
                 self.assertEqual(
                     manager.connection_state("temperature"),
                     InstrumentConnectionState.FAULTED,

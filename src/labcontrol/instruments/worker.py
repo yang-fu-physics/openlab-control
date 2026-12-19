@@ -114,6 +114,22 @@ def _receive_message(connection: Connection) -> dict[str, Any]:
     return dict(value)
 
 
+def _hold_payload(value: object) -> dict[str, float] | None:
+    """在 IPC 序列化前区分无返回值和非法返回值，两种客户端共用。"""
+    if value is None:
+        return None
+    if isinstance(value, dict) and set(value) == {"target", "rate"}:
+        try:
+            if all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in value.values()
+            ) and value["rate"] > 0:
+                return {"target": float(value["target"]), "rate": float(value["rate"])}
+        except OverflowError:
+            pass
+    raise InstrumentError("Hold returned an invalid target or rate", "HOLD_UNCONFIRMED")
+
+
 def _reading_payload(reading: object) -> dict[str, Any]:
     """验证驱动边界，只允许文档声明的 JSON 标量读数。"""
 
@@ -379,7 +395,7 @@ def instrument_worker_main(connection: Connection, spec: InstrumentWorkerSpec) -
                     control=str(payload["control"]),
                 )
             elif action == "hold":
-                value = backend.hold(control=str(payload["control"]))
+                value = _hold_payload(backend.hold(control=str(payload["control"])))
             elif action == "execute_sequence_command":
                 value = backend.execute_sequence_command(
                     str(payload["command_id"])
@@ -1012,7 +1028,7 @@ class InProcessInstrumentClient:
         )
 
     async def hold(self, *, control: str) -> dict[str, float] | None:
-        return await asyncio.to_thread(self.backend.hold, control=control)
+        return _hold_payload(await asyncio.to_thread(self.backend.hold, control=control))
 
     async def execute_sequence_command(self, command_id: str) -> None:
         await asyncio.to_thread(

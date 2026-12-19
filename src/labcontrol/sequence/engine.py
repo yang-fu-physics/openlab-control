@@ -90,6 +90,7 @@ class SequenceEngine:
         self._call_depth = 0
         self._call_stack: list[Path] = []
         self._requested_targets: dict[str, float] = {}
+        self._failed_sets: set[str] = set()
         self._called_sequences: dict[Path, ParseResult] = {}
         self.events.subscribe_occurrences(self._on_event)
 
@@ -131,6 +132,7 @@ class SequenceEngine:
         self._call_stack.clear()
         self._called_sequences.clear()
         self._requested_targets.clear()
+        self._failed_sets.clear()
         self._call_depth = 0
         self._current_command_id = ""
         if document.path is not None:
@@ -173,6 +175,7 @@ class SequenceEngine:
                 Severity.ERROR, "sequence",
                 exc.code if isinstance(exc, InstrumentError) else "INVALID_SEQUENCE_PARAMETER",
                 str(exc),
+                exc.context if isinstance(exc, InstrumentError) else "",
             )
             self._publish(self._abort_message)
             return self.state
@@ -549,7 +552,10 @@ class SequenceEngine:
             if await self.instruments.set_target(
                 panel.instrument_id, target, rate, control=panel.control_id
             ):
+                self._failed_sets.discard(panel.key)
                 self._requested_targets[panel.key] = target
+            else:
+                self._failed_sets.add(panel.key)
             return
         if command.type is CommandType.SCAN_TEMPERATURE:
             await self._scan_controlled(command, InstrumentKind.TEMPERATURE, path)
@@ -818,6 +824,7 @@ class SequenceEngine:
                     if sweep:
                         break
                     continue
+                self._failed_sets.discard(panel.key)
                 self._requested_targets[panel.key] = point
                 await self._wait_for_stability(instrument_id, panel)
             await self._execute_commands(command.children, point_path)
@@ -834,6 +841,7 @@ class SequenceEngine:
                         instrument_id, points[-1], rate, mode, control=panel.control_id
                     ):
                         break
+                    self._failed_sets.discard(panel.key)
                     self._requested_targets[panel.key] = points[-1]
                 elif point_index < steps and self._at_sweep_end(
                     instrument_id, panel, points[-1], direction
@@ -1078,6 +1086,8 @@ class SequenceEngine:
                 # 执行时才知道实际极性，预检必须覆盖两种可能的路径。
                 if kind is InstrumentKind.FIELD and command.params.get("nearest_polarity"):
                     self._validate_scan_points(command, panel, rate, [-v for v in points])
+            elif command.type is CommandType.WAIT:
+                self._wait_panels(command)
             elif command.type is CommandType.INSTRUMENT_COMMAND:
                 if not self.instruments.has_sequence_command(
                     command.instrument_id,
@@ -1138,19 +1148,30 @@ class SequenceEngine:
                 return invalid_child
         return None
 
+    def _wait_panels(self, command: Command) -> tuple[InstrumentPanelConfig, ...]:
+        return tuple(
+            self.instruments.resolve_control_panel(kind)
+            for option, kind in (
+                ("wait_temperature", InstrumentKind.TEMPERATURE),
+                ("wait_field", InstrumentKind.FIELD),
+            )
+            if command.params.get(option) is True
+        )
+
     async def _execute_wait(self, command: Command) -> None:
-        """只等待已设定目标的勾选面板稳定，再执行延时。"""
+        """仅真正未设目标的通道可以跳过等待。"""
 
         p = command.params
         targets: list[tuple[str, InstrumentPanelConfig]] = []
-        for option, kind in (
-            ("wait_temperature", InstrumentKind.TEMPERATURE),
-            ("wait_field", InstrumentKind.FIELD),
-        ):
-            if p.get(option) is not True:
-                continue
-            panel = self.instruments.resolve_control_panel(kind)
-            state = self.instruments.latest[panel.instrument_id].controls[panel.id]
+        for panel in self._wait_panels(command):
+            snapshot = self.instruments.latest.get(panel.instrument_id)
+            state = None if snapshot is None else snapshot.controls.get(panel.id)
+            if state is None or panel.key in self._failed_sets:
+                raise InstrumentError(
+                    f"{panel.display_name} has no confirmed control state for Wait For",
+                    "CONTROL_TARGET_UNAVAILABLE",
+                    panel.key,
+                )
             if state.target is not None or panel.key in self._requested_targets:
                 targets.append((panel.instrument_id, panel))
         if targets:
@@ -1170,6 +1191,33 @@ class SequenceEngine:
     ) -> None:
         await self._wait_for_all_stability(((instrument_id, panel),))
 
+    @staticmethod
+    def _target_confirmed(
+        panel: InstrumentPanelConfig,
+        target: float | None,
+        requested: float | None,
+        timestamp: float,
+        stable: bool,
+        mismatches: dict[str, float],
+    ) -> bool:
+        """移动中允许一次回读滞后。重复检查同一份快照不算新样本。"""
+        if target is None:
+            raise InstrumentError(
+                f"{panel.display_name} stopped reporting its target",
+                "CONTROL_TARGET_UNAVAILABLE",
+                panel.key,
+            )
+        if requested is None or math.isclose(target, requested, rel_tol=1e-9, abs_tol=1e-9):
+            mismatches.pop(panel.key, None)
+            return True
+        if stable or timestamp != mismatches.setdefault(panel.key, timestamp):
+            raise InstrumentError(
+                f"{panel.display_name} reports target {target:g}, but SEQ requested {requested:g}",
+                "CONTROL_TARGET_MISMATCH",
+                panel.key,
+            )
+        return False
+
     async def _wait_for_all_stability(
         self,
         targets: tuple[tuple[str, InstrumentPanelConfig], ...],
@@ -1187,6 +1235,7 @@ class SequenceEngine:
             panel.key: None for _, panel in targets
         }
         warned_keys: set[str] = set()
+        mismatches: dict[str, float] = {}
         while True:
             await self._checkpoint()
             now = self._active_time()
@@ -1198,26 +1247,13 @@ class SequenceEngine:
                     if snapshot is None
                     else snapshot.controls.get(panel.id)
                 )
-                if control_state is not None and control_state.target is None:
-                    raise InstrumentError(
-                        f"{panel.display_name} stopped reporting its target while waiting for stability.",
-                        "CONTROL_TARGET_UNAVAILABLE",
-                        panel.key,
+                if snapshot is not None and control_state is not None:
+                    self._target_confirmed(
+                        panel, control_state.target, self._requested_targets.get(panel.key),
+                        snapshot.timestamp, control_state.stability is StabilityState.STABLE,
+                        mismatches,
                     )
-                if (
-                    control_state is not None
-                    and control_state.stability is StabilityState.STABLE
-                ):
-                    requested = self._requested_targets.get(panel.key)
-                    if requested is not None and not math.isclose(
-                        control_state.target, requested, rel_tol=1e-9, abs_tol=1e-9
-                    ):
-                        raise InstrumentError(
-                            f"{panel.display_name} reports target {control_state.target:g}, "
-                            f"but SEQ requested {requested:g}",
-                            "CONTROL_TARGET_MISMATCH",
-                            panel.key,
-                        )
+                if control_state is not None and control_state.stability is StabilityState.STABLE:
                     unstable_since[panel.key] = None
                     continue
                 all_satisfied = False
@@ -1257,6 +1293,8 @@ class SequenceEngine:
         state = None if snapshot is None else snapshot.controls.get(panel.id)
         return (
             state is not None
+            and state.target is not None
+            and math.isclose(state.target, final, rel_tol=1e-9, abs_tol=1e-9)
             and state.current is not None
             and direction * (state.current - final) >= -tolerance
         )
@@ -1294,10 +1332,17 @@ class SequenceEngine:
         tolerance = panel.stability.tolerance if panel.stability else 0.0
         started = self._active_time()
         warned = False
+        mismatches: dict[str, float] = {}
         while True:
             await self._checkpoint()
             snapshot = self.instruments.latest.get(instrument_id)
             state = None if snapshot is None else snapshot.controls.get(panel.id)
+            if snapshot is not None and state is not None and not self._target_confirmed(
+                panel, state.target, final, snapshot.timestamp,
+                state.stability is StabilityState.STABLE, mismatches,
+            ):
+                await self._interruptible_sleep(self.config.control_poll_interval_seconds)
+                continue
             if state is not None and state.current is not None:
                 if direction * (state.current - final) >= -tolerance:
                     self._report_sweep_end(instrument_id, panel)

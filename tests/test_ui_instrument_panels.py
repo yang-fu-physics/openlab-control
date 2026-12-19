@@ -1219,7 +1219,10 @@ class InstrumentPanelTests(unittest.TestCase):
         self.assertAlmostEqual(field_magnitude_oe(0.02, "T"), 200.0)
         self.assertAlmostEqual(field_magnitude_oe(-15.0, "mT"), 150.0)
         self.assertAlmostEqual(field_magnitude_oe(0.5, "kOe"), 500.0)
-        self.assertIsNone(field_magnitude_oe(300.0, "K"))
+        for unit in ("K", "kg", "g", "t"):
+            self.assertIsNone(field_magnitude_oe(300.0, unit))
+        self.assertEqual(field_magnitude_oe(200, "G"), 200)
+        self.assertEqual(field_magnitude_oe(0.2, "kG"), 200)
         self.assertEqual(HIGH_FIELD_WARNING_OE, 100.0)
 
         config = load_simulated_config()
