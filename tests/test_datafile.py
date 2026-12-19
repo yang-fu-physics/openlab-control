@@ -179,6 +179,46 @@ class DatafileTests(unittest.TestCase):
                 "8",
             )
 
+    def test_compact_temperature_uses_sample_panel_when_field_is_primary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = load_config(write_simulated_configuration(Path(temp)))
+            temperature, field, _ = config.instrument_instances
+            probe = replace(temperature.readings[0], key="probe", decimals=None)
+            combined = replace(
+                field,
+                readings=(*field.readings, probe),
+                auxiliary_readings=("probe",),
+                panels=(
+                    replace(field.panels[0], order=1),
+                    replace(
+                        temperature.panels[0], instrument_id=field.id, order=2,
+                        id="temperature", control_id="temperature", reading="probe",
+                    ),
+                ),
+            )
+            config = replace(
+                config,
+                instrument_instances=(combined,),
+                logging=replace(config.logging, compact_measurement_data=True),
+            )
+            logger = DatRunLogger(config, EventManager())
+            paths = logger.open_run("compact.seq", "T Measure\nT End Sequence\n", ())
+            missing = object()
+            values = (4.1234, None, missing, True, "bad", float("nan"), float("inf"))
+            for value in values:
+                snapshot = InstrumentSnapshot(
+                    field.id, field.display_name, field.kind, time.monotonic(),
+                    field.unit, -1200.0,
+                    metrics={} if value is missing else {
+                        "probe": InstrumentMetric("Probe", value, "K", 3)
+                    },
+                )
+                logger.write_measurement_row({field.id: snapshot}, {}, "Measure")
+            logger.close()
+            data = paths.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
+            rows = list(csv.DictReader(data.splitlines()))
+            self.assertEqual([row["Temp"] for row in rows], ["4.123"] + [""] * (len(values) - 1))
+
     def test_compact_duplicate_module_columns_use_instance_names(
         self,
     ) -> None:

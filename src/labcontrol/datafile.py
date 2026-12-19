@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import shutil
 import time
 from dataclasses import dataclass
@@ -733,11 +734,15 @@ class DatRunLogger:
                 continue
             for panel in controller_panels:
                 state = snapshot.controls[panel.id]
+                kind = {
+                    "sample_temp": InstrumentKind.TEMPERATURE,
+                    "field": InstrumentKind.FIELD,
+                }.get(panel.role, instrument.kind)
                 reading = instrument.reading(panel.reading)
                 decimals = (
                     reading.decimals
                     if reading.decimals is not None
-                    else control_decimals(instrument.kind, reading.unit)
+                    else control_decimals(kind, reading.unit)
                 )
                 row.extend(
                     [
@@ -967,22 +972,27 @@ class DatRunLogger:
                     if not panel.enabled or panel.role != "sample_temp":
                         continue
                     snapshot = snapshots.get(instrument.id)
-                    value = (
-                        None
-                        if snapshot is None or not snapshot.connected
-                        else snapshot.current
-                    )
+                    value = None
+                    if snapshot is not None and snapshot.connected:
+                        if panel.reading == instrument.main_reading:
+                            value = snapshot.current
+                        else:
+                            metric = snapshot.metrics.get(panel.reading)
+                            value = None if metric is None else metric.value
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                    ):
+                        row.append("")
+                        continue
                     reading = instrument.reading(panel.reading)
                     decimals = (
                         reading.decimals
                         if reading.decimals is not None
-                        else control_decimals(instrument.kind, reading.unit)
+                        else control_decimals(InstrumentKind.TEMPERATURE, reading.unit)
                     )
-                    row.append(
-                        ""
-                        if value is None
-                        else fixed_number(value, decimals)
-                    )
+                    row.append(fixed_number(value, decimals))
             for module in self._module_descriptors:
                 values = module_values.get(module.id, {})
                 for column in module.columns:
