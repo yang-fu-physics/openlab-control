@@ -57,18 +57,17 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..alarm_settings import AlarmSettingsStore
 from ..config import AppConfig, InstrumentConfig
+from ..instrument_manager import control_block_reason
 from ..instruments.frontend_api import InstrumentUIAPI
 from ..instruments.manifest import SystemInstrumentDescriptor
 from ..formatting import control_decimals, fixed_number
 from ..models import (
-    InstrumentConnectionState,
     InstrumentKind,
     InstrumentSnapshot,
     EventNotice,
     RunProgress,
     RunState,
     Severity,
-    StabilityState,
 )
 from ..module_commands import (
     ModuleCommandSpec,
@@ -3014,9 +3013,6 @@ class MainWindow(QMainWindow):
             if snapshot is None or not snapshot.connected:
                 continue
             instrument = self.config.instrument(panel.instrument_id)
-            is_field = panel.role == "field" or snapshot.kind is InstrumentKind.FIELD
-            if not is_field:
-                continue
             if panel.template == "controller":
                 control_state = snapshot.controls.get(panel.id)
                 value = None if control_state is None else control_state.current
@@ -3073,32 +3069,7 @@ class MainWindow(QMainWindow):
         ):
             self.run_button.setEnabled(False)
             return
-        reason = ""
-        for config in self.config.instrument_instances:
-            if not any(
-                panel.enabled
-                and panel.template == "controller"
-                and panel.role != "none"
-                for panel in config.panels
-            ):
-                continue
-            snapshot = self.current_snapshots.get(config.id)
-            if snapshot is None:
-                reason = f"Waiting for {config.display_name}"
-                break
-            if (
-                not snapshot.connected
-                or snapshot.connection_state
-                is not InstrumentConnectionState.CONNECTED
-            ):
-                reason = (
-                    snapshot.message
-                    or f"{config.display_name} is not connected"
-                )
-                break
-            if snapshot.stability is StabilityState.STALE:
-                reason = f"{config.display_name} reading is stale"
-                break
+        reason = control_block_reason(self.config, self.current_snapshots)
         self.run_button.setEnabled(not reason)
         self.run_button.setToolTip(
             reason

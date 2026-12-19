@@ -356,13 +356,12 @@ class MeasurementModuleService:
         finally:
             if self._fresh_system_task is task and task.done():
                 self._fresh_system_task = None
-        merged = self.instruments.snapshots()
-        if measured:
-            for instrument_id, snapshot in measured.items():
-                merged[instrument_id] = self._merge_measurement_snapshot(
-                    merged.get(instrument_id),
-                    snapshot,
-                )
+        # 失败的仪表不在 measured 中。不得把其上一次轮询值写入本次测量。
+        cached = self.instruments.snapshots()
+        merged = {
+            key: self._merge_measurement_snapshot(cached.get(key), sample)
+            for key, sample in measured.items()
+        }
         self._fresh_system_snapshots = deepcopy(merged)
         self._fresh_system_completed_at = time.monotonic()
         return merged

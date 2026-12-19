@@ -114,6 +114,22 @@ def _receive_message(connection: Connection) -> dict[str, Any]:
     return dict(value)
 
 
+def _hold_payload(value: object) -> dict[str, float] | None:
+    """在 IPC 序列化前区分无返回值和非法返回值，两种客户端共用。"""
+    if value is None:
+        return None
+    if isinstance(value, dict) and set(value) == {"target", "rate"}:
+        try:
+            if all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in value.values()
+            ) and value["rate"] > 0:
+                return {"target": float(value["target"]), "rate": float(value["rate"])}
+        except OverflowError:
+            pass
+    raise InstrumentError("Hold returned an invalid target or rate", "HOLD_UNCONFIRMED")
+
+
 def _reading_payload(reading: object) -> dict[str, Any]:
     """验证驱动边界，只允许文档声明的 JSON 标量读数。"""
 
@@ -160,7 +176,7 @@ def _reading_payload(reading: object) -> dict[str, Any]:
                 "Instrument reading controls must be a dictionary",
                 "INVALID_INSTRUMENT_READING",
             )
-        control_allowed = {"target", "rate", "moving", "ready"}
+        control_allowed = {"target", "rate", "moving", "ready", "use_commanded_target"}
         normalized_controls: dict[str, dict[str, Any]] = {}
         for control_id, raw_state in raw_controls.items():
             if not isinstance(control_id, str) or not isinstance(raw_state, dict):
@@ -173,6 +189,14 @@ def _reading_payload(reading: object) -> dict[str, Any]:
                 raise InstrumentError(
                     f"Instrument control {control_id!r} contains unknown fields: "
                     + ", ".join(sorted(unknown_control_fields)),
+                    "INVALID_INSTRUMENT_READING",
+                )
+            use_commanded = raw_state.get("use_commanded_target", False)
+            if not isinstance(use_commanded, bool) or (
+                use_commanded and ("target" in raw_state or "rate" in raw_state)
+            ):
+                raise InstrumentError(
+                    f"Instrument control {control_id!r} has invalid target source",
                     "INVALID_INSTRUMENT_READING",
                 )
             for key in ("target", "rate"):
@@ -371,7 +395,7 @@ def instrument_worker_main(connection: Connection, spec: InstrumentWorkerSpec) -
                     control=str(payload["control"]),
                 )
             elif action == "hold":
-                value = backend.hold(control=str(payload["control"]))
+                value = _hold_payload(backend.hold(control=str(payload["control"])))
             elif action == "execute_sequence_command":
                 value = backend.execute_sequence_command(
                     str(payload["command_id"])
@@ -905,8 +929,8 @@ class IsolatedInstrumentClient:
             },
         )
 
-    async def hold(self, *, control: str) -> None:
-        await self._request("hold", {"control": control})
+    async def hold(self, *, control: str) -> dict[str, float] | None:
+        return await self._request("hold", {"control": control}) or None
 
     async def execute_sequence_command(self, command_id: str) -> None:
         await self._request(
@@ -1003,8 +1027,8 @@ class InProcessInstrumentClient:
             control=control,
         )
 
-    async def hold(self, *, control: str) -> None:
-        await asyncio.to_thread(self.backend.hold, control=control)
+    async def hold(self, *, control: str) -> dict[str, float] | None:
+        return _hold_payload(await asyncio.to_thread(self.backend.hold, control=control))
 
     async def execute_sequence_command(self, command_id: str) -> None:
         await asyncio.to_thread(

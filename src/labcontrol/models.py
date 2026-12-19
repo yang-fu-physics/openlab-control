@@ -97,6 +97,7 @@ class InstrumentControlState:
     activity: InstrumentActivity = InstrumentActivity.IDLE
     stability: StabilityState = StabilityState.NOT_APPLICABLE
     ready: bool | None = None
+    use_commanded_target: bool = False
 
 
 @dataclass(slots=True)
