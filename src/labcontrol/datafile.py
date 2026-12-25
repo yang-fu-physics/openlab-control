@@ -820,18 +820,17 @@ class DatRunLogger:
             return fixed_number(number, min_decimals)
         if declared_decimals is not None:
             return fixed_number(number, max(min_decimals, declared_decimals))
+        if number == 0.0:
+            return fixed_number(0.0, min_decimals)
         rounded = round(number, min_decimals)
-        if math.isclose(
+        if rounded != 0.0 and math.isclose(
             number,
             rounded,
-            rel_tol=1e-12,
-            abs_tol=10.0 ** -(min_decimals + 6),
+            rel_tol=1e-14,
+            abs_tol=0.0,
         ):
             return fixed_number(number, min_decimals)
-        rendered = f"{number:.12f}".rstrip("0").rstrip(".")
-        if rendered in ("", "-0"):
-            return f"{number:.12g}"
-        return rendered
+        return repr(number)
 
     def write_module_row(
         self,

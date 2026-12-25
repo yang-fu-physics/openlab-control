@@ -547,6 +547,44 @@ class DatafileTests(unittest.TestCase):
             self.assertEqual(row_undeclared["field_primary.temp.Target(K)"], "4.1234")
             self.assertEqual(row_undeclared["field_primary.temp.Rate(K/min)"], "0.0005")
 
+            # reading.decimals=0 且未声明控制精度时，极小非零速率及超 12 位小数不得归零或截断。
+            zero_dec_reading = replace(field_aux, decimals=0)
+            tiny_temp_primary = replace(
+                temp_primary_undeclared,
+                readings=(temperature.readings[0], zero_dec_reading),
+            )
+            tiny_config = replace(config, instrument_instances=(tiny_temp_primary,))
+            tiny_snapshots = {
+                "temp_primary": replace(
+                    snapshots["temp_primary"],
+                    controls={
+                        "main": snapshots["temp_primary"].controls["main"],
+                        "field": InstrumentControlState(
+                            current=10.0,
+                            target=1.00000000000025,
+                            rate_per_minute=0.000001,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                )
+            }
+            logger_tiny = DatRunLogger(tiny_config, EventManager())
+            paths_tiny = logger_tiny.open_run(
+                "tiny_rate.seq",
+                "T End Sequence\n",
+                (),
+                instrument_snapshots=tiny_snapshots,
+            )
+            logger_tiny.write_instrument_status(tiny_snapshots, force=True)
+            logger_tiny.close()
+
+            status_tiny = paths_tiny.instrument_status_file.read_text(encoding="utf-8")
+            row_tiny = next(csv.DictReader(status_tiny.split("[Data]\n", 1)[1].splitlines()))
+            self.assertEqual(row_tiny["temp_primary.field.Current(Oe)"], "10")
+            self.assertEqual(float(row_tiny["temp_primary.field.Target(Oe)"]), 1.00000000000025)
+            self.assertEqual(float(row_tiny["temp_primary.field.Rate(Oe/min)"]), 0.000001)
+            self.assertNotEqual(row_tiny["temp_primary.field.Rate(Oe/min)"], "0")
+
     def test_compact_duplicate_module_columns_use_instance_names(
         self,
     ) -> None:
