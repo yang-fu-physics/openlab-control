@@ -749,16 +749,6 @@ class DatRunLogger:
                     if state.target is None
                     else panel.target_precision(state.target)
                 )
-                target_decimals = (
-                    current_decimals
-                    if target_precision is None
-                    else max(current_decimals, target_precision)
-                )
-                rate_decimals = (
-                    current_decimals
-                    if panel.rate_decimals is None
-                    else max(current_decimals, panel.rate_decimals)
-                )
                 row.extend(
                     [
                         (
@@ -769,12 +759,20 @@ class DatRunLogger:
                         (
                             ""
                             if state.target is None
-                            else fixed_number(state.target, target_decimals)
+                            else self._format_control_setting(
+                                state.target,
+                                current_decimals,
+                                target_precision,
+                            )
                         ),
                         (
                             ""
                             if state.rate_per_minute is None
-                            else fixed_number(state.rate_per_minute, rate_decimals)
+                            else self._format_control_setting(
+                                state.rate_per_minute,
+                                current_decimals,
+                                panel.rate_decimals,
+                            )
                         ),
                         state.activity.value,
                         state.stability.value,
@@ -808,6 +806,32 @@ class DatRunLogger:
         ):
             self._instrument_status_handle.flush()
         return True
+
+    @staticmethod
+    def _format_control_setting(
+        value: float,
+        min_decimals: int,
+        declared_decimals: int | None,
+    ) -> str:
+        """格式化状态日志中的目标或速率，未声明控制精度时不截断更精细的有效小数。"""
+
+        number = float(value)
+        if not math.isfinite(number):
+            return fixed_number(number, min_decimals)
+        if declared_decimals is not None:
+            return fixed_number(number, max(min_decimals, declared_decimals))
+        rounded = round(number, min_decimals)
+        if math.isclose(
+            number,
+            rounded,
+            rel_tol=1e-12,
+            abs_tol=10.0 ** -(min_decimals + 6),
+        ):
+            return fixed_number(number, min_decimals)
+        rendered = f"{number:.12f}".rstrip("0").rstrip(".")
+        if rendered in ("", "-0"):
+            return f"{number:.12g}"
+        return rendered
 
     def write_module_row(
         self,

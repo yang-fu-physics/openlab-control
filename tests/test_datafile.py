@@ -36,6 +36,7 @@ from labcontrol.models import (  # noqa: E402
     StabilityState,
 )
 from labcontrol.instrument_manager import InstrumentManager  # noqa: E402
+from labcontrol.instruments.base import InstrumentWarning  # noqa: E402
 from labcontrol.measurement.manifest import ModuleColumn, load_manifest  # noqa: E402
 from labcontrol.measurement.service import MeasurementModuleService  # noqa: E402
 from tests.configuration_fixtures import write_simulated_configuration  # noqa: E402
@@ -312,6 +313,48 @@ class DatafileTests(unittest.TestCase):
                     data = paths.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
                     rows = list(csv.DictReader(data.splitlines()))
                     self.assertEqual([row["Temp"] for row in rows], ["", "", "4.568"])
+
+                    # 4) 经真实驱动校验边界返回 NaN/Inf 或抛出 InstrumentWarning 时，不得写出缓存旧温度。
+                    logger2 = DatRunLogger(config, events)
+                    paths2 = logger2.open_run(
+                        "compact_measure_fail.seq",
+                        "T Measure\nT End Sequence\n",
+                        (),
+                        instrument_snapshots=manager.snapshots(),
+                    )
+                    try:
+                        original_read_measurement = client.read_measurement
+                        # 恢复真实 InProcessInstrumentClient.read_measurement（走 _reading_payload 校验）。
+                        client.read_measurement = type(client).read_measurement.__get__(client)
+                        backend_calls = iter(
+                            [
+                                {"value": -1200.0, "auxiliary": {"probe": float("nan")}},
+                                {"value": -1200.0, "auxiliary": {"probe": float("inf")}},
+                                InstrumentWarning("temp sensor busy", "TEMP_READ"),
+                            ]
+                        )
+
+                        def failing_backend_measurement():
+                            item = next(backend_calls)
+                            if isinstance(item, Exception):
+                                raise item
+                            return item
+
+                        with patch.object(
+                            client.backend,
+                            "read_measurement",
+                            side_effect=failing_backend_measurement,
+                        ):
+                            for step in ("nan", "inf", "warning"):
+                                modules._fresh_system_completed_at = 0.0
+                                await modules.measure_all(logger2, f"Measure {step}")
+                        client.read_measurement = original_read_measurement
+                    finally:
+                        logger2.close()
+
+                    data2 = paths2.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
+                    rows2 = list(csv.DictReader(data2.splitlines()))
+                    self.assertEqual([row["Temp"] for row in rows2], ["", "", ""])
                 finally:
                     await manager.disconnect_all()
 
@@ -429,6 +472,80 @@ class DatafileTests(unittest.TestCase):
             self.assertEqual(row["temp_primary.field.Rate(Oe/min)"], "0.001")
             self.assertEqual(row["field_primary.temp.Current(K)"], "4.123")
             self.assertEqual(row["field_primary.temp.Target(K)"], "4.1234")
+            temp_primary_undeclared = replace(
+                temp_primary,
+                panels=(
+                    temp_primary.panels[0],
+                    replace(
+                        temp_primary.panels[1],
+                        setpoint_decimals=None,
+                        fine_setpoint_below=None,
+                        rate_decimals=None,
+                    ),
+                ),
+            )
+            field_primary_undeclared = replace(
+                field_primary,
+                panels=(
+                    field_primary.panels[0],
+                    replace(
+                        field_primary.panels[1],
+                        setpoint_decimals=None,
+                        fine_setpoint_below=None,
+                        rate_decimals=None,
+                    ),
+                ),
+            )
+            undeclared_config = replace(
+                config,
+                instrument_instances=(temp_primary_undeclared, field_primary_undeclared),
+            )
+            undeclared_snapshots = {
+                "temp_primary": replace(
+                    snapshots["temp_primary"],
+                    controls={
+                        "main": snapshots["temp_primary"].controls["main"],
+                        "field": InstrumentControlState(
+                            current=12.3456,
+                            target=12.345,
+                            rate_per_minute=0.001,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                ),
+                "field_primary": replace(
+                    snapshots["field_primary"],
+                    controls={
+                        "main": snapshots["field_primary"].controls["main"],
+                        "temp": InstrumentControlState(
+                            current=4.1234,
+                            target=4.1234,
+                            rate_per_minute=0.0005,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                ),
+            }
+            logger_undeclared = DatRunLogger(undeclared_config, EventManager())
+            paths_undeclared = logger_undeclared.open_run(
+                "mixed_status_undeclared.seq",
+                "T End Sequence\n",
+                (),
+                instrument_snapshots=undeclared_snapshots,
+            )
+            logger_undeclared.write_instrument_status(undeclared_snapshots, force=True)
+            logger_undeclared.close()
+
+            status_undeclared = paths_undeclared.instrument_status_file.read_text(encoding="utf-8")
+            row_undeclared = next(
+                csv.DictReader(status_undeclared.split("[Data]\n", 1)[1].splitlines())
+            )
+            self.assertEqual(row_undeclared["temp_primary.field.Current(Oe)"], "12.35")
+            self.assertEqual(row_undeclared["temp_primary.field.Target(Oe)"], "12.345")
+            self.assertEqual(row_undeclared["temp_primary.field.Rate(Oe/min)"], "0.001")
+            self.assertEqual(row_undeclared["field_primary.temp.Current(K)"], "4.123")
+            self.assertEqual(row_undeclared["field_primary.temp.Target(K)"], "4.1234")
+            self.assertEqual(row_undeclared["field_primary.temp.Rate(K/min)"], "0.0005")
 
     def test_compact_duplicate_module_columns_use_instance_names(
         self,
