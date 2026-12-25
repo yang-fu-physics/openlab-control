@@ -715,15 +715,16 @@ class SequenceEngine:
     ) -> tuple[list[float], int]:
         is_list_mode = str(command.params.get("point_mode", "Linear")).casefold() == "list"
         sweep = str(command.params.get("mode", "Settle")).casefold() == "sweep"
-        # 插值点按面板精度量化，手写 List 点保留原值严格校验。
-        if not is_list_mode:
-            quantized: list[float] = []
-            for point in points:
+        # 仅量化自动生成的中间插值点；用户输入的起止端点与手写 List 点保留原值严格校验。
+        if not is_list_mode and len(points) > 2:
+            quantized: list[float] = [points[0]]
+            for point in points[1:-1]:
                 precision = panel.target_precision(point)
                 if precision is not None:
                     rounded = round(point, precision)
                     point = 0.0 if rounded == 0.0 else rounded
                 quantized.append(point)
+            quantized.append(points[-1])
             points = quantized
 
         instrument_id = panel.instrument_id
@@ -1139,7 +1140,12 @@ class SequenceEngine:
                 self._validate_scan_points(command, panel, rate, points)
                 # 执行时才知道实际极性，预检必须覆盖两种可能的路径。
                 if kind is InstrumentKind.FIELD and command.params.get("nearest_polarity"):
-                    self._validate_scan_points(command, panel, rate, [-v for v in points])
+                    self._validate_scan_points(
+                        command,
+                        panel,
+                        rate,
+                        [0.0 if v == 0.0 else -v for v in points],
+                    )
             elif command.type is CommandType.WAIT:
                 self._wait_panels(command)
             elif command.type is CommandType.INSTRUMENT_COMMAND:

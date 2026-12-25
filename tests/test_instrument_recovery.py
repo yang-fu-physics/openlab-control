@@ -767,6 +767,66 @@ class RecoveryInstrument(SystemInstrument):
         with tempfile.TemporaryDirectory() as temporary:
             asyncio.run(scenario(Path(temporary)))
 
+    def test_worker_preserves_native_connection_reset_for_set_target_and_hold(self) -> None:
+        async def scenario(root: Path, *, operation: str) -> None:
+            commands = root / "commands.log"
+            source = f"""
+from pathlib import Path
+from labcontrol.instruments.base import SystemInstrument
+
+class RecoveryInstrument(SystemInstrument):
+    def open(self):
+        self.current = 290.0
+
+    def close(self):
+        pass
+
+    def read_status(self):
+        return {{"value": self.current, "controls": {{"main": {{
+            "use_commanded_target": True, "ready": True, "moving": False
+        }}}}}}
+
+    def set_target(self, value, rate_per_minute, mode="Settle", *, control):
+        with Path({str(commands)!r}).open("a", encoding="utf-8") as handle:
+            handle.write(f"set:{{value}}\\n")
+        if {operation == "set_target"!r} and value == 250.0:
+            raise ConnectionResetError("peer reset connection")
+        self.current = value
+
+    def hold(self, *, control):
+        with Path({str(commands)!r}).open("a", encoding="utf-8") as handle:
+            handle.write("hold\\n")
+        raise ConnectionResetError("peer reset connection")
+"""
+            manager = self._manager(root, source, EventManager())
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                await manager.set_target("temperature", 290.0, 5.0, control="main")
+                await manager.poll_all()
+                with self.assertRaises(InstrumentError) as raised:
+                    if operation == "set_target":
+                        await manager.set_target("temperature", 250.0, 5.0, control="main")
+                    else:
+                        await manager.hold_instrument("temperature", control="main")
+                self.assertEqual(raised.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+                self.assertEqual(
+                    manager.connection_state("temperature"),
+                    InstrumentConnectionState.FAULTED,
+                )
+                self.assertFalse(manager.control_ready)
+                self.assertNotIn(("temperature", "main"), manager._expected_targets)
+                recorded = commands.read_text(encoding="utf-8").splitlines()
+                expected_log = ["set:290.0", "set:250.0"] if operation == "set_target" else ["set:290.0", "hold"]
+                self.assertEqual(recorded, expected_log)
+            finally:
+                await manager.disconnect_all()
+
+        for operation in ("set_target", "hold"):
+            with self.subTest(operation=operation):
+                with tempfile.TemporaryDirectory() as temporary:
+                    asyncio.run(scenario(Path(temporary), operation=operation))
+
 
 if __name__ == "__main__":
     unittest.main()

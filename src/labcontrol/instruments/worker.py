@@ -528,6 +528,22 @@ def instrument_worker_main(connection: Connection, spec: InstrumentWorkerSpec) -
                 )
             except Exception:
                 break
+        except ConnectionError as exc:
+            try:
+                _send_message(
+                    connection,
+                    {
+                        "type": "response",
+                        "id": request_id,
+                        "ok": False,
+                        "severity": "error",
+                        "message": str(exc) or f"Instrument {action} lost connection",
+                        "code": "LINK_LOST",
+                        "context": action,
+                    },
+                )
+            except Exception:
+                break
         except Exception as exc:
             try:
                 _send_message(

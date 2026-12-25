@@ -914,3 +914,248 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                     write.assert_not_awaited()
                 finally:
                     self.manager.instrument_configs[instrument_id] = original_cfg
+
+    async def test_primary_poll_error_blocks_seq_write_before_slow_sibling_finishes(self) -> None:
+        field = self.manager.instruments["field"]
+        original_field_poll = field.read_status
+        temp_failed = asyncio.Event()
+        release_field = asyncio.Event()
+
+        async def fail_temp():
+            temp_failed.set()
+            raise InstrumentError("malformed payload", "INVALID_INSTRUMENT_READING")
+
+        async def slow_field():
+            await release_field.wait()
+            return await original_field_poll()
+
+        with (
+            patch.object(self.temp, "read_status", side_effect=fail_temp),
+            patch.object(field, "read_status", side_effect=slow_field),
+            patch.object(self.temp, "set_target", AsyncMock()) as write_mock,
+        ):
+            poll_task = asyncio.create_task(self.manager.poll_all())
+            await temp_failed.wait()
+            await asyncio.sleep(0)
+            self.assertFalse(self.manager.control_ready)
+            self.assertIn("INVALID_INSTRUMENT_READING", self.codes)
+            state = await asyncio.wait_for(
+                self.engine.run(
+                    SequenceDocument([Command(CommandType.SET_TEMPERATURE, {"target": 290, "rate": 5})])
+                ),
+                3,
+            )
+            self.assertEqual(state, RunState.FAULTED)
+            write_mock.assert_not_awaited()
+            release_field.set()
+            await poll_task
+
+    async def test_hold_in_flight_blocks_concurrent_run_and_wait_until_readback(self) -> None:
+        sample = self.manager.latest["temperature"]
+        sample.stability = StabilityState.STABLE
+        sample.controls["main"].stability = StabilityState.STABLE
+
+        hold_sent = asyncio.Event()
+        release_readback = asyncio.Event()
+        original_read_status = self.temp.read_status
+
+        async def slow_readback():
+            hold_sent.set()
+            await release_readback.wait()
+            return await original_read_status()
+
+        with patch.object(self.temp, "read_status", side_effect=slow_readback):
+            hold_task = asyncio.create_task(
+                self.manager.hold_instrument("temperature", control="main")
+            )
+            await hold_sent.wait()
+            self.assertFalse(self.manager.control_ready)
+            with self.assertRaises(InstrumentError) as run_error:
+                self.manager.ensure_run_ready()
+            self.assertEqual(run_error.exception.code, "PRIMARY_INSTRUMENT_NOT_READY")
+            with self.assertRaises(InstrumentError) as wait_error:
+                await self.engine._execute_wait(
+                    Command(CommandType.WAIT, {"wait_temperature": True})
+                )
+            self.assertEqual(wait_error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+            release_readback.set()
+            await hold_task
+        self.assertTrue(self.manager.control_ready)
+        self.assertFalse(self.manager.latest["temperature"].controls["main"].hold_unconfirmed)
+
+    async def test_in_process_connection_reset_faults_set_target_and_hold(self) -> None:
+        commanded_reading = {
+            "value": 290.0,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": True,
+                    "moving": False,
+                }
+            },
+        }
+        self.temp.read_status = AsyncMock(return_value=commanded_reading)
+        await self.manager.set_target("temperature", 290.0, 5.0, control="main")
+        await self.manager.poll_all()
+        with patch.object(self.temp.backend, "set_target", side_effect=ConnectionResetError("reset")):
+            with self.assertRaises(InstrumentError) as error:
+                await self.manager.set_target("temperature", 250.0, 5.0, control="main")
+        self.assertEqual(error.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+        self.assertFalse(self.manager.control_ready)
+        self.assertNotIn(("temperature", "main"), self.manager._expected_targets)
+
+        # Hold 路径同样将原生 ConnectionResetError 转入写入结果不明故障态。
+        field = self.manager.instruments["field"]
+        with patch.object(field.backend, "hold", side_effect=ConnectionResetError("reset")):
+            with self.assertRaises(InstrumentError) as hold_error:
+                await self.manager.hold_instrument("field", control="main")
+        self.assertEqual(hold_error.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+        self.assertNotIn(("field", "main"), self.manager._expected_targets)
+        self.assertIn(("field", "main"), self.manager._pending_hold_readbacks)
+
+    async def test_scan_endpoints_are_not_silently_rounded_before_validation(self) -> None:
+        temp_cfg = self.config.instrument("temperature")
+        panel = temp_cfg.panel("main")
+        strict_panel = replace(
+            panel,
+            min_value=1.8,
+            max_value=300.0,
+            setpoint_decimals=3,
+            fine_setpoint_below=None,
+        )
+        strict_temp = replace(
+            temp_cfg,
+            min_value=1.8,
+            max_value=300.0,
+            panels=tuple(strict_panel if p.id == "main" else p for p in temp_cfg.panels),
+        )
+        field_cfg = self.config.instrument("field")
+        field_panel = field_cfg.panel("main")
+        strict_field_panel = replace(
+            field_panel,
+            min_value=-500.0,
+            max_value=90000.0,
+            setpoint_decimals=1,
+            fine_setpoint_below=None,
+        )
+        strict_field = replace(
+            field_cfg,
+            min_value=-500.0,
+            max_value=90000.0,
+            panels=tuple(strict_field_panel if p.id == "main" else p for p in field_cfg.panels),
+        )
+        self.manager.instrument_configs["temperature"] = strict_temp
+        self.manager.instrument_configs["field"] = strict_field
+        self.manager.config = replace(
+            self.manager.config,
+            instrument_instances=tuple(
+                strict_temp
+                if inst.id == "temperature"
+                else (strict_field if inst.id == "field" else inst)
+                for inst in self.manager.config.instrument_instances
+            ),
+        )
+
+        cases = [
+            (
+                "linear_over_max",
+                Command(
+                    CommandType.SCAN_TEMPERATURE,
+                    {"start": 300.0004, "stop": 10.0, "steps": 3, "rate": 5.0},
+                ),
+                "TARGET_OUT_OF_RANGE",
+            ),
+            (
+                "linear_over_precision",
+                Command(
+                    CommandType.SCAN_TEMPERATURE,
+                    {"start": 100.0, "stop": 10.1234, "steps": 3, "rate": 5.0},
+                ),
+                "SETPOINT_PRECISION",
+            ),
+            (
+                "log_over_max",
+                Command(
+                    CommandType.SCAN_TEMPERATURE,
+                    {"point_mode": "Log", "start": 10.0, "stop": 300.0004, "steps": 4, "rate": 5.0},
+                ),
+                "TARGET_OUT_OF_RANGE",
+            ),
+            (
+                "nearest_polarity_over_precision",
+                Command(
+                    CommandType.SCAN_FIELD,
+                    {
+                        "start": 100.0,
+                        "stop": 400.12,
+                        "steps": 3,
+                        "rate": 500.0,
+                        "unit": "Oe",
+                        "nearest_polarity": True,
+                    },
+                ),
+                "SETPOINT_PRECISION",
+            ),
+            (
+                "nearest_polarity_inverted_over_min",
+                Command(
+                    CommandType.SCAN_FIELD,
+                    {
+                        "start": 100.0,
+                        "stop": 500.04,
+                        "steps": 3,
+                        "rate": 500.0,
+                        "unit": "Oe",
+                        "nearest_polarity": True,
+                    },
+                ),
+                "SETPOINT_PRECISION",
+            ),
+            (
+                "nearest_polarity_inverted_over_min_exact",
+                Command(
+                    CommandType.SCAN_FIELD,
+                    {
+                        "start": 100.0,
+                        "stop": 500.1,
+                        "steps": 3,
+                        "rate": 500.0,
+                        "unit": "Oe",
+                        "nearest_polarity": True,
+                    },
+                ),
+                "TARGET_OUT_OF_RANGE",
+            ),
+        ]
+        for name, command, expected_code in cases:
+            with self.subTest(case=name):
+                self.codes.clear()
+                with patch.object(self.manager, "set_target", AsyncMock(return_value=True)) as write:
+                    state = await asyncio.wait_for(
+                        self.engine.run(SequenceDocument([command])), 3
+                    )
+                self.assertEqual(state, RunState.FAULTED)
+                self.assertIn(expected_code, self.codes)
+                write.assert_not_awaited()
+
+        # 合法端点在自动插值产生的非整除中间点上仍应正常通过预检。
+        self.codes.clear()
+        self.engine._wait_for_stability = AsyncMock()
+        with patch.object(self.manager, "set_target", AsyncMock(return_value=True)) as write:
+            state = await asyncio.wait_for(
+                self.engine.run(
+                    SequenceDocument([
+                        Command(
+                            CommandType.SCAN_TEMPERATURE,
+                            {"start": 10.0, "stop": 20.0, "steps": 4, "rate": 5.0},
+                        )
+                    ])
+                ),
+                3,
+            )
+        self.assertEqual(state, RunState.COMPLETED)
+        self.assertEqual(
+            [call.args[1] for call in write.await_args_list],
+            [10.0, 13.333, 16.667, 20.0],
+        )

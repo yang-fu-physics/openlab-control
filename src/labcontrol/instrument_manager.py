@@ -566,10 +566,18 @@ class InstrumentManager:
 
         for config in self.config.instrument_instances:
             state = self._connection_states[config.id]
+            panels = self._controller_panels(config)
             if state is not InstrumentConnectionState.CONNECTED and any(
-                panel.role != "none" for panel in self._controller_panels(config)
+                panel.role != "none" for panel in panels
             ):
                 return f"{config.display_name} is {state.value}"
+            for panel in panels:
+                if (
+                    panel.role != "none"
+                    and (config.id, panel.control_id)
+                    in self._pending_hold_readbacks
+                ):
+                    return f"{panel.display_name} Hold target has not been confirmed"
         return control_block_reason(self.config, self.latest)
 
     def ensure_run_ready(self) -> None:
@@ -1048,6 +1056,12 @@ class InstrumentManager:
                         "INSTRUMENT_OPERATION_TIMEOUT",
                         operation,
                     ) from exc
+                except ConnectionError as exc:
+                    raise InstrumentError(
+                        f"{config.display_name} {operation} lost connection: {exc}",
+                        "LINK_LOST",
+                        operation,
+                    ) from exc
                 except InstrumentError as exc:
                     if (
                         exc.code == "INSTRUMENT_OPERATION_TIMEOUT"
@@ -1343,29 +1357,27 @@ class InstrumentManager:
             if self._connection_states[instrument_id]
             is InstrumentConnectionState.CONNECTED
         )
-        results = await asyncio.gather(
-            *(
-                self._poll_one(
+        measured: dict[str, InstrumentSnapshot] = {}
+
+        async def poll_one_instrument(
+            instrument_id: str,
+            generation: int,
+        ) -> None:
+            try:
+                snapshot = await self._poll_one(
                     instrument_id,
                     measurement=measurement,
                     expected_generation=generation,
                 )
-                for instrument_id, generation in poll_targets
-            ),
-            return_exceptions=True,
-        )
-        measured: dict[str, InstrumentSnapshot] = {}
-        now = time.monotonic()
-        for (instrument_id, generation), result in zip(poll_targets, results, strict=True):
-            if isinstance(result, _StalePollAborted):
-                continue
-            if isinstance(result, Exception):
+            except _StalePollAborted:
+                return
+            except Exception as result:
                 if (
                     self._generation[instrument_id] != generation
                     or self._connection_states[instrument_id]
                     is not InstrumentConnectionState.CONNECTED
                 ):
-                    continue
+                    return
                 if (
                     self.isolate_processes
                     and isinstance(result, InstrumentError)
@@ -1373,12 +1385,15 @@ class InstrumentManager:
                     and self._recoverable_read_error(result)
                 ):
                     self._begin_recovery(instrument_id, result)
-                    continue
-                severity = Severity.WARNING if isinstance(result, InstrumentWarning) else Severity.ERROR
+                    return
+                severity = (
+                    Severity.WARNING
+                    if isinstance(result, InstrumentWarning)
+                    else Severity.ERROR
+                )
                 code = getattr(result, "code", "POLL_FAILED")
                 context = getattr(result, "context", "")
                 self._poll_issues[instrument_id].add((code, context))
-                self.events.report(severity, instrument_id, code, str(result), context)
                 if (
                     not isinstance(result, InstrumentWarning)
                     and (
@@ -1393,18 +1408,35 @@ class InstrumentManager:
                     )
                 elif not measurement:
                     self._invalidate_stability_on_poll_failure(instrument_id)
-            else:
-                measured[instrument_id] = result
-                self.events.resolve(instrument_id, "POLL_FAILED")
-                for code, context in self._poll_issues[instrument_id]:
-                    self.events.resolve(instrument_id, code, context)
-                self._poll_issues[instrument_id].clear()
+                self.events.report(
+                    severity, instrument_id, code, str(result), context
+                )
+                if not measurement:
+                    self._update_stale_state(
+                        instrument_id,
+                        time.monotonic(),
+                        poll_succeeded=False,
+                    )
+                return
+
+            measured[instrument_id] = snapshot
+            self.events.resolve(instrument_id, "POLL_FAILED")
+            for code, context in self._poll_issues[instrument_id]:
+                self.events.resolve(instrument_id, code, context)
+            self._poll_issues[instrument_id].clear()
             if not measurement:
                 self._update_stale_state(
                     instrument_id,
-                    now,
-                    poll_succeeded=not isinstance(result, Exception),
+                    time.monotonic(),
+                    poll_succeeded=True,
                 )
+
+        await asyncio.gather(
+            *(
+                poll_one_instrument(instrument_id, generation)
+                for instrument_id, generation in poll_targets
+            )
+        )
         return deepcopy(measured if measurement else self.latest)
 
     def _invalidate_stability_on_poll_failure(self, instrument_id: str) -> None:
@@ -2467,11 +2499,30 @@ class InstrumentManager:
                 self._pending_hold_commands.pop(key, None)
 
     def _invalidate_hold_target(self, key: tuple[str, str]) -> None:
-        """Hold 之后，在同一连接确认新目标前不能接受重连状态。"""
+        """Hold 之后，在同一连接确认新目标前不能接受重连状态或放行控制就绪。"""
         self._expected_targets.pop(key, None)
         self._expected_rates.pop(key, None)
         self._pending_hold_commands.pop(key, None)
         self._pending_hold_readbacks.add(key)
+        instrument_id, control = key
+        config = self.instrument_configs.get(instrument_id)
+        if config is None:
+            return
+        snapshot = self.latest.get(instrument_id)
+        for panel in self._controller_panels(config):
+            if panel.control_id != control:
+                continue
+            evaluator = self._stability.get(panel.key)
+            if evaluator is not None:
+                evaluator.invalidate()
+            if snapshot is not None:
+                state = snapshot.controls.get(panel.id)
+                if state is not None:
+                    state.hold_unconfirmed = True
+                    if state.stability is StabilityState.STABLE:
+                        state.stability = StabilityState.SETTLING
+        if snapshot is not None and snapshot.stability is StabilityState.STABLE:
+            snapshot.stability = StabilityState.SETTLING
 
     async def _hold_and_read_back(self, instrument_id: str, control: str) -> None:
         """在同一个仪表锁内执行 Hold 并回读实际设定，供重连核对。"""
@@ -2482,7 +2533,7 @@ class InstrumentManager:
         try:
             command = _hold_payload(await client.hold(control=control))
         except Exception as exc:
-            if isinstance(exc, TimeoutError) or (
+            if isinstance(exc, (TimeoutError, ConnectionError)) or (
                 isinstance(exc, InstrumentError)
                 and (
                     self._uncertain_write_error(exc)
@@ -2527,7 +2578,7 @@ class InstrumentManager:
                     instrument_id,
                 )
         except Exception as exc:
-            if isinstance(exc, TimeoutError) or (
+            if isinstance(exc, (TimeoutError, ConnectionError)) or (
                 isinstance(exc, InstrumentError) and self._recoverable_read_error(exc)
             ):
                 self._pending_hold_commands.pop(key, None)
