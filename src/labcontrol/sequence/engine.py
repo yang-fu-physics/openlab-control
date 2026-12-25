@@ -15,8 +15,9 @@ import inspect
 import json
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import TypeVar
 
 from ..config import AppConfig, InstrumentPanelConfig
 from ..datafile import DatRunLogger
@@ -42,7 +43,12 @@ class SequenceAbort(RuntimeError):
     """内部控制流：把用户 Stop 或已锁存 Error 从任意检查点带回 run()。"""
 
 
+class _SequenceWriteDeferred(Exception):
+    """内部控制流：排队等待仪表锁期间 SEQ 进入 Pause，释放锁后等待恢复。"""
+
+
 ProgressCallback = Callable[[RunProgress], None]
+_WriteResult = TypeVar("_WriteResult")
 
 
 class SequenceEngine:
@@ -549,8 +555,10 @@ class SequenceEngine:
             return
         if command.type in (CommandType.SET_TEMPERATURE, CommandType.SET_FIELD):
             panel, target, rate = self._set_parameters(command)
-            if await self.instruments.set_target(
-                panel.instrument_id, target, rate, control=panel.control_id
+            if await self._run_sequence_instrument_write(
+                lambda: self.instruments.set_target(
+                    panel.instrument_id, target, rate, control=panel.control_id
+                )
             ):
                 self._failed_sets.discard(panel.key)
                 self._requested_targets[panel.key] = target
@@ -567,10 +575,11 @@ class SequenceEngine:
             await self._scan_time(command, path)
             return
         if command.type is CommandType.INSTRUMENT_COMMAND:
-            await self._checkpoint()
-            await self.instruments.execute_sequence_command(
-                command.instrument_id,
-                command.instrument_command_id,
+            await self._run_sequence_instrument_write(
+                lambda: self.instruments.execute_sequence_command(
+                    command.instrument_id,
+                    command.instrument_command_id,
+                )
             )
             await self._checkpoint()
             return
@@ -618,17 +627,18 @@ class SequenceEngine:
 
     def _set_parameters(self, command: Command) -> tuple[InstrumentPanelConfig, float, float]:
         p = command.params
-        if command.type is CommandType.SET_TEMPERATURE:
-            panel = self.instruments.resolve_control_panel(InstrumentKind.TEMPERATURE)
-            return panel, float(p.get("target", 300.0)), float(p.get("rate", 5.0))
-        panel = self.instruments.resolve_control_panel(InstrumentKind.FIELD)
+        is_temperature = command.type is CommandType.SET_TEMPERATURE
+        kind = InstrumentKind.TEMPERATURE if is_temperature else InstrumentKind.FIELD
+        panel = self.instruments.resolve_control_panel(kind)
         config = self.instruments.instrument_configs[panel.instrument_id]
         unit = config.reading(panel.reading).unit
-        source = str(p.get("unit", unit))
+        source = "K" if is_temperature else str(p.get("unit", unit))
+        default_target = 300.0 if is_temperature else 0.0
+        default_rate = 5.0 if is_temperature else 5000.0
         return (
             panel,
-            convert_value(float(p.get("target", 0.0)), source, unit),
-            convert_value(float(p.get("rate", 5000.0)), source, unit),
+            convert_value(float(p.get("target", default_target)), source, unit),
+            convert_value(float(p.get("rate", default_rate)), source, unit),
         )
 
     def _scan_parameters(
@@ -813,12 +823,14 @@ class SequenceEngine:
                     self._current_path = " / ".join(point_path)
                     self._publish(f"{scan_label} ({point_label})")
             else:
-                applied = await self.instruments.set_target(
-                    instrument_id,
-                    point,
-                    rate,
-                    "Settle" if sweep else mode,
-                    control=panel.control_id,
+                applied = await self._run_sequence_instrument_write(
+                    lambda: self.instruments.set_target(
+                        instrument_id,
+                        point,
+                        rate,
+                        "Settle" if sweep else mode,
+                        control=panel.control_id,
+                    )
                 )
                 if not applied:
                     if sweep:
@@ -835,10 +847,11 @@ class SequenceEngine:
                 if point_index == 1:
                     if points[0] == points[-1]:
                         break
-                    # 首点最后一个子命令执行期间也可能收到 Pause、Stop 或 Error。
-                    await self._checkpoint()
-                    if not await self.instruments.set_target(
-                        instrument_id, points[-1], rate, mode, control=panel.control_id
+                    # 首点最后一个子命令执行期间及等待仪表锁期间也可能收到 Pause、Stop 或 Error。
+                    if not await self._run_sequence_instrument_write(
+                        lambda: self.instruments.set_target(
+                            instrument_id, points[-1], rate, mode, control=panel.control_id
+                        )
                     ):
                         break
                     self._failed_sets.discard(panel.key)
@@ -974,11 +987,20 @@ class SequenceEngine:
         if not source.is_absolute():
             base = self._call_stack[-1].parent if self._call_stack else self.config.project_root
             source = (base / source).resolve()
+        else:
+            source = source.resolve()
         if source in self._call_stack:
             raise InstrumentError(f"Circular sequence call detected: {source}", "SEQUENCE_CALL_CYCLE", str(source))
         if source not in self._called_sequences and not source.exists():
             raise InstrumentError(f"Subsequence does not exist: {source}", "SEQUENCE_NOT_FOUND", str(source))
-        result = self._load_called_sequence(source)
+        try:
+            result = self._load_called_sequence(source)
+        except OSError as exc:
+            raise InstrumentError(
+                f"Subsequence could not be read: {source}: {exc}",
+                "SEQUENCE_READ_ERROR",
+                str(source),
+            ) from exc
         if result.has_errors:
             details = "; ".join(issue.message for issue in result.issues if issue.level == "error")
             raise InstrumentError(f"Subsequence parsing failed: {details}", "SEQUENCE_PARSE_ERROR", str(source))
@@ -1042,6 +1064,8 @@ class SequenceEngine:
                 source = Path(str(command.params.get("path", "")))
                 if not source.is_absolute():
                     source = (base_directory / source).resolve()
+                else:
+                    source = source.resolve()
                 if source in call_stack or not source.exists():
                     continue
                 try:
@@ -1071,6 +1095,13 @@ class SequenceEngine:
             effective_enabled = parent_enabled and command.enabled
             if not effective_enabled:
                 continue
+            parameter_issues = validate_command_parameters(command)
+            if parameter_issues:
+                raise InstrumentError(
+                    "Invalid sequence parameter: " + "; ".join(parameter_issues),
+                    "INVALID_SEQUENCE_PARAMETER",
+                    command.raw_text or command.type.value,
+                )
             if command.type in (CommandType.SET_TEMPERATURE, CommandType.SET_FIELD):
                 panel, target, rate = self._set_parameters(command)
                 self.instruments.validate_target(
@@ -1118,14 +1149,37 @@ class SequenceEngine:
             source = Path(str(command.params.get("path", "")))
             if not source.is_absolute():
                 source = (base_directory / source).resolve()
-            if source in call_stack or not source.exists():
-                continue
+            else:
+                source = source.resolve()
+            if source in call_stack:
+                raise InstrumentError(
+                    f"Circular sequence call detected: {source}",
+                    "SEQUENCE_CALL_CYCLE",
+                    str(source),
+                )
+            if source not in self._called_sequences and not source.exists():
+                raise InstrumentError(
+                    f"Subsequence does not exist: {source}",
+                    "SEQUENCE_NOT_FOUND",
+                    str(source),
+                )
             try:
                 result = self._load_called_sequence(source)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise InstrumentError(
+                    f"Subsequence could not be read: {source}: {exc}",
+                    "SEQUENCE_READ_ERROR",
+                    str(source),
+                ) from exc
             if result.has_errors:
-                continue
+                details = "; ".join(
+                    issue.message for issue in result.issues if issue.level == "error"
+                )
+                raise InstrumentError(
+                    f"Subsequence parsing failed: {details}",
+                    "SEQUENCE_PARSE_ERROR",
+                    str(source),
+                )
             invalid_called = self._find_invalid_dynamic_command(
                 result.document.commands,
                 source.parent,
@@ -1166,7 +1220,7 @@ class SequenceEngine:
         for panel in self._wait_panels(command):
             snapshot = self.instruments.latest.get(panel.instrument_id)
             state = None if snapshot is None else snapshot.controls.get(panel.id)
-            if state is None or panel.key in self._failed_sets:
+            if state is None or panel.key in self._failed_sets or state.hold_unconfirmed:
                 raise InstrumentError(
                     f"{panel.display_name} has no confirmed control state for Wait For",
                     "CONTROL_TARGET_UNAVAILABLE",
@@ -1293,6 +1347,7 @@ class SequenceEngine:
         state = None if snapshot is None else snapshot.controls.get(panel.id)
         return (
             state is not None
+            and not state.target_pending_readback
             and state.target is not None
             and math.isclose(state.target, final, rel_tol=1e-9, abs_tol=1e-9)
             and state.current is not None
@@ -1337,7 +1392,10 @@ class SequenceEngine:
             await self._checkpoint()
             snapshot = self.instruments.latest.get(instrument_id)
             state = None if snapshot is None else snapshot.controls.get(panel.id)
-            if snapshot is not None and state is not None and not self._target_confirmed(
+            if snapshot is None or state is None or state.target_pending_readback:
+                await self._interruptible_sleep(self.config.control_poll_interval_seconds)
+                continue
+            if not self._target_confirmed(
                 panel, state.target, final, snapshot.timestamp,
                 state.stability is StabilityState.STABLE, mismatches,
             ):
@@ -1472,6 +1530,34 @@ class SequenceEngine:
                     0.0,
                     time.monotonic() - wait_started,
                 )
+
+    def _ensure_sequence_write_allowed(self) -> None:
+        """在取得仪表锁后、实际下发硬件写指令前复核 Stop/Error/Pause/就绪态。"""
+
+        self._check_control()
+        if not self._pause_gate.is_set() or not bool(
+            getattr(self.instruments, "control_ready", True)
+        ):
+            raise _SequenceWriteDeferred()
+
+    async def _run_sequence_instrument_write(
+        self,
+        action: Callable[[], Awaitable[_WriteResult]],
+    ) -> _WriteResult:
+        """把 SEQ 仪表写入包在检查点与持锁后守卫内，避免排队期间 Stop/Pause 后仍下发。"""
+
+        set_guard = getattr(self.instruments, "set_sequence_write_guard", None)
+        while True:
+            await self._checkpoint()
+            if callable(set_guard):
+                set_guard(self._ensure_sequence_write_allowed)
+            try:
+                return await action()
+            except _SequenceWriteDeferred:
+                continue
+            finally:
+                if callable(set_guard):
+                    set_guard(None)
 
     def _check_control(self) -> None:
         """在当前协程栈中同步抛出已请求的 Stop/Error。"""

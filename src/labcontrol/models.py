@@ -98,6 +98,8 @@ class InstrumentControlState:
     stability: StabilityState = StabilityState.NOT_APPLICABLE
     ready: bool | None = None
     use_commanded_target: bool = False
+    target_pending_readback: bool = False
+    hold_unconfirmed: bool = False
 
 
 @dataclass(slots=True)

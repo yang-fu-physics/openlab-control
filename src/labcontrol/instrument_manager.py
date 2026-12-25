@@ -139,6 +139,8 @@ def control_block_reason(
                 return f"{panel.display_name} has no current reading"
             if state.activity is InstrumentActivity.FAULT:
                 return f"{panel.display_name} is unavailable"
+            if state.hold_unconfirmed:
+                return f"{panel.display_name} Hold target has not been confirmed"
             if (
                 state.stability is StabilityState.STALE
                 or snapshot.stability is StabilityState.STALE
@@ -184,6 +186,7 @@ class InstrumentManager:
         self._stale_instruments: set[str] = set()
         self._unavailable_after_timeout: dict[str, str] = {}
         self._control_owner: str | None = None
+        self._sequence_write_guard: Callable[[], None] | None = None
         self._connection_states: dict[str, InstrumentConnectionState] = {}
         self._recovery_tasks: dict[str, asyncio.Task[None]] = {}
         self._recovery_clients: dict[str, object] = {}
@@ -973,6 +976,8 @@ class InstrumentManager:
             gate = self._operation_gates[instrument_id]
             await gate.acquire(priority)
             try:
+                if origin == "sequence" and self._sequence_write_guard is not None:
+                    self._sequence_write_guard()
                 if operation in {"set_target", "hold"} or operation.startswith(
                     ("sequence_command:", "action:")
                 ):
@@ -1358,6 +1363,8 @@ class InstrumentManager:
                         InstrumentConnectionState.CONNECTED,
                         str(result),
                     )
+                elif not measurement:
+                    self._invalidate_stability_on_poll_failure(instrument_id)
             else:
                 measured[instrument_id] = result
                 self.events.resolve(instrument_id, "POLL_FAILED")
@@ -1371,6 +1378,23 @@ class InstrumentManager:
                     poll_succeeded=not isinstance(result, Exception),
                 )
         return deepcopy(measured if measurement else self.latest)
+
+    def _invalidate_stability_on_poll_failure(self, instrument_id: str) -> None:
+        """完整状态轮询失败但保留连接时，撤销连续判稳证据并暂退缓存稳定态。"""
+
+        config = self.instrument_configs[instrument_id]
+        for panel in self._controller_panels(config):
+            evaluator = self._stability.get(panel.key)
+            if evaluator is not None:
+                evaluator.invalidate()
+        snapshot = self.latest.get(instrument_id)
+        if snapshot is None:
+            return
+        for control_state in snapshot.controls.values():
+            if control_state.stability is StabilityState.STABLE:
+                control_state.stability = StabilityState.SETTLING
+        if snapshot.stability is StabilityState.STABLE:
+            snapshot.stability = StabilityState.SETTLING
 
     def _publish_status(self, instrument_id: str, snapshot: InstrumentSnapshot) -> None:
         config = self.instrument_configs[instrument_id]
@@ -1402,6 +1426,10 @@ class InstrumentManager:
             elif lead.target is not None and control_key not in self._expected_targets:
                 self._expected_targets[control_key] = lead.target
                 self._expected_rates[control_key] = lead.rate_per_minute
+
+            still_unconfirmed = control_key in self._pending_hold_readbacks
+            for state in states:
+                state.hold_unconfirmed = still_unconfirmed
 
             for panel, state in zip(panels, states, strict=True):
                 evaluator = self._stability.get(panel.key)
@@ -2100,6 +2128,14 @@ class InstrumentManager:
         self._expected_rates[control_key] = rate_per_minute
         config = self.instrument_configs[instrument_id]
         snapshot = self.latest.get(instrument_id)
+        if snapshot is not None:
+            for panel in self._controller_panels(config):
+                if panel.control_id != control:
+                    continue
+                state = snapshot.controls.get(panel.id)
+                if state is not None:
+                    state.target_pending_readback = True
+                    state.hold_unconfirmed = False
         # 写入成功不能替代故障后的完整有效轮询。
         if (
             snapshot is not None
@@ -2391,8 +2427,21 @@ class InstrumentManager:
         key = (instrument_id, control)
         try:
             command = _hold_payload(await client.hold(control=control))
-        except InstrumentError as exc:
-            if exc.code == "HOLD_UNCONFIRMED":
+        except Exception as exc:
+            if isinstance(exc, TimeoutError) or (
+                isinstance(exc, InstrumentError)
+                and (
+                    self._uncertain_write_error(exc)
+                    or self._recoverable_read_error(exc)
+                )
+            ):
+                self._invalidate_hold_target(key)
+                raise InstrumentError(
+                    f"Hold failed during communication: {exc}",
+                    "INSTRUMENT_WRITE_RESULT_UNKNOWN",
+                    instrument_id,
+                ) from exc
+            if isinstance(exc, InstrumentError) and exc.code == "HOLD_UNCONFIRMED":
                 # 返回值非法时，硬件可能已经执行了 Hold。
                 self._invalidate_hold_target(key)
                 self._mark_snapshot_unavailable(
@@ -2487,6 +2536,7 @@ class InstrumentManager:
                 return False
             except InstrumentError as exc:
                 if self._uncertain_write_error(exc):
+                    self._invalidate_hold_target((instrument_id, control))
                     await self._fault_uncertain_write(
                         instrument_id,
                         "hold",
@@ -2549,6 +2599,7 @@ class InstrumentManager:
                 and not isinstance(exc, InstrumentWarning)
                 and self._uncertain_write_error(exc)
             ):
+                self._invalidate_hold_target((instrument_id, control))
                 await self._fault_uncertain_write(
                     instrument_id,
                     "hold",
@@ -2563,6 +2614,14 @@ class InstrumentManager:
             severity = Severity.WARNING if isinstance(exc, InstrumentWarning) else Severity.ERROR
             self.events.report(severity, instrument_id, exc.code, str(exc), exc.context)
             raise
+
+    def set_sequence_write_guard(
+        self,
+        guard: Callable[[], None] | None,
+    ) -> None:
+        """设置 SEQ 写操作取得仪表锁后的最终放行检查。"""
+
+        self._sequence_write_guard = guard
 
     def acquire_sequence_control(self) -> None:
         """由运行时在 SEQ 开始前取得唯一控制租约。"""

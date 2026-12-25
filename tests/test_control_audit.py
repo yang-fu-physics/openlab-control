@@ -19,7 +19,7 @@ from labcontrol.events import EventManager
 from labcontrol.instrument_manager import InstrumentManager
 from labcontrol.instruments.base import InstrumentError, InstrumentWarning
 from labcontrol.measurement.service import MeasurementModuleService
-from labcontrol.models import InstrumentActivity, RunState, StabilityState
+from labcontrol.models import InstrumentActivity, RunState, Severity, StabilityState
 from labcontrol.sequence.engine import SequenceEngine
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.ui.main_window import MainWindow
@@ -517,3 +517,272 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         polled = (await self.manager.poll_all())["temperature"]
         self.assertIsNone(polled.target)
         self.assertIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+        self.assertTrue(polled.controls["main"].hold_unconfirmed)
+        self.assertFalse(self.manager.control_ready)
+        with self.assertRaises(InstrumentError) as wait_error:
+            await self.engine._execute_wait(Command(CommandType.WAIT, {"wait_temperature": True}))
+        self.assertEqual(wait_error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+    async def test_sweep_endpoint_queued_on_lock_respects_stop_pause_and_error(self) -> None:
+        for trigger in ("stop", "error", "pause"):
+            with self.subTest(trigger=trigger):
+                gate = self.manager._operation_gates["temperature"]
+                scan = Command(
+                    CommandType.SCAN_TEMPERATURE,
+                    {"start": 300, "stop": 120, "steps": 2, "rate": 5, "mode": "Sweep"},
+                    [Command(CommandType.REMARK, {"text": "point1"})],
+                )
+                self.engine._wait_for_stability = AsyncMock()
+                original_set_target = self.temp.set_target
+                writes = []
+                lock_held = asyncio.Event()
+                release_lock = asyncio.Event()
+
+                async def hold_lock() -> None:
+                    await gate.acquire(20)
+                    try:
+                        lock_held.set()
+                        await release_lock.wait()
+                    finally:
+                        gate.release()
+
+                holder_task: asyncio.Task[None] | None = None
+
+                async def record_write(value, rate, mode="Settle", *, control):
+                    writes.append(value)
+                    return await original_set_target(value, rate, mode, control=control)
+
+                original_execute = self.engine._execute_commands
+
+                async def execute_and_lock(commands, prefix):
+                    nonlocal holder_task
+                    await original_execute(commands, prefix)
+                    if any(cmd.type is CommandType.REMARK for cmd in commands) and holder_task is None:
+                        holder_task = asyncio.create_task(hold_lock())
+                        await lock_held.wait()
+
+                async def driver() -> RunState:
+                    return await self.engine.run(SequenceDocument([scan]))
+
+                with (
+                    patch.object(self.temp, "set_target", side_effect=record_write),
+                    patch.object(self.engine, "_execute_commands", side_effect=execute_and_lock),
+                ):
+                    run_task = asyncio.create_task(driver())
+                    await lock_held.wait()
+                    # 让终点写入进入仪表锁等待队列。
+                    for _ in range(20):
+                        if gate._waiters:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(gate._waiters)
+                    if trigger == "stop":
+                        self.engine.request_stop()
+                    elif trigger == "error":
+                        self.manager.events.report(
+                            Severity.ERROR, "test", "SIM_FATAL", "fatal error during lock wait"
+                        )
+                    else:
+                        self.engine.pause()
+                    release_lock.set()
+                    assert holder_task is not None
+                    await holder_task
+                    if trigger == "pause":
+                        await asyncio.sleep(0.05)
+                        self.assertEqual(writes, [300])
+                        self.engine.request_stop()
+                    state = await asyncio.wait_for(run_task, 3)
+                expected_state = RunState.FAULTED if trigger == "error" else RunState.STOPPED
+                self.assertEqual(state, expected_state)
+                self.assertEqual(writes, [300])
+
+    async def test_sweep_waits_for_post_write_readback_within_tolerance_and_duplicate_start(self) -> None:
+        # 1) 0 -> 10 Oe 在默认 20 Oe 容差内：后端忽略写入时，必须等待真实回读并报目标不匹配。
+        field = self.manager.instruments["field"]
+        field.backend._current = 0.0
+        field.backend._target = 0.0
+        await self.manager.poll_all()
+        self.engine._wait_for_stability = AsyncMock()
+        self.modules.measure_all = AsyncMock()
+        scan = Command(
+            CommandType.SCAN_FIELD,
+            {"start": 0.0, "stop": 10.0, "steps": 2, "rate": 500.0, "unit": "Oe", "mode": "Sweep"},
+            [Command(CommandType.MEASURE)],
+        )
+
+        async def noop_endpoint(value, rate, mode="Settle", *, control):
+            if value == 0.0:
+                field.backend._target = 0.0
+                field.backend._current = 0.0
+
+        async def poll_once(_):
+            await self.manager.poll_all()
+
+        with (
+            patch.object(field, "set_target", side_effect=noop_endpoint),
+            patch.object(self.engine, "_interruptible_sleep", side_effect=poll_once) as sleep_mock,
+        ):
+            state = await asyncio.wait_for(self.engine.run(SequenceDocument([scan])), 3)
+        self.assertEqual(state, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.assertGreaterEqual(sleep_mock.await_count, 1)
+        self.assertEqual(self.modules.measure_all.await_count, 1)
+
+        # 2) 重复起始阈值 List [300, 300, 290]：终点写入后必须等到至少一次新回读才触发第 2 点采集。
+        self.temp.backend._current = 300.0
+        self.temp.backend._target = 300.0
+        await self.manager.poll_all()
+        list_scan = Command(
+            CommandType.SCAN_TEMPERATURE,
+            {"point_mode": "List", "points": "[300, 300, 290]", "rate": 5.0, "mode": "Sweep"},
+            [Command(CommandType.MEASURE)],
+        )
+        measure_timestamps = []
+
+        async def record_measure(*args, **kwargs):
+            measure_timestamps.append(self.manager.latest["temperature"].timestamp)
+
+        poll_steps = iter((299.5, 290.0))
+
+        async def advance_poll(_):
+            self.temp.backend._current = next(poll_steps, 290.0)
+            await self.manager.poll_all()
+            self.manager.latest["temperature"].timestamp += 1.0
+
+        self.modules.measure_all = AsyncMock(side_effect=record_measure)
+        with patch.object(self.engine, "_interruptible_sleep", side_effect=advance_poll):
+            state = await asyncio.wait_for(self.engine.run(SequenceDocument([list_scan])), 3)
+        self.assertEqual(state, RunState.COMPLETED)
+        self.assertEqual(len(measure_timestamps), 3)
+        self.assertNotEqual(measure_timestamps[0], measure_timestamps[1])
+
+    async def test_preflight_rejects_broken_missing_and_cyclic_called_sequences_before_write(self) -> None:
+        root = self.config.project_root
+        bad_sub = root / "bad_sub.seq"
+        bad_sub.write_text("T Set Field 100 Oe at 0 Oe/min\nT End Sequence\n", encoding="utf-8")
+        cycle_a = root / "cycle_a.seq"
+        cycle_b = root / "cycle_b.seq"
+        cycle_a.write_text("T Call Sequence cycle_b.seq\nT End Sequence\n", encoding="utf-8")
+        cycle_b.write_text("T Call Sequence cycle_a.seq\nT End Sequence\n", encoding="utf-8")
+
+        cases = [
+            ("parse_error", str(bad_sub), "SEQUENCE_PARSE_ERROR"),
+            ("missing", str(root / "missing.seq"), "SEQUENCE_NOT_FOUND"),
+            ("cycle", str(cycle_a), "SEQUENCE_CALL_CYCLE"),
+        ]
+        for name, sub_path, expected_code in cases:
+            with self.subTest(case=name):
+                self.codes.clear()
+                self.manager.set_target = AsyncMock(return_value=True)
+                doc = SequenceDocument([
+                    Command(CommandType.SET_TEMPERATURE, {"target": 290, "rate": 5}),
+                    Command(CommandType.CALL_SEQUENCE, {"path": sub_path}),
+                ])
+                state = await asyncio.wait_for(self.engine.run(doc), 3)
+                self.assertEqual(state, RunState.FAULTED)
+                self.assertIn(expected_code, self.codes)
+                self.manager.set_target.assert_not_awaited()
+
+    async def test_set_temperature_rejects_incompatible_panel_unit_before_write(self) -> None:
+        temp_cfg = self.config.instrument("temperature")
+        mk_readings = tuple(
+            replace(reading, unit="mK") if reading.key == temp_cfg.main_reading else reading
+            for reading in temp_cfg.readings
+        )
+        self.manager.instrument_configs["temperature"] = replace(
+            temp_cfg, unit="mK", readings=mk_readings
+        )
+        self.manager.set_target = AsyncMock(return_value=True)
+        doc = SequenceDocument([
+            Command(CommandType.SET_TEMPERATURE, {"target": 10.0, "rate": 1.0}),
+        ])
+        state = await asyncio.wait_for(self.engine.run(doc), 3)
+        self.assertEqual(state, RunState.FAULTED)
+        self.assertIn("INVALID_SEQUENCE_PARAMETER", self.codes)
+        self.manager.set_target.assert_not_awaited()
+
+    async def test_hold_call_link_loss_invalidates_target_and_faults_without_replay(self) -> None:
+        before = self.manager.snapshots()["temperature"]
+        self.temp.hold = AsyncMock(side_effect=InstrumentError("offline", "LINK_LOST"))
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+        self.temp.hold.assert_awaited_once()
+        self.assertFalse(self.manager.control_ready)
+        self.assertNotIn(("temperature", "main"), self.manager._expected_targets)
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+        with self.assertRaises(InstrumentError) as reconnect_error:
+            self.manager._validate_recovered_state("temperature", before)
+        self.assertEqual(reconnect_error.exception.code, "HOLD_UNCONFIRMED")
+
+    async def test_unconfirmed_commanded_hold_blocks_wait_and_run_until_confirmed(self) -> None:
+        moving_reading = {
+            "value": 298.0,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": False,
+                    "moving": True,
+                }
+            },
+        }
+        self.temp.hold = AsyncMock(return_value=None)
+        self.temp.read_status = AsyncMock(return_value=moving_reading)
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "HOLD_UNCONFIRMED")
+
+        polled = (await self.manager.poll_all())["temperature"]
+        self.assertTrue(polled.controls["main"].hold_unconfirmed)
+        self.assertFalse(self.manager.control_ready)
+        with self.assertRaises(InstrumentError) as wait_error:
+            await self.engine._execute_wait(Command(CommandType.WAIT, {"wait_temperature": True}))
+        self.assertEqual(wait_error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+        state = await asyncio.wait_for(
+            self.engine.run(SequenceDocument([Command(CommandType.WAIT, {"wait_temperature": True})])),
+            3,
+        )
+        self.assertEqual(state, RunState.FAULTED)
+        self.assertIn("PRIMARY_INSTRUMENT_NOT_READY", self.codes)
+
+        await self.manager.set_target("temperature", 250.0, 5.0, control="main")
+        recovered = (await self.manager.poll_all())["temperature"]
+        self.assertFalse(recovered.controls["main"].hold_unconfirmed)
+        self.assertEqual(recovered.target, 250.0)
+        self.assertTrue(self.manager.control_ready)
+
+    async def test_transient_warning_poll_failure_invalidates_stable_before_stale(self) -> None:
+        # 先在宽裕的 stale_after_seconds 下进入 STABLE。
+        self.manager.instrument_configs["temperature"] = replace(
+            self.manager.instrument_configs["temperature"], stale_after_seconds=60.0
+        )
+        evaluator = self.manager._stability["temperature.main"]
+        sample = self.manager.latest["temperature"]
+        for i in range(12):
+            result = evaluator.update(300.0, 300.0, sample.timestamp + i * 0.25)
+        self.assertEqual(result.state, StabilityState.STABLE)
+        sample.stability = StabilityState.STABLE
+        sample.controls["main"].stability = StabilityState.STABLE
+
+        notices = []
+        self.manager.events.subscribe_occurrences(notices.append)
+        with patch.object(
+            self.temp,
+            "read_status",
+            AsyncMock(side_effect=InstrumentWarning("temporary read failure", "TEMP_READ")),
+        ):
+            failed = (await self.manager.poll_all())["temperature"]
+        self.assertEqual(failed.stability, StabilityState.SETTLING)
+        self.assertEqual(failed.controls["main"].stability, StabilityState.SETTLING)
+        self.assertTrue(
+            any(
+                n.event.code == "TEMP_READ" and n.event.severity is Severity.WARNING
+                for n in notices
+            )
+        )
+
+        # 恢复后的首份样本不能跳过重新积累直接回到 STABLE。
+        recovered = (await self.manager.poll_all())["temperature"]
+        self.assertEqual(recovered.controls["main"].stability, StabilityState.SETTLING)
+        self.assertEqual(recovered.stability, StabilityState.SETTLING)
