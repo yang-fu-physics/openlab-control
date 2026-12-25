@@ -327,6 +327,7 @@ class MeasurementModuleService:
             merged.ready = measured.ready
         if measured.controls:
             merged.controls = deepcopy(measured.controls)
+        merged.sampled_metrics = measured.sampled_metrics
         return merged
 
     async def _fresh_system_snapshots_sample(

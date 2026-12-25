@@ -739,27 +739,42 @@ class DatRunLogger:
                     "field": InstrumentKind.FIELD,
                 }.get(panel.role, instrument.kind)
                 reading = instrument.reading(panel.reading)
-                decimals = (
+                current_decimals = (
                     reading.decimals
                     if reading.decimals is not None
                     else control_decimals(kind, reading.unit)
+                )
+                target_precision = (
+                    None
+                    if state.target is None
+                    else panel.target_precision(state.target)
+                )
+                target_decimals = (
+                    current_decimals
+                    if target_precision is None
+                    else max(current_decimals, target_precision)
+                )
+                rate_decimals = (
+                    current_decimals
+                    if panel.rate_decimals is None
+                    else max(current_decimals, panel.rate_decimals)
                 )
                 row.extend(
                     [
                         (
                             ""
                             if state.current is None
-                            else fixed_number(state.current, decimals)
+                            else fixed_number(state.current, current_decimals)
                         ),
                         (
                             ""
                             if state.target is None
-                            else fixed_number(state.target, decimals)
+                            else fixed_number(state.target, target_decimals)
                         ),
                         (
                             ""
                             if state.rate_per_minute is None
-                            else fixed_number(state.rate_per_minute, decimals)
+                            else fixed_number(state.rate_per_minute, rate_decimals)
                         ),
                         state.activity.value,
                         state.stability.value,
@@ -976,7 +991,10 @@ class DatRunLogger:
                     if snapshot is not None and snapshot.connected:
                         if panel.reading == instrument.main_reading:
                             value = snapshot.current
-                        else:
+                        elif (
+                            snapshot.sampled_metrics is None
+                            or panel.reading in snapshot.sampled_metrics
+                        ):
                             metric = snapshot.metrics.get(panel.reading)
                             value = None if metric is None else metric.value
                     if (
