@@ -481,6 +481,92 @@ class RecoveryInstrument(SystemInstrument):
         with tempfile.TemporaryDirectory() as temporary:
             asyncio.run(scenario(Path(temporary)))
 
+    def test_commanded_hold_non_comm_readback_error_recovers_or_blocks_reconnect(self) -> None:
+        async def scenario(root: Path, *, poll_before_reconnect: bool) -> None:
+            link_failure = root / "link.flag"
+            read_glitch = root / "glitch.flag"
+            notices = []
+            events = EventManager()
+            events.subscribe_occurrences(notices.append)
+            source = f"""
+from pathlib import Path
+from labcontrol.instruments.base import InstrumentError, SystemInstrument
+
+class RecoveryInstrument(SystemInstrument):
+    def open(self):
+        self.current = 298.5
+
+    def close(self):
+        pass
+
+    def read_status(self):
+        if Path({str(link_failure)!r}).exists():
+            raise InstrumentError("offline", "LINK_LOST")
+        if Path({str(read_glitch)!r}).exists():
+            raise InstrumentError("temperature read glitch", "QD_TEMPERATURE")
+        return {{"value": self.current, "controls": {{"main": {{
+            "use_commanded_target": True, "ready": True, "moving": False
+        }}}}}}
+
+    def set_target(self, value, rate_per_minute, mode="Settle", *, control):
+        self.target = value
+
+    def hold(self, *, control):
+        return {{"target": self.current, "rate": 2.0}}
+"""
+            manager = self._manager(root, source, events)
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                await manager.set_target("temperature", 245.0, 5.0, control="main")
+                await manager.poll_all()
+
+                read_glitch.touch()
+                with self.assertRaises(InstrumentError) as error:
+                    await manager.hold_instrument("temperature", control="main")
+                self.assertEqual(error.exception.code, "QD_TEMPERATURE")
+                read_glitch.unlink()
+
+                if poll_before_reconnect:
+                    polled = (await manager.poll_all())["temperature"]
+                    self.assertEqual((polled.target, polled.rate_per_minute), (298.5, 2.0))
+                    self.assertNotIn(("temperature", "main"), manager._pending_hold_readbacks)
+
+                link_failure.touch()
+                await manager.poll_all()
+                link_failure.unlink()
+                await asyncio.wait_for(manager._recovery_tasks["temperature"], timeout=7)
+
+                if poll_before_reconnect:
+                    self.assertEqual(
+                        manager.connection_state("temperature"),
+                        InstrumentConnectionState.CONNECTED,
+                    )
+                    recovered = (await manager.poll_all())["temperature"]
+                    self.assertEqual((recovered.target, recovered.rate_per_minute), (298.5, 2.0))
+                else:
+                    self.assertEqual(
+                        manager.connection_state("temperature"),
+                        InstrumentConnectionState.FAULTED,
+                    )
+                    self.assertNotIn(("temperature", "main"), manager._pending_hold_commands)
+                    self.assertIn(
+                        "HOLD_UNCONFIRMED",
+                        [notice.event.code for notice in notices],
+                    )
+            finally:
+                await manager.disconnect_all()
+
+        for poll_before_reconnect in (True, False):
+            with self.subTest(poll_before_reconnect=poll_before_reconnect):
+                with tempfile.TemporaryDirectory() as temporary:
+                    asyncio.run(
+                        scenario(
+                            Path(temporary),
+                            poll_before_reconnect=poll_before_reconnect,
+                        )
+                    )
+
     def test_recovered_target_mismatch_is_a_terminal_fault(self) -> None:
         async def scenario(root: Path) -> None:
             failure = root / "failure.flag"

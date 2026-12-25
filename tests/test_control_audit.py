@@ -403,3 +403,117 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "HOLD_UNCONFIRMED")
         self.assertNotIn(("temperature", "main"), self.manager._expected_targets)
         self.assertFalse(self.manager.control_ready)
+
+    async def test_commanded_hold_recovers_target_after_non_comm_readback_error(self) -> None:
+        commanded_reading = {
+            "value": 298.5,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": True,
+                    "moving": False,
+                }
+            },
+        }
+        self.temp.read_status = AsyncMock(return_value=commanded_reading)
+        await self.manager.set_target("temperature", 245.0, 5.0, control="main")
+        before = (await self.manager.poll_all())["temperature"]
+        self.assertEqual((before.target, before.rate_per_minute), (245.0, 5.0))
+
+        self.temp.hold = AsyncMock(return_value={"target": 298.5, "rate": 1.0})
+        self.temp.read_status = AsyncMock(
+            side_effect=[
+                InstrumentError("temperature sensor glitch", "QD_TEMPERATURE"),
+                commanded_reading,
+            ]
+        )
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "QD_TEMPERATURE")
+        self.assertFalse(self.manager.control_ready)
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+        with self.assertRaises(InstrumentError) as reconnect_error:
+            self.manager._validate_recovered_state("temperature", before)
+        self.assertEqual(reconnect_error.exception.code, "HOLD_UNCONFIRMED")
+
+        recovered = (await self.manager.poll_all())["temperature"]
+        self.assertTrue(self.manager.control_ready)
+        self.assertEqual((recovered.target, recovered.rate_per_minute), (298.5, 1.0))
+        self.assertEqual(
+            (recovered.controls["main"].target, recovered.controls["main"].rate_per_minute),
+            (298.5, 1.0),
+        )
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_commands)
+        self.manager._validate_recovered_state("temperature", recovered)
+
+    async def test_pending_hold_command_cleared_by_set_target_or_normal_readback(self) -> None:
+        commanded_reading = {
+            "value": 298.5,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": True,
+                    "moving": False,
+                }
+            },
+        }
+        self.temp.hold = AsyncMock(return_value={"target": 298.5, "rate": 1.0})
+        with patch.object(
+            self.temp,
+            "read_status",
+            AsyncMock(side_effect=InstrumentError("glitch", "QD_TEMPERATURE")),
+        ):
+            with self.assertRaises(InstrumentError):
+                await self.manager.hold_instrument("temperature", control="main")
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_commands)
+
+        await self.manager.set_target("temperature", 250.0, 4.0, control="main")
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_commands)
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+        with patch.object(self.temp, "read_status", AsyncMock(return_value=commanded_reading)):
+            after_set = (await self.manager.poll_all())["temperature"]
+        self.assertEqual((after_set.target, after_set.rate_per_minute), (250.0, 4.0))
+
+        # 普通回路在延迟轮询恢复时必须丢弃暂存命令，沿用硬件实际回读值。
+        self.temp.backend._current = 301.0
+        self.temp.backend._target = 301.0
+        self.temp.hold = AsyncMock(return_value={"target": 301.01, "rate": 5.0})
+        with patch.object(self.temp, "read_status", side_effect=ValueError("malformed")):
+            with self.assertRaises(InstrumentError):
+                await self.manager.hold_instrument("temperature", control="main")
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_commands)
+        recovered = (await self.manager.poll_all())["temperature"]
+        self.assertEqual(recovered.target, 301.0)
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_commands)
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+
+    async def test_unconfirmed_second_hold_does_not_reuse_previous_pending_command(self) -> None:
+        commanded_reading = {
+            "value": 298.5,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": True,
+                    "moving": False,
+                }
+            },
+        }
+        self.temp.hold = AsyncMock(return_value={"target": 298.5, "rate": 1.0})
+        self.temp.read_status = AsyncMock(
+            side_effect=InstrumentError("glitch", "QD_TEMPERATURE")
+        )
+        with self.assertRaises(InstrumentError):
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_commands)
+
+        self.temp.hold = AsyncMock(return_value=None)
+        self.temp.read_status = AsyncMock(return_value=commanded_reading)
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.hold_instrument("temperature", control="main")
+        self.assertEqual(error.exception.code, "HOLD_UNCONFIRMED")
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_commands)
+
+        polled = (await self.manager.poll_all())["temperature"]
+        self.assertIsNone(polled.target)
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_readbacks)

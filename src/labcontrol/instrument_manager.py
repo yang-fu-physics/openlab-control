@@ -36,6 +36,7 @@ from .instruments.worker import (
     InstrumentWorkerSpec,
     InProcessInstrumentClient,
     IsolatedInstrumentClient,
+    _hold_payload,
 )
 from .events import EventManager
 from .formatting import require_precision
@@ -188,6 +189,7 @@ class InstrumentManager:
         self._recovery_clients: dict[str, object] = {}
         self._generation: dict[str, int] = {}
         self._pending_hold_readbacks: set[tuple[str, str]] = set()
+        self._pending_hold_commands: dict[tuple[str, str], dict[str, float]] = {}
         self._expected_targets: dict[tuple[str, str], float | None] = {}
         self._expected_rates: dict[tuple[str, str], float | None] = {}
         self._metric_schemas: dict[
@@ -670,6 +672,7 @@ class InstrumentManager:
             return
         self._generation[instrument_id] += 1
         generation = self._generation[instrument_id]
+        self._clear_pending_hold_commands(instrument_id)
         self._connection_states[instrument_id] = InstrumentConnectionState.RECONNECTING
         self._unavailable_after_timeout.pop(instrument_id, None)
         message = (
@@ -916,6 +919,7 @@ class InstrumentManager:
             exc.context,
         )
         self._generation[instrument_id] += 1
+        self._clear_pending_hold_commands(instrument_id)
         task = self._recovery_tasks.pop(instrument_id, None)
         if task is not None:
             task.cancel()
@@ -1370,45 +1374,68 @@ class InstrumentManager:
 
     def _publish_status(self, instrument_id: str, snapshot: InstrumentSnapshot) -> None:
         config = self.instrument_configs[instrument_id]
+        panels_by_control: dict[str, list[InstrumentPanelConfig]] = {}
         for panel in self._controller_panels(config):
-            state = snapshot.controls[panel.id]
-            control_key = (instrument_id, panel.control_id)
-            if state.target is not None and (
-                control_key in self._pending_hold_readbacks or control_key not in self._expected_targets
-            ):
-                self._pending_hold_readbacks.discard(control_key)
-                self._expected_targets[control_key] = state.target
-                self._expected_rates[control_key] = state.rate_per_minute
-            evaluator = self._stability.get(panel.key)
-            if evaluator is None:
-                continue
-            if state.current is None or state.target is None:
-                evaluator.invalidate()
-            else:
-                result = evaluator.update(
-                    state.current,
-                    state.target,
-                    snapshot.timestamp,
-                    ready=state.ready,
-                    moving=state.activity is InstrumentActivity.MOVING,
-                )
-                state.stability = result.state
-                timeout_code = "STABILITY_TIMEOUT"
-                if result.state is StabilityState.TIMED_OUT:
-                    self.events.report(
-                        Severity.WARNING,
-                        instrument_id,
-                        timeout_code,
-                        f"{panel.display_name} did not stabilize within "
-                        f"{result.elapsed_seconds:.1f} seconds",
-                        panel.key,
-                    )
+            panels_by_control.setdefault(panel.control_id, []).append(panel)
+
+        for control_id, panels in panels_by_control.items():
+            control_key = (instrument_id, control_id)
+            states = [snapshot.controls[panel.id] for panel in panels]
+            lead = states[0]
+            confirmed_hold = False
+            if control_key in self._pending_hold_readbacks:
+                pending_command = self._pending_hold_commands.pop(control_key, None)
+                if lead.use_commanded_target:
+                    if pending_command is not None:
+                        for state in states:
+                            state.target = pending_command["target"]
+                            state.rate_per_minute = pending_command["rate"]
+                        self._pending_hold_readbacks.discard(control_key)
+                        self._expected_targets[control_key] = lead.target
+                        self._expected_rates[control_key] = lead.rate_per_minute
+                        confirmed_hold = True
+                elif lead.target is not None:
+                    self._pending_hold_readbacks.discard(control_key)
+                    self._expected_targets[control_key] = lead.target
+                    self._expected_rates[control_key] = lead.rate_per_minute
+                    confirmed_hold = True
+            elif lead.target is not None and control_key not in self._expected_targets:
+                self._expected_targets[control_key] = lead.target
+                self._expected_rates[control_key] = lead.rate_per_minute
+
+            for panel, state in zip(panels, states, strict=True):
+                evaluator = self._stability.get(panel.key)
+                if evaluator is None:
+                    continue
+                if confirmed_hold and state.target is not None:
+                    evaluator.reset(state.target, snapshot.timestamp)
+                if state.current is None or state.target is None:
+                    evaluator.invalidate()
                 else:
-                    self.events.resolve(
-                        instrument_id,
-                        timeout_code,
-                        panel.key,
+                    result = evaluator.update(
+                        state.current,
+                        state.target,
+                        snapshot.timestamp,
+                        ready=state.ready,
+                        moving=state.activity is InstrumentActivity.MOVING,
                     )
+                    state.stability = result.state
+                    timeout_code = "STABILITY_TIMEOUT"
+                    if result.state is StabilityState.TIMED_OUT:
+                        self.events.report(
+                            Severity.WARNING,
+                            instrument_id,
+                            timeout_code,
+                            f"{panel.display_name} did not stabilize within "
+                            f"{result.elapsed_seconds:.1f} seconds",
+                            panel.key,
+                        )
+                    else:
+                        self.events.resolve(
+                            instrument_id,
+                            timeout_code,
+                            panel.key,
+                        )
         self._sync_primary_control_fields(config, snapshot)
         # 必须在仍持有仪表锁时发布：否则较早开始的 poll 可能在 set_target 完成后才返回，
         # 用旧目标覆盖刚写入的新目标。
@@ -2068,6 +2095,7 @@ class InstrumentManager:
             raise
         control_key = (instrument_id, control)
         self._pending_hold_readbacks.discard(control_key)
+        self._pending_hold_commands.pop(control_key, None)
         self._expected_targets[control_key] = value
         self._expected_rates[control_key] = rate_per_minute
         config = self.instrument_configs[instrument_id]
@@ -2341,10 +2369,18 @@ class InstrumentManager:
                 pass
         return result
 
+    def _clear_pending_hold_commands(self, instrument_id: str) -> None:
+        """连接中断或写故障后丢弃旧连接上暂存的 Hold 命令目标。"""
+
+        for key in tuple(self._pending_hold_commands):
+            if key[0] == instrument_id:
+                self._pending_hold_commands.pop(key, None)
+
     def _invalidate_hold_target(self, key: tuple[str, str]) -> None:
         """Hold 之后，在同一连接确认新目标前不能接受重连状态。"""
         self._expected_targets.pop(key, None)
         self._expected_rates.pop(key, None)
+        self._pending_hold_commands.pop(key, None)
         self._pending_hold_readbacks.add(key)
 
     async def _hold_and_read_back(self, instrument_id: str, control: str) -> None:
@@ -2354,7 +2390,7 @@ class InstrumentManager:
         config = self.instrument_configs[instrument_id]
         key = (instrument_id, control)
         try:
-            command = await client.hold(control=control)
+            command = _hold_payload(await client.hold(control=control))
         except InstrumentError as exc:
             if exc.code == "HOLD_UNCONFIRMED":
                 # 返回值非法时，硬件可能已经执行了 Hold。
@@ -2364,17 +2400,22 @@ class InstrumentManager:
                 )
             raise
         self._invalidate_hold_target(key)
+        if command is not None:
+            self._pending_hold_commands[key] = command
         try:
             reading = await client.read_status()
             snapshot = self._snapshot_from_reading(instrument_id, reading, measurement=False)
             states = self._states_for_control(config, snapshot, control)
             held = states[0]
             # 普通回路始终使用硬件回读，避免命令舍入误差污染重连基准。
-            if held.use_commanded_target and command is not None:
-                for state in states:
-                    state.target = command["target"]
-                    state.rate_per_minute = command["rate"]
-                self._sync_primary_control_fields(config, snapshot)
+            if held.use_commanded_target:
+                if command is not None:
+                    for state in states:
+                        state.target = command["target"]
+                        state.rate_per_minute = command["rate"]
+                    self._sync_primary_control_fields(config, snapshot)
+            else:
+                self._pending_hold_commands.pop(key, None)
             self._validate_snapshot(instrument_id, snapshot)
             if held.target is None:
                 raise InstrumentError(
@@ -2386,6 +2427,7 @@ class InstrumentManager:
             if isinstance(exc, TimeoutError) or (
                 isinstance(exc, InstrumentError) and self._recoverable_read_error(exc)
             ):
+                self._pending_hold_commands.pop(key, None)
                 raise InstrumentError(
                     f"Hold sent but readback failed: {exc}",
                     "INSTRUMENT_WRITE_RESULT_UNKNOWN",
@@ -2399,9 +2441,6 @@ class InstrumentManager:
             raise InstrumentError(
                 f"Hold sent but readback failed: {exc}", "HOLD_UNCONFIRMED", instrument_id
             ) from exc
-        for panel in self._controller_panels(config):
-            if panel.control_id == control and panel.key in self._stability:
-                self._stability[panel.key].reset(held.target, snapshot.timestamp)
         self._publish_status(instrument_id, snapshot)
 
     async def hold_all(self) -> bool:
