@@ -625,14 +625,30 @@ class SequenceEngine:
             self._current_path,
         )
 
+    def _require_control_unit(
+        self,
+        panel: InstrumentPanelConfig,
+        kind: InstrumentKind,
+    ) -> str:
+        config = self.instruments.instrument_configs[panel.instrument_id]
+        unit = config.reading(panel.reading).unit.strip()
+        if not unit:
+            raise UnitConversionError(
+                f"{panel.display_name} ({kind.value}) must declare a non-empty reading unit"
+            )
+        return unit
+
     def _set_parameters(self, command: Command) -> tuple[InstrumentPanelConfig, float, float]:
         p = command.params
         is_temperature = command.type is CommandType.SET_TEMPERATURE
         kind = InstrumentKind.TEMPERATURE if is_temperature else InstrumentKind.FIELD
         panel = self.instruments.resolve_control_panel(kind)
-        config = self.instruments.instrument_configs[panel.instrument_id]
-        unit = config.reading(panel.reading).unit
-        source = "K" if is_temperature else str(p.get("unit", unit))
+        unit = self._require_control_unit(panel, kind)
+        source = "K" if is_temperature else str(p.get("unit", unit)).strip()
+        if not source:
+            raise UnitConversionError(
+                f"{panel.display_name} ({kind.value}) command unit must not be empty"
+            )
         default_target = 300.0 if is_temperature else 0.0
         default_rate = 5.0 if is_temperature else 5000.0
         return (
@@ -647,9 +663,16 @@ class SequenceEngine:
         p = command.params
         panel = self.instruments.resolve_control_panel(kind)
         instrument_id = panel.instrument_id
-        config = self.instruments.instrument_configs[instrument_id]
-        instrument_unit = config.reading(panel.reading).unit
-        source_unit = "K" if kind is InstrumentKind.TEMPERATURE else str(p.get("unit", instrument_unit))
+        instrument_unit = self._require_control_unit(panel, kind)
+        source_unit = (
+            "K"
+            if kind is InstrumentKind.TEMPERATURE
+            else str(p.get("unit", instrument_unit)).strip()
+        )
+        if not source_unit:
+            raise UnitConversionError(
+                f"{panel.display_name} ({kind.value}) scan unit must not be empty"
+            )
         rate = convert_value(float(p.get("rate", panel.default_rate_per_minute)), source_unit, instrument_unit)
         point_mode = (
             str(p.get("point_mode", "Linear")).casefold()

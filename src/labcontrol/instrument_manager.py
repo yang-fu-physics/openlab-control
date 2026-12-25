@@ -69,6 +69,10 @@ _INSTRUMENT_MEASUREMENT_PRIORITY = 10
 _INSTRUMENT_BACKGROUND_PRIORITY = 20
 
 
+class _StalePollAborted(Exception):
+    """内部控制流：排队轮询醒来时连接代次或状态已变化，静默放弃以免复活故障仪表。"""
+
+
 class _PriorityOperationGate:
     """按优先级串行化单台仪表的操作，并在同优先级内保持先来先执行。
 
@@ -652,23 +656,31 @@ class InstrumentManager:
             "ZLAN_STATUS_READ_FAILED",
         }
 
-    @staticmethod
-    def _uncertain_write_error(exc: InstrumentError) -> bool:
-        """识别“指令可能已送达但回复丢失”的写入失败。"""
+    @classmethod
+    def _uncertain_write_error(cls, exc: InstrumentError) -> bool:
+        """识别“指令可能已送达但回复丢失或通信中断”的写入失败。"""
 
-        return exc.code in {
-            "INSTRUMENT_OPERATION_TIMEOUT",
-            "INSTRUMENT_WORKER_DISCONNECTED",
-            "INSTRUMENT_WORKER_EXITED",
-            "INSTRUMENT_WORKER_NOT_RUNNING",
-            "INSTRUMENT_IPC_INVALID_MESSAGE",
-            "INSTRUMENT_WRITE_RESULT_UNKNOWN",
-        }
+        return not isinstance(exc, SafetyViolation) and (
+            exc.code
+            in {
+                "INSTRUMENT_OPERATION_TIMEOUT",
+                "INSTRUMENT_WORKER_DISCONNECTED",
+                "INSTRUMENT_WORKER_EXITED",
+                "INSTRUMENT_WORKER_NOT_RUNNING",
+                "INSTRUMENT_IPC_INVALID_MESSAGE",
+                "INSTRUMENT_WRITE_RESULT_UNKNOWN",
+            }
+            or cls._recoverable_read_error(exc)
+        )
 
     def _begin_recovery(self, instrument_id: str, exc: InstrumentError) -> None:
         """把仪表转入重连状态，并确保同一仪表最多只有一个恢复任务。"""
 
-        if self._shutting_down:
+        if (
+            self._shutting_down
+            or self._connection_states.get(instrument_id)
+            is InstrumentConnectionState.FAULTED
+        ):
             return
         existing = self._recovery_tasks.get(instrument_id)
         if existing is not None and not existing.done():
@@ -922,12 +934,12 @@ class InstrumentManager:
             exc.context,
         )
         self._generation[instrument_id] += 1
-        self._clear_pending_hold_commands(instrument_id)
-        task = self._recovery_tasks.pop(instrument_id, None)
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         self._connection_states[instrument_id] = InstrumentConnectionState.FAULTED
+        self._clear_pending_hold_commands(instrument_id)
+        for panel in self._controller_panels(self.instrument_configs[instrument_id]):
+            control_key = (instrument_id, panel.control_id)
+            self._expected_targets.pop(control_key, None)
+            self._expected_rates.pop(control_key, None)
         message = (
             f"{self.instrument_configs[instrument_id].display_name} {operation} result is "
             f"unknown after communication failure; the command will not be replayed"
@@ -937,6 +949,10 @@ class InstrumentManager:
             InstrumentConnectionState.FAULTED,
             message,
         )
+        task = self._recovery_tasks.pop(instrument_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         try:
             await self.instruments[instrument_id].force_stop(0.25)  # type: ignore[attr-defined]
         except Exception:
@@ -1321,23 +1337,35 @@ class InstrumentManager:
     ) -> dict[str, InstrumentSnapshot]:
         """共用完整轮询与测量轮询的错误、恢复和过期状态处理。"""
 
-        instrument_ids = tuple(
-            instrument_id
+        poll_targets = tuple(
+            (instrument_id, self._generation[instrument_id])
             for instrument_id in self.instruments
             if self._connection_states[instrument_id]
             is InstrumentConnectionState.CONNECTED
         )
         results = await asyncio.gather(
             *(
-                self._poll_one(instrument_id, measurement=measurement)
-                for instrument_id in instrument_ids
+                self._poll_one(
+                    instrument_id,
+                    measurement=measurement,
+                    expected_generation=generation,
+                )
+                for instrument_id, generation in poll_targets
             ),
             return_exceptions=True,
         )
         measured: dict[str, InstrumentSnapshot] = {}
         now = time.monotonic()
-        for instrument_id, result in zip(instrument_ids, results, strict=True):
+        for (instrument_id, generation), result in zip(poll_targets, results, strict=True):
+            if isinstance(result, _StalePollAborted):
+                continue
             if isinstance(result, Exception):
+                if (
+                    self._generation[instrument_id] != generation
+                    or self._connection_states[instrument_id]
+                    is not InstrumentConnectionState.CONNECTED
+                ):
+                    continue
                 if (
                     self.isolate_processes
                     and isinstance(result, InstrumentError)
@@ -1474,15 +1502,32 @@ class InstrumentManager:
         instrument_id: str,
         *,
         measurement: bool = False,
+        expected_generation: int | None = None,
     ) -> InstrumentSnapshot:
         """读取、校验并在仪表锁内发布一台仪表的最新状态。"""
 
+        generation = (
+            self._generation[instrument_id]
+            if expected_generation is None
+            else expected_generation
+        )
+
+        def _ensure_poll_current() -> None:
+            if (
+                self._generation[instrument_id] != generation
+                or self._connection_states[instrument_id]
+                is not InstrumentConnectionState.CONNECTED
+            ):
+                raise _StalePollAborted()
+
         async def poll() -> InstrumentSnapshot:
+            _ensure_poll_current()
             client = self.instruments[instrument_id]
             if measurement:
                 reading = await client.read_measurement()  # type: ignore[attr-defined]
             else:
                 reading = await client.read_status()  # type: ignore[attr-defined]
+            _ensure_poll_current()
             snapshot = self._snapshot_from_reading(
                 instrument_id,
                 reading,
@@ -1493,6 +1538,7 @@ class InstrumentManager:
                 snapshot,
                 measurement=measurement,
             )
+            _ensure_poll_current()
             self._connection_states[instrument_id] = (
                 InstrumentConnectionState.CONNECTED
             )
@@ -1500,16 +1546,24 @@ class InstrumentManager:
                 self._publish_status(instrument_id, snapshot)
             return snapshot
 
-        return await self._operate(
-            instrument_id,
-            "poll_measurement" if measurement else "poll",
-            poll,
-            priority=(
-                _INSTRUMENT_MEASUREMENT_PRIORITY
-                if measurement
-                else _INSTRUMENT_BACKGROUND_PRIORITY
-            ),
-        )
+        try:
+            return await self._operate(
+                instrument_id,
+                "poll_measurement" if measurement else "poll",
+                poll,
+                priority=(
+                    _INSTRUMENT_MEASUREMENT_PRIORITY
+                    if measurement
+                    else _INSTRUMENT_BACKGROUND_PRIORITY
+                ),
+            )
+        except _StalePollAborted:
+            raise
+        except Exception:
+            _ensure_poll_current()
+            if not measurement:
+                self._invalidate_stability_on_poll_failure(instrument_id)
+            raise
 
     def _snapshot_from_reading(
         self,

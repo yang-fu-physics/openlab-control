@@ -512,6 +512,22 @@ def instrument_worker_main(connection: Connection, spec: InstrumentWorkerSpec) -
                     "context": exc.context,
                 },
             )
+        except TimeoutError as exc:
+            try:
+                _send_message(
+                    connection,
+                    {
+                        "type": "response",
+                        "id": request_id,
+                        "ok": False,
+                        "severity": "error",
+                        "message": str(exc) or f"Instrument {action} timed out",
+                        "code": "INSTRUMENT_OPERATION_TIMEOUT",
+                        "context": action,
+                    },
+                )
+            except Exception:
+                break
         except Exception as exc:
             try:
                 _send_message(

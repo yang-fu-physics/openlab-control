@@ -654,6 +654,119 @@ class RecoveryInstrument(SystemInstrument):
         with tempfile.TemporaryDirectory() as temporary:
             asyncio.run(scenario(Path(temporary)))
 
+    def test_queued_poll_cannot_revive_uncertain_write_fault(self) -> None:
+        async def scenario(root: Path) -> None:
+            hang_file = root / "hang_set.flag"
+            source = f"""
+import time
+from pathlib import Path
+from labcontrol.instruments.base import SystemInstrument
+
+class RecoveryInstrument(SystemInstrument):
+    def open(self):
+        self.current = 290.0
+
+    def close(self):
+        pass
+
+    def read_status(self):
+        return {{"value": self.current, "controls": {{"main": {{
+            "use_commanded_target": True, "ready": True, "moving": False
+        }}}}}}
+
+    def set_target(self, value, rate_per_minute, mode="Settle", *, control):
+        if Path({str(hang_file)!r}).exists():
+            time.sleep(0.4)
+        self.current = value
+"""
+            notices = []
+            events = EventManager()
+            events.subscribe_occurrences(notices.append)
+            manager = self._manager(
+                root,
+                source,
+                events,
+                reconnect_timeout=1.0,
+                operation_timeout=0.1,
+            )
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                await manager.set_target("temperature", 290.0, 5.0, control="main")
+                await manager.poll_all()
+                self.assertEqual(manager.latest["temperature"].target, 290.0)
+
+                hang_file.touch()
+                write_task = asyncio.create_task(
+                    manager.set_target("temperature", 250.0, 5.0, control="main")
+                )
+                await asyncio.sleep(0.02)
+                poll_task = asyncio.create_task(manager.poll_all())
+
+                with self.assertRaises(InstrumentError) as raised:
+                    await write_task
+                self.assertEqual(raised.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+                await poll_task
+                await asyncio.sleep(0.1)
+
+                self.assertEqual(
+                    manager.connection_state("temperature"),
+                    InstrumentConnectionState.FAULTED,
+                )
+                self.assertFalse(manager.control_ready)
+                self.assertFalse(manager._recovery_tasks)
+                self.assertNotIn(("temperature", "main"), manager._expected_targets)
+            finally:
+                await manager.disconnect_all()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(scenario(Path(temporary)))
+
+    def test_worker_preserves_native_timeout_error_for_hold(self) -> None:
+        async def scenario(root: Path) -> None:
+            source = """
+from labcontrol.instruments.base import SystemInstrument
+
+class RecoveryInstrument(SystemInstrument):
+    def open(self):
+        self.current = 290.0
+
+    def close(self):
+        pass
+
+    def read_status(self):
+        return {"value": self.current, "controls": {"main": {
+            "use_commanded_target": True, "ready": True, "moving": False
+        }}}
+
+    def set_target(self, value, rate_per_minute, mode="Settle", *, control):
+        self.current = value
+
+    def hold(self, *, control):
+        raise TimeoutError("hardware hold reply timed out")
+"""
+            manager = self._manager(root, source, EventManager())
+            try:
+                await manager.connect_all()
+                await manager.poll_all()
+                await manager.set_target("temperature", 290.0, 5.0, control="main")
+                await manager.poll_all()
+                with self.assertRaises(InstrumentError) as raised:
+                    await manager.hold_instrument("temperature", control="main")
+                self.assertEqual(raised.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+                self.assertEqual(
+                    manager.connection_state("temperature"),
+                    InstrumentConnectionState.FAULTED,
+                )
+                self.assertFalse(manager.control_ready)
+                self.assertNotIn(("temperature", "main"), manager._expected_targets)
+                self.assertIn(("temperature", "main"), manager._pending_hold_readbacks)
+            finally:
+                await manager.disconnect_all()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(scenario(Path(temporary)))
+
 
 if __name__ == "__main__":
     unittest.main()

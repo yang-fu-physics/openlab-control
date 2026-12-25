@@ -786,3 +786,131 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         recovered = (await self.manager.poll_all())["temperature"]
         self.assertEqual(recovered.controls["main"].stability, StabilityState.SETTLING)
         self.assertEqual(recovered.stability, StabilityState.SETTLING)
+
+    async def test_warning_poll_failure_invalidates_stable_before_slow_sibling_finishes(self) -> None:
+        self.manager.instrument_configs["temperature"] = replace(
+            self.manager.instrument_configs["temperature"], stale_after_seconds=60.0
+        )
+        evaluator = self.manager._stability["temperature.main"]
+        sample = self.manager.latest["temperature"]
+        for i in range(12):
+            result = evaluator.update(300.0, 300.0, sample.timestamp + i * 0.25)
+        self.assertEqual(result.state, StabilityState.STABLE)
+        sample.stability = StabilityState.STABLE
+        sample.controls["main"].stability = StabilityState.STABLE
+
+        field = self.manager.instruments["field"]
+        original_field_poll = field.read_status
+        temp_failed = asyncio.Event()
+        release_field = asyncio.Event()
+
+        async def fail_temp():
+            temp_failed.set()
+            raise InstrumentWarning("temporary read failure", "TEMP_READ")
+
+        async def slow_field():
+            await release_field.wait()
+            return await original_field_poll()
+
+        with (
+            patch.object(self.temp, "read_status", side_effect=fail_temp),
+            patch.object(field, "read_status", side_effect=slow_field),
+        ):
+            poll_task = asyncio.create_task(self.manager.poll_all())
+            await temp_failed.wait()
+            await asyncio.sleep(0)
+            # 另一台仪表仍在轮询阻塞期间，温度缓存 STABLE 必须已经撤销，Wait For 不能放行。
+            self.assertEqual(
+                self.manager.latest["temperature"].controls["main"].stability,
+                StabilityState.SETTLING,
+            )
+            self.assertEqual(
+                self.manager.latest["temperature"].stability,
+                StabilityState.SETTLING,
+            )
+            wait_task = asyncio.create_task(
+                self.engine._execute_wait(Command(CommandType.WAIT, {"wait_temperature": True}))
+            )
+            await asyncio.sleep(0.05)
+            self.assertFalse(wait_task.done())
+            wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
+            release_field.set()
+            await poll_task
+
+    async def test_set_target_link_loss_faults_and_clears_commanded_target(self) -> None:
+        commanded_reading = {
+            "value": 290.0,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": True,
+                    "moving": False,
+                }
+            },
+        }
+        self.temp.read_status = AsyncMock(return_value=commanded_reading)
+        await self.manager.set_target("temperature", 290.0, 5.0, control="main")
+        polled = (await self.manager.poll_all())["temperature"]
+        self.assertEqual(polled.target, 290.0)
+
+        self.temp.set_target = AsyncMock(side_effect=InstrumentError("offline", "LINK_LOST"))
+        with self.assertRaises(InstrumentError) as error:
+            await self.manager.set_target("temperature", 250.0, 5.0, control="main")
+        self.assertEqual(error.exception.code, "INSTRUMENT_WRITE_RESULT_UNKNOWN")
+        self.assertFalse(self.manager.control_ready)
+        self.assertNotIn(("temperature", "main"), self.manager._expected_targets)
+
+        after_poll = (await self.manager.poll_all())["temperature"]
+        self.assertFalse(after_poll.connected)
+        self.assertFalse(self.manager.control_ready)
+
+        state = await asyncio.wait_for(
+            self.engine.run(SequenceDocument([Command(CommandType.REMARK, {"text": "blocked"})])),
+            3,
+        )
+        self.assertEqual(state, RunState.FAULTED)
+        self.assertIn("PRIMARY_INSTRUMENT_NOT_READY", self.codes)
+
+    async def test_empty_panel_unit_rejected_for_set_and_scan_before_write(self) -> None:
+        for instrument_id, command in (
+            ("temperature", Command(CommandType.SET_TEMPERATURE, {"target": 10.0, "rate": 1.0})),
+            (
+                "temperature",
+                Command(
+                    CommandType.SCAN_TEMPERATURE,
+                    {"start": 10.0, "stop": 20.0, "steps": 2, "rate": 1.0},
+                ),
+            ),
+            (
+                "field",
+                Command(CommandType.SET_FIELD, {"target": 1.0, "rate": 0.5, "unit": "T"}),
+            ),
+            (
+                "field",
+                Command(
+                    CommandType.SCAN_FIELD,
+                    {"start": 0.0, "stop": 1.0, "steps": 2, "rate": 0.5, "unit": "T"},
+                ),
+            ),
+        ):
+            with self.subTest(instrument_id=instrument_id, command=command.type.value):
+                self.codes.clear()
+                original_cfg = self.manager.instrument_configs[instrument_id]
+                empty_readings = tuple(
+                    replace(reading, unit="") if reading.key == original_cfg.main_reading else reading
+                    for reading in original_cfg.readings
+                )
+                self.manager.instrument_configs[instrument_id] = replace(
+                    original_cfg, unit="", readings=empty_readings
+                )
+                try:
+                    with patch.object(self.manager, "set_target", AsyncMock(return_value=True)) as write:
+                        state = await asyncio.wait_for(
+                            self.engine.run(SequenceDocument([command])), 3
+                        )
+                    self.assertEqual(state, RunState.FAULTED)
+                    self.assertIn("INVALID_SEQUENCE_PARAMETER", self.codes)
+                    write.assert_not_awaited()
+                finally:
+                    self.manager.instrument_configs[instrument_id] = original_cfg
