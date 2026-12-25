@@ -1159,3 +1159,144 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
             [call.args[1] for call in write.await_args_list],
             [10.0, 13.333, 16.667, 20.0],
         )
+
+    async def test_shared_control_loop_enforces_primary_panel_limits_regardless_of_order(self) -> None:
+        temp_cfg = self.config.instrument("temperature")
+        primary_panel = replace(temp_cfg.panel("main"), min_value=1.8, max_value=305.0, order=2)
+        looser_panel = replace(
+            primary_panel,
+            id="aux_control",
+            display_name="Aux Control",
+            role="none",
+            min_value=1.8,
+            max_value=400.0,
+            order=1,
+        )
+        shared_temp = replace(
+            temp_cfg,
+            panels=(looser_panel, primary_panel),
+        )
+        self.manager.instrument_configs["temperature"] = shared_temp
+        self.manager.config = replace(
+            self.manager.config,
+            instrument_instances=tuple(
+                shared_temp if inst.id == "temperature" else inst
+                for inst in self.manager.config.instrument_instances
+            ),
+        )
+        for command in (
+            Command(CommandType.SET_TEMPERATURE, {"target": 330.0, "rate": 5.0}),
+            Command(
+                CommandType.SCAN_TEMPERATURE,
+                {"start": 300.0, "stop": 330.0, "steps": 2, "rate": 5.0},
+            ),
+        ):
+            with self.subTest(command=command.type.value):
+                self.codes.clear()
+                with patch.object(self.temp, "set_target", AsyncMock()) as write:
+                    state = await asyncio.wait_for(
+                        self.engine.run(SequenceDocument([command])), 3
+                    )
+                self.assertEqual(state, RunState.FAULTED)
+                self.assertIn("TARGET_OUT_OF_RANGE", self.codes)
+                write.assert_not_awaited()
+
+    async def test_hold_call_in_flight_blocks_concurrent_run_and_wait_and_restores_on_warning(self) -> None:
+        sample = self.manager.latest["temperature"]
+        sample.stability = StabilityState.STABLE
+        sample.controls["main"].stability = StabilityState.STABLE
+
+        hold_started = asyncio.Event()
+        release_hold = asyncio.Event()
+        original_hold = self.temp.hold
+
+        async def blocking_hold(*, control):
+            hold_started.set()
+            await release_hold.wait()
+            return await original_hold(control=control)
+
+        with patch.object(self.temp, "hold", side_effect=blocking_hold):
+            hold_task = asyncio.create_task(
+                self.manager.hold_instrument("temperature", control="main")
+            )
+            await hold_started.wait()
+            self.assertFalse(self.manager.control_ready)
+            with self.assertRaises(InstrumentError) as run_error:
+                self.manager.ensure_run_ready()
+            self.assertEqual(run_error.exception.code, "PRIMARY_INSTRUMENT_NOT_READY")
+            with self.assertRaises(InstrumentError) as wait_error:
+                await self.engine._execute_wait(
+                    Command(CommandType.WAIT, {"wait_temperature": True})
+                )
+            self.assertEqual(wait_error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+            release_hold.set()
+            await hold_task
+        self.assertTrue(self.manager.control_ready)
+
+        # 明确拒绝（InstrumentWarning）不会破坏原稳定状态或遗留 hold_unconfirmed。
+        sample = self.manager.latest["temperature"]
+        sample.stability = StabilityState.STABLE
+        sample.controls["main"].stability = StabilityState.STABLE
+        with patch.object(
+            self.temp, "hold", AsyncMock(side_effect=InstrumentWarning("busy", "HOLD_REJECTED"))
+        ):
+            with self.assertRaises(InstrumentWarning):
+                await self.manager.hold_instrument("temperature", control="main")
+        self.assertTrue(self.manager.control_ready)
+        self.assertFalse(sample.controls["main"].hold_unconfirmed)
+        self.assertEqual(sample.controls["main"].stability, StabilityState.STABLE)
+
+    async def test_slow_sibling_poll_still_reports_stale_reading_error(self) -> None:
+        temp_cfg = replace(
+            self.manager.instrument_configs["temperature"], stale_after_seconds=0.05
+        )
+        self.manager.instrument_configs["temperature"] = temp_cfg
+        self.manager.config = replace(
+            self.manager.config,
+            instrument_instances=tuple(
+                temp_cfg if inst.id == "temperature" else inst
+                for inst in self.manager.config.instrument_instances
+            ),
+            alarms=replace(self.manager.config.alarms, stale_reading=Severity.ERROR),
+        )
+        field = self.manager.instruments["field"]
+        original_field_poll = field.read_status
+
+        async def slow_field():
+            await asyncio.sleep(0.1)
+            return await original_field_poll()
+
+        notices = []
+        self.manager.events.subscribe_occurrences(notices.append)
+        with patch.object(field, "read_status", side_effect=slow_field):
+            snapshots = await self.manager.poll_all()
+        self.assertEqual(snapshots["temperature"].stability, StabilityState.STALE)
+        stale_errors = [
+            n
+            for n in notices
+            if n.event.code == "STALE_READING"
+            and n.event.source == "temperature"
+            and n.event.severity is Severity.ERROR
+            and not n.is_resolution
+        ]
+        self.assertEqual(len(stale_errors), 1)
+
+    async def test_in_process_poll_connection_reset_marks_unavailable_and_blocks_seq(self) -> None:
+        with (
+            patch.object(
+                self.temp.backend, "read_status", side_effect=ConnectionResetError("reset")
+            ),
+            patch.object(self.temp, "set_target", AsyncMock()) as write,
+        ):
+            await self.manager.poll_all()
+            self.assertFalse(self.manager.control_ready)
+            state = await asyncio.wait_for(
+                self.engine.run(
+                    SequenceDocument([Command(CommandType.SET_TEMPERATURE, {"target": 290, "rate": 5})])
+                ),
+                3,
+            )
+        self.assertEqual(state, RunState.FAULTED)
+        self.assertIn("PRIMARY_INSTRUMENT_NOT_READY", self.codes)
+        write.assert_not_awaited()

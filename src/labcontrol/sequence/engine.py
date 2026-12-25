@@ -717,9 +717,28 @@ class SequenceEngine:
         sweep = str(command.params.get("mode", "Settle")).casefold() == "sweep"
         # 仅量化自动生成的中间插值点；用户输入的起止端点与手写 List 点保留原值严格校验。
         if not is_list_mode and len(points) > 2:
+            config = self.instruments.instrument_configs.get(panel.instrument_id)
+            bound_panels = (
+                tuple(
+                    candidate
+                    for candidate in config.panels
+                    if (
+                        candidate.enabled
+                        and candidate.template == "controller"
+                        and candidate.control_id == panel.control_id
+                    )
+                )
+                if config is not None
+                else (panel,)
+            ) or (panel,)
             quantized: list[float] = [points[0]]
             for point in points[1:-1]:
-                precision = panel.target_precision(point)
+                precisions = [
+                    candidate_precision
+                    for candidate in bound_panels
+                    if (candidate_precision := candidate.target_precision(point)) is not None
+                ]
+                precision = min(precisions) if precisions else None
                 if precision is not None:
                     rounded = round(point, precision)
                     point = 0.0 if rounded == 0.0 else rounded
