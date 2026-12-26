@@ -2773,6 +2773,55 @@ class MainWindowLayoutTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_run_button_disables_on_ui_timer_when_snapshot_becomes_stale_without_new_messages(
+        self,
+    ) -> None:
+        window = MainWindow(self.config)
+        try:
+            t0 = 1000.0
+            snapshots = {}
+            for instrument in self.config.instrument_instances:
+                controls = {
+                    panel.id: InstrumentControlState(
+                        current=300.0 if instrument.id == "temperature" else 0.0,
+                        target=300.0 if instrument.id == "temperature" else 0.0,
+                        stability=StabilityState.STABLE,
+                    )
+                    for panel in instrument.panels
+                    if panel.template == "controller"
+                }
+                snapshots[instrument.id] = InstrumentSnapshot(
+                    instrument_id=instrument.id,
+                    display_name=instrument.display_name,
+                    kind=instrument.kind,
+                    timestamp=t0,
+                    unit=instrument.unit,
+                    current=300.0 if instrument.id == "temperature" else 0.0,
+                    target=300.0 if instrument.id == "temperature" else 0.0,
+                    connection_state=InstrumentConnectionState.CONNECTED,
+                    controls=controls,
+                )
+            with patch("labcontrol.instrument_manager.time.monotonic", return_value=t0 + 0.5):
+                window._handle_snapshots(snapshots)
+                self.assertTrue(window.run_button.isEnabled())
+
+            stale_limit = max(
+                instrument.stale_after_seconds
+                for instrument in self.config.instrument_instances
+            )
+            with (
+                patch.object(window.runtime, "drain_messages", return_value=[]),
+                patch(
+                    "labcontrol.instrument_manager.time.monotonic",
+                    return_value=t0 + stale_limit + 1.0,
+                ),
+            ):
+                window._drain_runtime_messages()
+                self.assertFalse(window.run_button.isEnabled())
+                self.assertIn("reading is stale", window.run_button.toolTip())
+        finally:
+            window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

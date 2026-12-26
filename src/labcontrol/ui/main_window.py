@@ -2841,6 +2841,11 @@ class MainWindow(QMainWindow):
         self._check_pending_run()
         self._check_pending_module_operations()
         self._check_pending_manual_operations()
+        if (
+            self.current_run_state in self.TERMINAL_STATES
+            and self._pending_run is None
+        ):
+            self._update_run_availability()
 
     def _check_pending_module_operations(self) -> None:
         """收取 Enable/Disable Future，并为异常路径恢复可操作的终止状态。"""

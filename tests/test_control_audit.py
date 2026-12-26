@@ -1929,3 +1929,248 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     async def _raise_runtime_error() -> None:
         raise RuntimeError("manual control boom")
+
+    async def test_wait_delay_blocks_measure_when_lagging_poll_reports_old_target_after_event_response_zero(
+        self,
+    ) -> None:
+        self.modules.measure_all = AsyncMock()
+        field = self.manager.instruments["field"]
+        field.backend._current = 0.0
+        field.backend._target = 0.0
+        await self.manager.poll_all()
+        doc = SequenceDocument([
+            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.2}),
+            Command(CommandType.MEASURE),
+        ])
+
+        original_set = self.manager.set_target
+        original_read_status = field.read_status
+        lag_once = {"enabled": False}
+
+        async def possibly_lagging_read_status():
+            reading = dict(await original_read_status())
+            if lag_once["enabled"]:
+                lag_once["enabled"] = False
+                reading["value"] = 500.0
+                reading["target"] = 500.0
+                reading["moving"] = False
+            return reading
+
+        async def stabilize_after_seq_set(
+            instrument_id, value, rate, mode="Settle", *, control, origin="sequence"
+        ):
+            ok = await original_set(
+                instrument_id, value, rate, mode, control=control, origin=origin
+            )
+            if origin == "sequence" and instrument_id == "field" and value == 500.0:
+                field.backend._current = 500.0
+                field.backend._target = 500.0
+                await self.manager.poll_all()
+                snap = self.manager.latest["field"]
+                snap.stability = StabilityState.STABLE
+                snap.controls["main"].stability = StabilityState.STABLE
+            return ok
+
+        async def zero_with_lagging_poll() -> None:
+            await asyncio.sleep(0.05)
+            await original_set(
+                "field", 0.0, 500.0, control="main", origin="event_response"
+            )
+            lag_once["enabled"] = True
+            await self.manager.poll_all()
+            # 滞后回读仍返回旧目标 500 Oe 并清除了 target_pending_readback。
+            state = self.manager.latest["field"].controls["main"]
+            self.assertEqual(state.target, 500.0)
+            self.assertFalse(state.target_pending_readback)
+
+        trigger = asyncio.create_task(zero_with_lagging_poll())
+        try:
+            with (
+                patch.object(self.manager, "set_target", side_effect=stabilize_after_seq_set),
+                patch.object(field, "read_status", side_effect=possibly_lagging_read_status),
+            ):
+                result = await asyncio.wait_for(self.engine.run(doc), 3)
+        finally:
+            if not trigger.done():
+                trigger.cancel()
+            try:
+                await trigger
+            except asyncio.CancelledError:
+                pass
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.modules.measure_all.assert_not_awaited()
+
+    async def test_confirmed_target_changed_during_module_command_blocks_subsequent_measure(
+        self,
+    ) -> None:
+        from labcontrol.instruments.base import EventResponseSpec
+
+        self.modules.measure_all = AsyncMock()
+        self.modules.sequence_command_issues = lambda _cmd: ()
+        self.manager._register_event_responses(
+            "temperature",
+            (EventResponseSpec(code="COLD_HEAD_WARN", action="zero"),),
+        )
+        field = self.manager.instruments["field"]
+        field.backend._current = 0.0
+        field.backend._target = 0.0
+        await self.manager.poll_all()
+
+        original_set = self.manager.set_target
+
+        async def stabilize_after_seq_set(
+            instrument_id, value, rate, mode="Settle", *, control, origin="sequence"
+        ):
+            ok = await original_set(
+                instrument_id, value, rate, mode, control=control, origin=origin
+            )
+            if origin == "sequence" and instrument_id == "field" and value == 500.0:
+                field.backend._current = 500.0
+                field.backend._target = 500.0
+                await self.manager.poll_all()
+                snap = self.manager.latest["field"]
+                snap.stability = StabilityState.STABLE
+                snap.controls["main"].stability = StabilityState.STABLE
+            return ok
+
+        async def module_command_during_warning(_command, _parameters=None):
+            self.engine.events.report(
+                Severity.WARNING,
+                "temperature",
+                "COLD_HEAD_WARN",
+                "Cold head warning",
+            )
+            response_tasks = tuple(self.manager._event_response_tasks.values())
+            if response_tasks:
+                await asyncio.gather(*response_tasks)
+            await self.manager.poll_all()
+            await self.manager.poll_all()
+            self.assertEqual(self.manager.latest["field"].controls["main"].target, 0.0)
+            return True
+
+        self.modules.execute_sequence_command = AsyncMock(
+            side_effect=module_command_during_warning
+        )
+        doc = SequenceDocument([
+            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.0}),
+            Command(
+                CommandType.MODULE_COMMAND,
+                {},
+                module_id="mock_module",
+                module_command_id="slow_step",
+            ),
+            Command(CommandType.MEASURE),
+        ])
+
+        with patch.object(self.manager, "set_target", side_effect=stabilize_after_seq_set):
+            result = await asyncio.wait_for(self.engine.run(doc), 3)
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.modules.execute_sequence_command.assert_awaited_once()
+        self.modules.measure_all.assert_not_awaited()
+
+        # 单点非阻塞 Set Field（未经过 Wait For 判稳）在无异常改设时仍应直接放行 Measure。
+        self.manager._latched_event_responses.clear()
+        self.manager._event_response_target_locks.clear()
+        self.modules.measure_all.reset_mock()
+        non_blocking_doc = SequenceDocument([
+            Command(CommandType.SET_FIELD, {"target": 300.0, "rate": 100.0, "unit": "Oe"}),
+            Command(CommandType.MEASURE),
+        ])
+        non_blocking_result = await asyncio.wait_for(self.engine.run(non_blocking_doc), 3)
+        self.assertEqual(non_blocking_result, RunState.COMPLETED)
+        self.modules.measure_all.assert_awaited_once()
+
+    async def test_wait_delay_detects_target_change_and_restore_during_pause(self) -> None:
+        self.modules.measure_all = AsyncMock()
+        field = self.manager.instruments["field"]
+        field.backend._current = 500.0
+        field.backend._target = 500.0
+        await self.manager.poll_all()
+        snap = self.manager.latest["field"]
+        snap.stability = StabilityState.STABLE
+        snap.controls["main"].stability = StabilityState.STABLE
+
+        doc = SequenceDocument([
+            Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.3}),
+            Command(CommandType.MEASURE),
+        ])
+
+        async def pause_mutate_and_resume() -> None:
+            await asyncio.sleep(0.05)
+            self.engine.pause()
+            await asyncio.sleep(0.05)
+            # 暂停期间完整轮询先看到 0 Oe，再恢复为 500 Oe，实际磁场已偏离至 191 Oe 且在移动。
+            field.backend._target = 0.0
+            field.backend._current = 191.0
+            await self.manager.poll_all()
+            self.assertEqual(self.manager.latest["field"].controls["main"].target, 0.0)
+            field.backend._target = 500.0
+            field.backend._current = 191.0
+            await self.manager.poll_all()
+            self.assertEqual(self.manager.latest["field"].controls["main"].target, 500.0)
+            self.engine.resume()
+
+        controller = asyncio.create_task(pause_mutate_and_resume())
+        try:
+            result = await asyncio.wait_for(self.engine.run(doc), 3)
+        finally:
+            if not controller.done():
+                controller.cancel()
+            try:
+                await controller
+            except asyncio.CancelledError:
+                pass
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.modules.measure_all.assert_not_awaited()
+
+    async def test_wait_locks_preexisting_moving_target_before_stability(self) -> None:
+        self.modules.measure_all = AsyncMock()
+        field = self.manager.instruments["field"]
+        field.backend._current = 100.0
+        field.backend._target = 500.0
+        field.backend._rate = 100.0
+        await self.manager.poll_all()
+        state = self.manager.latest["field"].controls["main"]
+        self.assertEqual(state.target, 500.0)
+        self.assertIs(state.activity, InstrumentActivity.MOVING)
+
+        # 本轮 SEQ 未调用 Set Field，但进入 Wait For 时已有 500 Oe 目标正在移动。
+        doc = SequenceDocument([
+            Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.0}),
+            Command(CommandType.MEASURE),
+        ])
+
+        async def zero_during_stability_wait() -> None:
+            await asyncio.sleep(0.05)
+            await self.manager.set_target(
+                "field", 0.0, 5000.0, control="main", origin="event_response"
+            )
+            field.backend._current = 0.0
+            field.backend._target = 0.0
+            await self.manager.poll_all()
+            snap = self.manager.latest["field"]
+            snap.stability = StabilityState.STABLE
+            snap.controls["main"].stability = StabilityState.STABLE
+
+        trigger = asyncio.create_task(zero_during_stability_wait())
+        try:
+            result = await asyncio.wait_for(self.engine.run(doc), 3)
+        finally:
+            if not trigger.done():
+                trigger.cancel()
+            try:
+                await trigger
+            except asyncio.CancelledError:
+                pass
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.modules.measure_all.assert_not_awaited()
