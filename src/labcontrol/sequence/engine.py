@@ -586,7 +586,6 @@ class SequenceEngine:
                 self._record_requested_target(panel, target)
             else:
                 self._failed_sets.add(panel.key)
-                self._confirmed_targets.pop(panel.key, None)
             return
         if command.type is CommandType.SCAN_TEMPERATURE:
             await self._scan_controlled(command, InstrumentKind.TEMPERATURE, path)
@@ -1034,10 +1033,11 @@ class SequenceEngine:
                 point_path,
             )
 
-    async def _measure(self) -> None:
-        # 前一个 checkpoint 防止 Pause 后启动新测量；后一个 checkpoint 让测量期间到达
-        # 的 Stop/Error 在进入下一条 SEQ 命令前立即生效。
-        await self._checkpoint()
+    async def _ensure_measurement_targets_valid(self) -> None:
+        """在采集槽位启动前及写 DAT 前复核控制目标和事件响应状态。"""
+
+        self._check_requested_targets_available()
+        self._check_confirmed_targets()
         active_response_checker = getattr(
             self.instruments, "has_active_event_response", None
         )
@@ -1049,10 +1049,23 @@ class SequenceEngine:
                 )
                 if "." in panel_key
             ):
-                await self._interruptible_sleep(
-                    self.config.control_poll_interval_seconds
-                )
-        await self.modules.measure_all(self.logger, self._current_path)
+                await asyncio.sleep(self.config.control_poll_interval_seconds)
+                self._check_requested_targets_available()
+                self._check_confirmed_targets()
+
+    async def _measure(self) -> None:
+        # 前一个 checkpoint 防止 Pause 后启动新测量；后一个 checkpoint 让测量期间到达
+        # 的 Stop/Error 在进入下一条 SEQ 命令前立即生效。
+        await self._checkpoint()
+        await self._ensure_measurement_targets_valid()
+        set_guard = getattr(self.modules, "set_measurement_guard", None)
+        if callable(set_guard):
+            set_guard(self._ensure_measurement_targets_valid)
+        try:
+            await self.modules.measure_all(self.logger, self._current_path)
+        finally:
+            if callable(set_guard):
+                set_guard(None)
         await self._checkpoint()
 
     def _load_called_sequence(self, source: Path) -> ParseResult:
@@ -1817,6 +1830,8 @@ class SequenceEngine:
             ):
                 await self._interruptible_sleep(self.config.control_poll_interval_seconds)
                 continue
+            if panel.key not in self._confirmed_targets:
+                self._record_confirmed_target(panel, final)
             if state is not None and state.current is not None:
                 if direction * (state.current - final) >= -tolerance:
                     self._report_sweep_end(instrument_id, panel)

@@ -2174,3 +2174,208 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, RunState.FAULTED)
         self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
         self.modules.measure_all.assert_not_awaited()
+
+    async def test_sweep_endpoint_confirmed_target_detects_external_change_before_measure(
+        self,
+    ) -> None:
+        self.modules.measure_all = AsyncMock()
+        self.modules.sequence_command_issues = lambda _cmd: ()
+        field = self.manager.instruments["field"]
+        field.backend._current = 0.0
+        field.backend._target = 0.0
+        await self.manager.poll_all()
+        self.engine._wait_for_stability = AsyncMock()
+
+        step_calls = 0
+
+        async def module_step(_command, _parameters=None):
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls == 2:
+                # 终点子命令期间仪表目标被外部改为 0 Oe 并完成完整轮询。
+                field.backend._target = 0.0
+                await self.manager.poll_all()
+                self.assertEqual(self.manager.latest["field"].controls["main"].target, 0.0)
+            return True
+
+        self.modules.execute_sequence_command = AsyncMock(side_effect=module_step)
+
+        async def advance_to_endpoint(_seconds: float) -> None:
+            field.backend._current = 500.0
+            await self.manager.poll_all()
+
+        scan = Command(
+            CommandType.SCAN_FIELD,
+            {
+                "start": 0.0,
+                "stop": 500.0,
+                "steps": 2,
+                "rate": 5000.0,
+                "unit": "Oe",
+                "mode": "Sweep",
+            },
+            [
+                Command(
+                    CommandType.MODULE_COMMAND,
+                    {},
+                    module_id="mock_module",
+                    module_command_id="endpoint_step",
+                ),
+                Command(CommandType.MEASURE),
+            ],
+        )
+        with patch.object(
+            self.engine, "_interruptible_sleep", side_effect=advance_to_endpoint
+        ):
+            result = await asyncio.wait_for(self.engine.run(SequenceDocument([scan])), 3)
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.assertEqual(step_calls, 2)
+        self.assertEqual(self.modules.measure_all.await_count, 1)
+
+    async def test_multi_slot_measure_stops_second_slot_and_drops_row_when_event_response_zeroes_field(
+        self,
+    ) -> None:
+        from labcontrol.instruments.base import EventResponseSpec
+        from labcontrol.measurement.manifest import ModuleColumn, ModuleDescriptor
+
+        self.manager._register_event_responses(
+            "temperature",
+            (EventResponseSpec(code="COLD_HEAD_WARN", action="zero"),),
+        )
+        field = self.manager.instruments["field"]
+        field.backend._current = 500.0
+        field.backend._target = 500.0
+        await self.manager.poll_all()
+        snap = self.manager.latest["field"]
+        snap.stability = StabilityState.STABLE
+        snap.controls["main"].stability = StabilityState.STABLE
+
+        measured_slots: list[int] = []
+        loop = asyncio.get_running_loop()
+        events = self.engine.events
+
+        class _TwoSlotClient:
+            def request(
+                self,
+                action: str,
+                payload: dict[str, object] | None = None,
+                event_handler=None,
+                timeout_seconds: float = 120.0,
+            ) -> dict[str, object]:
+                del event_handler, timeout_seconds
+                if action == "slots":
+                    return {"slots": [1, 2]}
+                if action == "measure":
+                    assert payload is not None
+                    slot = int(payload["slot"])
+                    measured_slots.append(slot)
+                    if slot == 1:
+                        # 槽位 1 采集期间触发事件响应归零。
+                        loop.call_soon_threadsafe(
+                            events.report,
+                            Severity.WARNING,
+                            "temperature",
+                            "COLD_HEAD_WARN",
+                            "Cold head warning during slot 1",
+                        )
+                        time.sleep(0.05)
+                    return {"values": {"Value": 10.0 + slot}}
+                return {}
+
+            def close(self, timeout_seconds: float = 3.0) -> None:
+                del timeout_seconds
+
+        descriptor = ModuleDescriptor(
+            id="two_slot",
+            name="Two Slot",
+            version="1.0.0",
+            path=self.config.project_root,
+            columns=(ModuleColumn("Value", "V"),),
+        )
+        modules = MeasurementModuleService((descriptor,), events, self.manager)
+        record = modules.records["two_slot"]
+        record.enabled = True
+        record.state = "enabled"
+        record.client = _TwoSlotClient()  # type: ignore[assignment]
+        engine = SequenceEngine(
+            self.config, self.manager, events, self.logger, modules
+        )
+
+        written_rows: list[dict[str, dict[str, object]]] = []
+        original_write_row = self.logger.write_measurement_row
+
+        def spy_write_row(snapshots, module_rows, sequence_step, raw_values=None):
+            written_rows.append(module_rows)
+            return original_write_row(
+                snapshots, module_rows, sequence_step, raw_values=raw_values
+            )
+
+        doc = SequenceDocument([
+            Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.0}),
+            Command(CommandType.MEASURE),
+        ])
+        with patch.object(self.logger, "write_measurement_row", side_effect=spy_write_row):
+            result = await asyncio.wait_for(engine.run(doc), 3)
+
+        response_tasks = tuple(self.manager._event_response_tasks.values())
+        if response_tasks:
+            await asyncio.gather(*response_tasks)
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.assertEqual(measured_slots, [1])
+        self.assertEqual(written_rows, [])
+
+    async def test_rejected_set_preserves_confirmed_preexisting_target_guard(
+        self,
+    ) -> None:
+        from labcontrol.instruments.base import EventResponseSpec
+
+        self.modules.measure_all = AsyncMock()
+        self.manager._register_event_responses(
+            "temperature",
+            (EventResponseSpec(code="COLD_HEAD_WARN", action="zero"),),
+        )
+        field = self.manager.instruments["field"]
+        field.backend._current = 500.0
+        field.backend._target = 500.0
+        await self.manager.poll_all()
+        snap = self.manager.latest["field"]
+        snap.stability = StabilityState.STABLE
+        snap.controls["main"].stability = StabilityState.STABLE
+
+        original_set_target = self.manager.set_target
+
+        async def trigger_event_response_before_seq_set(
+            instrument_id, value, rate, mode="Settle", *, control, origin="sequence"
+        ):
+            if origin == "sequence" and instrument_id == "field" and value == 300.0:
+                self.engine.events.report(
+                    Severity.WARNING,
+                    "temperature",
+                    "COLD_HEAD_WARN",
+                    "Cold head warning locking field",
+                )
+                response_tasks = tuple(self.manager._event_response_tasks.values())
+                if response_tasks:
+                    await asyncio.gather(*response_tasks)
+                await self.manager.poll_all()
+            return await original_set_target(
+                instrument_id, value, rate, mode, control=control, origin=origin
+            )
+
+        doc = SequenceDocument([
+            Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.0}),
+            Command(CommandType.SET_FIELD, {"target": 300.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.MEASURE),
+        ])
+        with patch.object(
+            self.manager, "set_target", side_effect=trigger_event_response_before_seq_set
+        ):
+            result = await asyncio.wait_for(self.engine.run(doc), 3)
+
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.modules.measure_all.assert_not_awaited()
