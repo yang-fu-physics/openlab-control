@@ -7,7 +7,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -43,6 +43,7 @@ from labcontrol.ui.dialogs import (  # noqa: E402
     CommandDialog,
     ManualControlDialog,
 )
+from labcontrol.ui.main_window import MainWindow  # noqa: E402
 from labcontrol.ui.trend import TrendCanvas, TrendDialog  # noqa: E402
 from tests.configuration_fixtures import load_simulated_config  # noqa: E402
 from labcontrol.ui.instrument_panels import (  # noqa: E402
@@ -1175,6 +1176,42 @@ class InstrumentPanelTests(unittest.TestCase):
         finally:
             dialog.close()
 
+    def test_secondary_field_on_temperature_instrument_warns_on_card_and_toolbar(self) -> None:
+        config = load_simulated_config()
+        temp = config.instrument("temperature")
+        field = replace(
+            config.instrument("field").panel("main"),
+            id="magnet", instrument_id=temp.id, control_id="magnet",
+            role="none", reading="field", readings=("field",),
+        )
+        reading = InstrumentReadingConfig("field", "Magnet", "Oe", 1)
+        instrument = replace(
+            temp, panels=(*temp.panels, field), readings=(*temp.readings, reading),
+        )
+        window = Mock(config=replace(config, instrument_instances=(instrument,)))
+        snapshot = InstrumentSnapshot(
+            temp.id, temp.display_name, InstrumentKind.TEMPERATURE, time.monotonic(),
+            "K", 300, controls={
+                "main": InstrumentControlState(current=300),
+                "magnet": InstrumentControlState(current=-250),
+            },
+            metrics={"field": InstrumentMetric("Magnet", -250, "Oe")},
+        )
+        card = ControllerPanel(instrument, field)
+        readout = ReadoutPanel(reading, instrument.main_reading)
+        self.addCleanup(card.deleteLater)
+        self.addCleanup(readout.deleteLater)
+        card.update_snapshot(snapshot)
+        readout.update_snapshot(snapshot)
+        self.assertTrue(card.high_field_active)
+        self.assertTrue(readout.high_field_active)
+        MainWindow._update_high_field_indicator(window, {temp.id: snapshot})
+        window.high_field_action.setVisible.assert_called_with(True)
+        self.assertEqual(window._high_field_target, (temp.id, "magnet"))
+        snapshot.controls["magnet"].current = 100
+        MainWindow._update_high_field_indicator(window, {temp.id: snapshot})
+        window.high_field_action.setVisible.assert_called_with(False)
+
     def test_field_controller_panel_highlights_above_100_oe_and_preserves_fault_priority(
         self,
     ) -> None:
@@ -1182,7 +1219,10 @@ class InstrumentPanelTests(unittest.TestCase):
         self.assertAlmostEqual(field_magnitude_oe(0.02, "T"), 200.0)
         self.assertAlmostEqual(field_magnitude_oe(-15.0, "mT"), 150.0)
         self.assertAlmostEqual(field_magnitude_oe(0.5, "kOe"), 500.0)
-        self.assertIsNone(field_magnitude_oe(300.0, "K"))
+        for unit in ("K", "kg", "g", "t"):
+            self.assertIsNone(field_magnitude_oe(300.0, unit))
+        self.assertEqual(field_magnitude_oe(200, "G"), 200)
+        self.assertEqual(field_magnitude_oe(0.2, "kG"), 200)
         self.assertEqual(HIGH_FIELD_WARNING_OE, 100.0)
 
         config = load_simulated_config()
@@ -1301,6 +1341,195 @@ class InstrumentPanelTests(unittest.TestCase):
         finally:
             field_panel.close()
             temp_panel.close()
+
+    def test_readout_grid_high_field_warning_in_non_first_cell_and_toolbar(self) -> None:
+        from types import SimpleNamespace
+        from labcontrol.config import InstrumentReadingConfig
+        from labcontrol.ui.main_window import MainWindow
+
+        config = load_simulated_config()
+        temp = config.instrument("temperature")
+        aux_field_reading = InstrumentReadingConfig(
+            key="aux_field",
+            display_name="Aux Field",
+            unit="Oe",
+            decimals=1,
+        )
+        grid_panel_cfg = InstrumentPanelConfig(
+            id="aux_grid",
+            instrument_id=temp.id,
+            display_name="Aux Grid",
+            template="readout_grid",
+            enabled=True,
+            order=2,
+            readings=(temp.main_reading, "aux_field"),
+        )
+        temp_with_grid = replace(
+            temp,
+            readings=(*temp.readings, aux_field_reading),
+            auxiliary_readings=("aux_field",),
+            panels=(*temp.panels, grid_panel_cfg),
+        )
+        grid_config = replace(config, instrument_instances=(temp_with_grid,))
+
+        grid_panel = ReadoutGridPanel(
+            readings=(temp_with_grid.reading(temp.main_reading), aux_field_reading),
+            main_reading=temp.main_reading,
+            title="Aux Grid",
+        )
+        try:
+            snapshot = InstrumentSnapshot(
+                instrument_id=temp.id,
+                display_name=temp.display_name,
+                kind=InstrumentKind.TEMPERATURE,
+                timestamp=time.monotonic(),
+                unit="K",
+                current=300.0,
+                metrics={
+                    "aux_field": InstrumentMetric("Aux Field", 250.0, "Oe", 1),
+                },
+            )
+            grid_panel.update_snapshot(snapshot)
+            self.assertTrue(grid_panel.high_field_active)
+            self.assertIn("background-color: #fff8e1", grid_panel.styleSheet())
+
+            class _FakeAction:
+                def __init__(self) -> None:
+                    self.visible = False
+                    self.text = ""
+                    self.tooltip = ""
+
+                def setVisible(self, value: bool) -> None:
+                    self.visible = value
+
+                def setText(self, value: str) -> None:
+                    self.text = value
+
+                def setToolTip(self, value: str) -> None:
+                    self.tooltip = value
+
+            fake_window = SimpleNamespace(
+                config=grid_config,
+                _high_field_target=None,
+                high_field_action=_FakeAction(),
+            )
+            MainWindow._update_high_field_indicator(fake_window, {temp.id: snapshot})
+            self.assertTrue(fake_window.high_field_action.visible)
+            self.assertEqual(fake_window.high_field_action.text, "Field 250.0 Oe")
+            self.assertIsNone(fake_window._high_field_target)
+        finally:
+            grid_panel.close()
+
+    def test_explicit_field_role_supports_lowercase_tesla_without_matching_mass_units(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        self.assertIsNone(field_magnitude_oe(0.02, "t"))
+        self.assertAlmostEqual(
+            field_magnitude_oe(0.02, "t", allow_case_insensitive=True) or 0.0,
+            200.0,
+        )
+
+        config = load_simulated_config()
+        base_field = config.instrument("field")
+        lowercase_t_reading = replace(base_field.reading(base_field.main_reading), unit="t")
+        field_cfg = replace(
+            base_field,
+            unit="t",
+            readings=(lowercase_t_reading,),
+        )
+        non_field_panel_cfg = replace(field_cfg.panel("main"), id="mass", role="none")
+        non_field_cfg = replace(
+            field_cfg,
+            id="mass_scale",
+            display_name="Mass Scale",
+            panels=(non_field_panel_cfg,),
+        )
+        field_panel = ControllerPanel(field_cfg, field_cfg.panel("main"))
+        non_field_panel = ControllerPanel(non_field_cfg, non_field_panel_cfg)
+        readout_panel = ReadoutPanel(lowercase_t_reading, field_cfg.main_reading)
+        try:
+            now = time.monotonic()
+            field_snapshot = InstrumentSnapshot(
+                "field",
+                "Magnetic Field",
+                InstrumentKind.FIELD,
+                now,
+                "t",
+                0.02,
+                0.02,
+                controls={
+                    "main": InstrumentControlState(
+                        current=0.02,
+                        target=0.02,
+                        stability=StabilityState.STABLE,
+                    )
+                },
+            )
+            non_field_snapshot = InstrumentSnapshot(
+                "mass_scale",
+                "Mass Scale",
+                InstrumentKind.FIELD,
+                now,
+                "t",
+                0.02,
+                0.02,
+                controls={
+                    "mass": InstrumentControlState(
+                        current=0.02,
+                        target=0.02,
+                        stability=StabilityState.STABLE,
+                    )
+                },
+            )
+            field_panel.update_snapshot(field_snapshot)
+            non_field_panel.update_snapshot(non_field_snapshot)
+            readout_panel.update_snapshot(field_snapshot)
+            self.assertTrue(field_panel.high_field_active)
+            self.assertFalse(field_panel.field_warning_label.isHidden())
+            self.assertFalse(non_field_panel.high_field_active)
+            self.assertTrue(non_field_panel.field_warning_label.isHidden())
+            self.assertFalse(readout_panel.high_field_active)
+
+            class _FakeAction:
+                def __init__(self) -> None:
+                    self.visible = False
+                    self.text = ""
+                    self.tooltip = ""
+
+                def setVisible(self, value: bool) -> None:
+                    self.visible = value
+
+                def setText(self, value: str) -> None:
+                    self.text = value
+
+                def setToolTip(self, value: str) -> None:
+                    self.tooltip = value
+
+            field_window = SimpleNamespace(
+                config=replace(config, instrument_instances=(field_cfg,)),
+                _high_field_target=None,
+                high_field_action=_FakeAction(),
+            )
+            MainWindow._update_high_field_indicator(field_window, {"field": field_snapshot})
+            self.assertTrue(field_window.high_field_action.visible)
+            self.assertEqual(field_window._high_field_target, ("field", "main"))
+
+            non_field_window = SimpleNamespace(
+                config=replace(config, instrument_instances=(non_field_cfg,)),
+                _high_field_target=None,
+                high_field_action=_FakeAction(),
+            )
+            MainWindow._update_high_field_indicator(
+                non_field_window, {"mass_scale": non_field_snapshot}
+            )
+            self.assertFalse(non_field_window.high_field_action.visible)
+            self.assertIsNone(non_field_window._high_field_target)
+        finally:
+            field_panel.close()
+            non_field_panel.close()
+            readout_panel.close()
 
 
 if __name__ == "__main__":

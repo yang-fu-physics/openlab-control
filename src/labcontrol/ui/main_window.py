@@ -57,18 +57,17 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..alarm_settings import AlarmSettingsStore
 from ..config import AppConfig, InstrumentConfig
+from ..instrument_manager import control_block_reason
 from ..instruments.frontend_api import InstrumentUIAPI
 from ..instruments.manifest import SystemInstrumentDescriptor
 from ..formatting import control_decimals, fixed_number
 from ..models import (
-    InstrumentConnectionState,
     InstrumentKind,
     InstrumentSnapshot,
     EventNotice,
     RunProgress,
     RunState,
     Severity,
-    StabilityState,
 )
 from ..module_commands import (
     ModuleCommandSpec,
@@ -392,6 +391,8 @@ class MainWindow(QMainWindow):
         ] = {}
         self._minimized_module_windows: set[str] = set()
         self._pending_manual_operations: list[tuple[object, str, ManualControlDialog | None]] = []
+        self._pending_primary_manual_writes: list[tuple[object, str]] = []
+        self._awaiting_snapshot_after_manual_error: str | None = None
         self.alert_dialogs: dict[str, AlertDialog] = {}
         self.run_directory: Path | None = None
         self.trend_dialog = TrendDialog(self)
@@ -2840,6 +2841,11 @@ class MainWindow(QMainWindow):
         self._check_pending_run()
         self._check_pending_module_operations()
         self._check_pending_manual_operations()
+        if (
+            self.current_run_state in self.TERMINAL_STATES
+            and self._pending_run is None
+        ):
+            self._update_run_availability()
 
     def _check_pending_module_operations(self) -> None:
         """收取 Enable/Disable Future，并为异常路径恢复可操作的终止状态。"""
@@ -2918,6 +2924,12 @@ class MainWindow(QMainWindow):
             if not future.done():
                 remaining.append((future, success_message, dialog))
                 continue
+            if future.cancelled():
+                self.statusBar().showMessage(
+                    "Manual operation was cancelled",
+                    5000,
+                )
+                continue
             exception = future.exception()
             if exception is not None:
                 self.statusBar().showMessage(
@@ -2936,6 +2948,10 @@ class MainWindow(QMainWindow):
                 if dialog is not None:
                     dialog.accept()
         self._pending_manual_operations = remaining
+        before_count = len(self._pending_primary_manual_writes)
+        pending_writes, _ = MainWindow._prune_primary_manual_writes(self)
+        if len(pending_writes) != before_count:
+            self._update_run_availability()
 
     def _check_pending_run(self) -> None:
         if self._pending_run is None:
@@ -2960,6 +2976,7 @@ class MainWindow(QMainWindow):
 
     def _handle_snapshots(self, snapshots: dict[str, InstrumentSnapshot]) -> None:
         self.current_snapshots = snapshots
+        self._awaiting_snapshot_after_manual_error = None
         configured_ids = {
             instrument.id
             for instrument in self.config.instrument_instances
@@ -3008,44 +3025,54 @@ class MainWindow(QMainWindow):
 
         active_fields: list[tuple[float, str, tuple[str, str] | None]] = []
         for panel in self.config.panels:
-            if not panel.enabled or panel.template not in {"controller", "readout"}:
+            if not panel.enabled or panel.template not in {"controller", "readout", "readout_grid"}:
                 continue
             snapshot = snapshots.get(panel.instrument_id)
             if snapshot is None or not snapshot.connected:
                 continue
             instrument = self.config.instrument(panel.instrument_id)
-            is_field = panel.role == "field" or snapshot.kind is InstrumentKind.FIELD
-            if not is_field:
-                continue
             if panel.template == "controller":
                 control_state = snapshot.controls.get(panel.id)
-                value = None if control_state is None else control_state.current
-                reading = instrument.reading(panel.reading)
-                target_key: tuple[str, str] | None = (instrument.id, panel.id)
+                candidates = [
+                    (
+                        instrument.reading(panel.reading),
+                        None if control_state is None else control_state.current,
+                        (instrument.id, panel.id),
+                    )
+                ]
             else:
-                reading_key = panel.readings[0] if panel.readings else instrument.main_reading
-                reading = instrument.reading(reading_key)
-                if reading_key == instrument.main_reading:
-                    raw = snapshot.current
-                else:
-                    metric = snapshot.metrics.get(reading_key)
-                    raw = None if metric is None else metric.value
-                value = (
-                    float(raw)
-                    if isinstance(raw, (int, float)) and not isinstance(raw, bool)
-                    else None
+                reading_keys = panel.readings if panel.readings else (instrument.main_reading,)
+                candidates = []
+                for reading_key in reading_keys:
+                    reading = instrument.reading(reading_key)
+                    if reading_key == instrument.main_reading:
+                        raw = snapshot.current
+                    else:
+                        metric = snapshot.metrics.get(reading_key)
+                        raw = None if metric is None else metric.value
+                    value = (
+                        float(raw)
+                        if isinstance(raw, (int, float)) and not isinstance(raw, bool)
+                        else None
+                    )
+                    candidates.append((reading, value, None))
+            for reading, value, target_key in candidates:
+                magnitude_oe = field_magnitude_oe(
+                    value,
+                    reading.unit,
+                    allow_case_insensitive=(
+                        panel.template == "controller" and panel.role == "field"
+                    ),
                 )
-                target_key = None
-            magnitude_oe = field_magnitude_oe(value, reading.unit)
-            if magnitude_oe is None or magnitude_oe <= HIGH_FIELD_WARNING_OE or value is None:
-                continue
-            precision = (
-                reading.decimals
-                if reading.decimals is not None
-                else control_decimals(InstrumentKind.FIELD, reading.unit)
-            )
-            label = f"Field {fixed_number(value, precision)} {reading.unit}"
-            active_fields.append((magnitude_oe, label, target_key))
+                if magnitude_oe is None or magnitude_oe <= HIGH_FIELD_WARNING_OE or value is None:
+                    continue
+                precision = (
+                    reading.decimals
+                    if reading.decimals is not None
+                    else control_decimals(InstrumentKind.FIELD, reading.unit)
+                )
+                label = f"Field {fixed_number(value, precision)} {reading.unit}"
+                active_fields.append((magnitude_oe, label, target_key))
 
         if not active_fields:
             self._high_field_target = None
@@ -3066,6 +3093,42 @@ class MainWindow(QMainWindow):
         )
         self.high_field_action.setVisible(True)
 
+    def _primary_manual_write_label(
+        self,
+        instrument_id: str,
+        control: str,
+        action: str,
+    ) -> str | None:
+        for panel in self.config.panels:
+            if (
+                panel.enabled
+                and panel.template == "controller"
+                and panel.role != "none"
+                and panel.instrument_id == instrument_id
+                and panel.control_id == control
+            ):
+                return f"{panel.display_name} {action}"
+        return None
+
+    def _prune_primary_manual_writes(
+        self,
+    ) -> tuple[list[tuple[object, str]], bool]:
+        pending_writes: list[tuple[object, str]] = []
+        failed_completed = False
+        for future, reason in getattr(self, "_pending_primary_manual_writes", ()):
+            if not future.done():
+                pending_writes.append((future, reason))
+                continue
+            if future.cancelled() or future.exception() is not None:
+                failed_completed = True
+        if hasattr(self, "_pending_primary_manual_writes"):
+            self._pending_primary_manual_writes = pending_writes
+        if failed_completed:
+            self._awaiting_snapshot_after_manual_error = (
+                "Waiting for updated instrument status after manual control error"
+            )
+        return pending_writes, failed_completed
+
     def _update_run_availability(self) -> None:
         if (
             self.current_run_state not in self.TERMINAL_STATES
@@ -3073,32 +3136,16 @@ class MainWindow(QMainWindow):
         ):
             self.run_button.setEnabled(False)
             return
-        reason = ""
-        for config in self.config.instrument_instances:
-            if not any(
-                panel.enabled
-                and panel.template == "controller"
-                and panel.role != "none"
-                for panel in config.panels
-            ):
-                continue
-            snapshot = self.current_snapshots.get(config.id)
-            if snapshot is None:
-                reason = f"Waiting for {config.display_name}"
-                break
-            if (
-                not snapshot.connected
-                or snapshot.connection_state
-                is not InstrumentConnectionState.CONNECTED
-            ):
-                reason = (
-                    snapshot.message
-                    or f"{config.display_name} is not connected"
-                )
-                break
-            if snapshot.stability is StabilityState.STALE:
-                reason = f"{config.display_name} reading is stale"
-                break
+        pending_writes, _ = MainWindow._prune_primary_manual_writes(self)
+        awaiting_error_snapshot = getattr(
+            self, "_awaiting_snapshot_after_manual_error", None
+        )
+        if pending_writes:
+            reason: str | None = pending_writes[0][1]
+        elif awaiting_error_snapshot:
+            reason = awaiting_error_snapshot
+        else:
+            reason = control_block_reason(self.config, self.current_snapshots)
         self.run_button.setEnabled(not reason)
         self.run_button.setToolTip(
             reason
@@ -4065,6 +4112,12 @@ class MainWindow(QMainWindow):
                 dialog,
             )
         )
+        write_reason = self._primary_manual_write_label(
+            instrument_id, control, "target change is in progress"
+        )
+        if write_reason is not None:
+            self._pending_primary_manual_writes.append((future, write_reason))
+            self._update_run_availability()
         self.statusBar().showMessage(f"Sending target to {instrument_id}...")
 
     def _manual_hold_instrument(
@@ -4079,6 +4132,12 @@ class MainWindow(QMainWindow):
         self._pending_manual_operations.append(
             (future, f"Hold Current confirmed for {instrument_id}", None)
         )
+        hold_reason = self._primary_manual_write_label(
+            instrument_id, control, "Hold is in progress"
+        )
+        if hold_reason is not None:
+            self._pending_primary_manual_writes.append((future, hold_reason))
+            self._update_run_availability()
         self.statusBar().showMessage(f"Requesting Hold Current for {instrument_id}...")
 
     def _manual_instrument_action(

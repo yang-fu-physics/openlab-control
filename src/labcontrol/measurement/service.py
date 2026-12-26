@@ -12,7 +12,7 @@ import json
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
@@ -104,6 +104,19 @@ class MeasurementModuleService:
         ] | None = None
         self._fresh_system_snapshots: dict[str, InstrumentSnapshot] | None = None
         self._fresh_system_completed_at: float | None = None
+        self._measurement_guard: Callable[[], Awaitable[None]] | None = None
+
+    def set_measurement_guard(
+        self,
+        guard: Callable[[], Awaitable[None]] | None,
+    ) -> None:
+        """设置采集槽位启动前与写 DAT 前复核控制目标的回调。"""
+
+        self._measurement_guard = guard
+
+    async def _run_measurement_guard(self) -> None:
+        if self._measurement_guard is not None:
+            await self._measurement_guard()
 
     def _ensure_sequence_idle(self) -> None:
         if self._sequence_active:
@@ -1209,9 +1222,11 @@ class MeasurementModuleService:
                 "NO_ENABLED_MODULES",
                 "Measure continued without an enabled measurement module",
             )
+            await self._run_measurement_guard()
             fresh_snapshots = await self._fresh_system_snapshots_sample(
                 reuse_within_seconds=_MEASUREMENT_SAMPLE_REUSE_SECONDS,
             )
+            await self._run_measurement_guard()
             logger.write_system_row(fresh_snapshots, sequence_step)
             return
         self.events.resolve("modules", "NO_ENABLED_MODULES")
@@ -1340,6 +1355,7 @@ class MeasurementModuleService:
         ):
             if not await wait_for_slot():
                 return
+            await self._run_measurement_guard()
             participants = tuple(
                 module_id
                 for module_id in self._sequence_modules
@@ -1377,6 +1393,7 @@ class MeasurementModuleService:
             fresh_snapshots = await self._fresh_system_snapshots_sample(
                 reuse_within_seconds=_MEASUREMENT_SAMPLE_REUSE_SECONDS,
             )
+            await self._run_measurement_guard()
             logger.write_measurement_row(
                 # 每行使用写入前的即时系统快照；同一时刻并行模块发起的请求会合并，
                 # 且刚在 0.1 秒内读过时不会为了写行再次敲击慢速仪表。

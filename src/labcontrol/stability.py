@@ -47,13 +47,18 @@ class StabilityEvaluator:
 
         self._target = target
         self._target_started_at = now
-        self._qualified_at = None
-        self._last_sample_at = None
+        self.invalidate()
         self._stabilized = False
         self._paused_total = 0.0
         if self._paused_at is not None:
             self._paused_at = now
+
+    def invalidate(self) -> None:
+        """采样中断后重新收集斜率与驻留证据，保留原目标的超时计时。"""
+
         self._history.clear()
+        self._qualified_at = None
+        self._last_sample_at = None
 
     def set_paused(self, paused: bool, now: float) -> None:
         """在 SEQ 暂停期间冻结判稳超时计时，恢复后扣除暂停时长。"""
@@ -89,6 +94,8 @@ class StabilityEvaluator:
             abs_tol=1e-12,
         ):
             self.reset(target, now)
+        if self._last_sample_at is not None and now - self._last_sample_at > self.config.stale_after_seconds:
+            self.invalidate()
         self._last_sample_at = now
         self._history.append((now, current))
         cutoff = now - self.config.window_seconds

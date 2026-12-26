@@ -145,8 +145,8 @@ class SystemInstrument(ABC):
 
         raise InstrumentError(f"Instrument {self.config.id} does not support setting a target", "UNSUPPORTED_SET_TARGET")
 
-    def hold(self, *, control: str) -> None:
-        """停止改变受控量并保持当前状态；默认实现明确拒绝不支持的仪表。"""
+    def hold(self, *, control: str) -> dict[str, float] | None:
+        """保持当前状态。使用框架目标的回路返回本次写入的 target 和 rate。"""
         raise InstrumentError(f"Instrument {self.config.id} does not support hold", "UNSUPPORTED_HOLD")
 
     def execute_sequence_command(self, command_id: str) -> None:

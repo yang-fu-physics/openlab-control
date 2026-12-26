@@ -18,6 +18,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any, TypeVar
 
 from .config import AppConfig, ConfigurationError, InstrumentConfig, InstrumentPanelConfig
@@ -35,6 +36,7 @@ from .instruments.worker import (
     InstrumentWorkerSpec,
     InProcessInstrumentClient,
     IsolatedInstrumentClient,
+    _hold_payload,
 )
 from .events import EventManager
 from .formatting import require_precision
@@ -65,6 +67,19 @@ _INSTRUMENT_CONTROL_PRIORITY = 0
 _INSTRUMENT_EVENT_RESPONSE_PRIORITY = -10
 _INSTRUMENT_MEASUREMENT_PRIORITY = 10
 _INSTRUMENT_BACKGROUND_PRIORITY = 20
+
+
+class _StalePollAborted(Exception):
+    """内部控制流：排队轮询醒来时连接代次或状态已变化，静默放弃以免复活故障仪表。"""
+
+
+_TARGET_UNSET = object()
+
+
+def _targets_equal(left: float | None, right: float | None) -> bool:
+    if left is None or right is None:
+        return left is right
+    return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-9)
 
 
 class _PriorityOperationGate:
@@ -116,6 +131,40 @@ class _PriorityOperationGate:
         self._locked = False
 
 
+def control_block_reason(
+    config: AppConfig,
+    snapshots: Mapping[str, InstrumentSnapshot],
+) -> str | None:
+    """Run 按钮和 SEQ 预检共用主控面板的连接、读数与新鲜度判据。"""
+
+    now = time.monotonic()
+    for instrument in config.instrument_instances:
+        for panel in instrument.panels:
+            if not panel.enabled or panel.template != "controller" or panel.role == "none":
+                continue
+            snapshot = snapshots.get(instrument.id)
+            if snapshot is None:
+                return f"Waiting for {instrument.display_name}"
+            if not snapshot.connected or snapshot.activity is InstrumentActivity.FAULT:
+                return snapshot.message or f"{instrument.display_name} is unavailable"
+            state = snapshot.controls.get(panel.id)
+            if state is None or state.current is None:
+                return f"{panel.display_name} has no current reading"
+            if state.activity is InstrumentActivity.FAULT:
+                return f"{panel.display_name} is unavailable"
+            if state.hold_unconfirmed:
+                return f"{panel.display_name} target has not been confirmed"
+            if state.target_write_in_progress:
+                return f"{panel.display_name} target change is in progress"
+            if (
+                state.stability is StabilityState.STALE
+                or snapshot.stability is StabilityState.STALE
+                or now - snapshot.timestamp > instrument.stale_after_seconds
+            ):
+                return f"{instrument.display_name} reading is stale"
+    return None
+
+
 class InstrumentManager:
     """拥有全部仪表客户端、最新快照和连接恢复状态的异步管理器。"""
 
@@ -152,12 +201,21 @@ class InstrumentManager:
         self._stale_instruments: set[str] = set()
         self._unavailable_after_timeout: dict[str, str] = {}
         self._control_owner: str | None = None
+        self._sequence_write_guard: Callable[[], None] | None = None
         self._connection_states: dict[str, InstrumentConnectionState] = {}
         self._recovery_tasks: dict[str, asyncio.Task[None]] = {}
         self._recovery_clients: dict[str, object] = {}
         self._generation: dict[str, int] = {}
+        self._holds_in_progress: set[tuple[str, str]] = set()
+        self._sets_in_progress: set[tuple[str, str]] = set()
+        self._pending_hold_readbacks: set[tuple[str, str]] = set()
+        self._pending_hold_commands: dict[tuple[str, str], dict[str, float]] = {}
         self._expected_targets: dict[tuple[str, str], float | None] = {}
         self._expected_rates: dict[tuple[str, str], float | None] = {}
+        self._target_loss_counts: dict[tuple[str, str], int] = {}
+        self._target_write_versions: dict[tuple[str, str], int] = {}
+        self._target_change_versions: dict[tuple[str, str], int] = {}
+        self._last_observed_targets: dict[tuple[str, str], float | None] = {}
         self._metric_schemas: dict[
             str,
             tuple[tuple[str, str, str, int | None], ...],
@@ -439,7 +497,10 @@ class InstrumentManager:
                     and panel.stability is not None
                 ):
                     self._stability[panel.key] = StabilityEvaluator(
-                        panel.stability
+                        replace(
+                            panel.stability,
+                            stale_after_seconds=instrument_config.stale_after_seconds,
+                        )
                     )
 
     def connection_state(self, instrument_id: str) -> InstrumentConnectionState:
@@ -520,29 +581,25 @@ class InstrumentManager:
     def control_block_reason(self) -> str | None:
         """返回首个阻止手动控制或启动 SEQ 的原因。"""
 
-        now = time.monotonic()
         for config in self.config.instrument_instances:
-            if not any(
-                panel.enabled
-                and panel.template == "controller"
-                and panel.role != "none"
-                for panel in config.panels
-            ):
-                continue
             state = self._connection_states[config.id]
-            if state is not InstrumentConnectionState.CONNECTED:
+            panels = self._controller_panels(config)
+            if state is not InstrumentConnectionState.CONNECTED and any(
+                panel.role != "none" for panel in panels
+            ):
                 return f"{config.display_name} is {state.value}"
-            snapshot = self.latest.get(config.id)
-            if snapshot is None or not snapshot.connected:
-                return f"{config.display_name} has no connected reading"
-            if snapshot.activity is InstrumentActivity.FAULT:
-                return snapshot.message
-            for panel in self._controller_panels(config):
-                if panel.role != "none" and snapshot.controls[panel.id].current is None:
-                    return f"{panel.display_name} has no current reading"
-            if now - snapshot.timestamp > config.stale_after_seconds:
-                return f"{config.display_name} reading is stale"
-        return None
+            for panel in panels:
+                if panel.role == "none":
+                    continue
+                control_key = (config.id, panel.control_id)
+                if (
+                    control_key in self._pending_hold_readbacks
+                    or control_key in self._holds_in_progress
+                ):
+                    return f"{panel.display_name} target has not been confirmed"
+                if control_key in self._sets_in_progress:
+                    return f"{panel.display_name} target change is in progress"
+        return control_block_reason(self.config, self.latest)
 
     def ensure_run_ready(self) -> None:
         """在 SEQ 启动前执行运行时就绪检查，不能只依赖 GUI 灰化。"""
@@ -587,6 +644,10 @@ class InstrumentManager:
                 },
             )
             self._sync_primary_control_fields(config, snapshot)
+        for panel in self._controller_panels(config):
+            evaluator = self._stability.get(panel.key)
+            if evaluator is not None:
+                evaluator.invalidate()
         for control_state in snapshot.controls.values():
             control_state.activity = (
                 InstrumentActivity.FAULT
@@ -624,29 +685,38 @@ class InstrumentManager:
             "ZLAN_STATUS_READ_FAILED",
         }
 
-    @staticmethod
-    def _uncertain_write_error(exc: InstrumentError) -> bool:
-        """识别“指令可能已送达但回复丢失”的写入失败。"""
+    @classmethod
+    def _uncertain_write_error(cls, exc: InstrumentError) -> bool:
+        """识别“指令可能已送达但回复丢失或通信中断”的写入失败。"""
 
-        return exc.code in {
-            "INSTRUMENT_OPERATION_TIMEOUT",
-            "INSTRUMENT_WORKER_DISCONNECTED",
-            "INSTRUMENT_WORKER_EXITED",
-            "INSTRUMENT_WORKER_NOT_RUNNING",
-            "INSTRUMENT_IPC_INVALID_MESSAGE",
-            "INSTRUMENT_WRITE_RESULT_UNKNOWN",
-        }
+        return not isinstance(exc, SafetyViolation) and (
+            exc.code
+            in {
+                "INSTRUMENT_OPERATION_TIMEOUT",
+                "INSTRUMENT_WORKER_DISCONNECTED",
+                "INSTRUMENT_WORKER_EXITED",
+                "INSTRUMENT_WORKER_NOT_RUNNING",
+                "INSTRUMENT_IPC_INVALID_MESSAGE",
+                "INSTRUMENT_WRITE_RESULT_UNKNOWN",
+            }
+            or cls._recoverable_read_error(exc)
+        )
 
     def _begin_recovery(self, instrument_id: str, exc: InstrumentError) -> None:
         """把仪表转入重连状态，并确保同一仪表最多只有一个恢复任务。"""
 
-        if self._shutting_down:
+        if (
+            self._shutting_down
+            or self._connection_states.get(instrument_id)
+            is InstrumentConnectionState.FAULTED
+        ):
             return
         existing = self._recovery_tasks.get(instrument_id)
         if existing is not None and not existing.done():
             return
         self._generation[instrument_id] += 1
         generation = self._generation[instrument_id]
+        self._clear_pending_hold_commands(instrument_id)
         self._connection_states[instrument_id] = InstrumentConnectionState.RECONNECTING
         self._unavailable_after_timeout.pop(instrument_id, None)
         message = (
@@ -685,12 +755,21 @@ class InstrumentManager:
             if control in checked_controls:
                 continue
             checked_controls.add(control)
+            if (instrument_id, control) in self._pending_hold_readbacks:
+                raise InstrumentError(
+                    f"{config.display_name} reconnected before Hold was confirmed",
+                    "HOLD_UNCONFIRMED",
+                    panel.key,
+                )
             expected_target = self._expected_targets.get(
                 (instrument_id, control)
             )
             if expected_target is None:
                 continue
             states = self._states_for_control(config, snapshot, control)
+            if states[0].use_commanded_target:
+                # 此回路没有独立的目标回读，不能用框架记录自证重连前后目标一致。
+                continue
             actual_target = states[0].target
             tolerance = max(1e-9, abs(expected_target) * 1e-9)
             if (
@@ -823,7 +902,10 @@ class InstrumentManager:
                     self._recovery_clients.pop(instrument_id, None)
                     if not isinstance(exc, TimeoutError) and (
                         not isinstance(exc, InstrumentError)
-                        or not self._recoverable_read_error(exc)
+                        or (
+                            exc.code != "INSTRUMENT_WORKER_START_TIMEOUT"
+                            and not self._recoverable_read_error(exc)
+                        )
                     ):
                         failure_code = getattr(exc, "code", "CONNECT_FAILED")
                         break
@@ -881,11 +963,12 @@ class InstrumentManager:
             exc.context,
         )
         self._generation[instrument_id] += 1
-        task = self._recovery_tasks.pop(instrument_id, None)
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         self._connection_states[instrument_id] = InstrumentConnectionState.FAULTED
+        self._clear_pending_hold_commands(instrument_id)
+        for panel in self._controller_panels(self.instrument_configs[instrument_id]):
+            control_key = (instrument_id, panel.control_id)
+            self._expected_targets.pop(control_key, None)
+            self._expected_rates.pop(control_key, None)
         message = (
             f"{self.instrument_configs[instrument_id].display_name} {operation} result is "
             f"unknown after communication failure; the command will not be replayed"
@@ -895,6 +978,10 @@ class InstrumentManager:
             InstrumentConnectionState.FAULTED,
             message,
         )
+        task = self._recovery_tasks.pop(instrument_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         try:
             await self.instruments[instrument_id].force_stop(0.25)  # type: ignore[attr-defined]
         except Exception:
@@ -934,6 +1021,8 @@ class InstrumentManager:
             gate = self._operation_gates[instrument_id]
             await gate.acquire(priority)
             try:
+                if origin == "sequence" and self._sequence_write_guard is not None:
+                    self._sequence_write_guard()
                 if operation in {"set_target", "hold"} or operation.startswith(
                     ("sequence_command:", "action:")
                 ):
@@ -986,6 +1075,12 @@ class InstrumentManager:
                         f"{config.display_name} {operation} timed out after "
                         f"{timeout:g} seconds",
                         "INSTRUMENT_OPERATION_TIMEOUT",
+                        operation,
+                    ) from exc
+                except ConnectionError as exc:
+                    raise InstrumentError(
+                        f"{config.display_name} {operation} lost connection: {exc}",
+                        "LINK_LOST",
                         operation,
                     ) from exc
                 except InstrumentError as exc:
@@ -1277,23 +1372,34 @@ class InstrumentManager:
     ) -> dict[str, InstrumentSnapshot]:
         """共用完整轮询与测量轮询的错误、恢复和过期状态处理。"""
 
-        instrument_ids = tuple(
-            instrument_id
+        poll_targets = tuple(
+            (instrument_id, self._generation[instrument_id])
             for instrument_id in self.instruments
             if self._connection_states[instrument_id]
             is InstrumentConnectionState.CONNECTED
         )
-        results = await asyncio.gather(
-            *(
-                self._poll_one(instrument_id, measurement=measurement)
-                for instrument_id in instrument_ids
-            ),
-            return_exceptions=True,
-        )
         measured: dict[str, InstrumentSnapshot] = {}
-        now = time.monotonic()
-        for instrument_id, result in zip(instrument_ids, results, strict=True):
-            if isinstance(result, Exception):
+        stale_reported: set[str] = set()
+
+        async def poll_one_instrument(
+            instrument_id: str,
+            generation: int,
+        ) -> None:
+            try:
+                snapshot = await self._poll_one(
+                    instrument_id,
+                    measurement=measurement,
+                    expected_generation=generation,
+                )
+            except _StalePollAborted:
+                return
+            except Exception as result:
+                if (
+                    self._generation[instrument_id] != generation
+                    or self._connection_states[instrument_id]
+                    is not InstrumentConnectionState.CONNECTED
+                ):
+                    return
                 if (
                     self.isolate_processes
                     and isinstance(result, InstrumentError)
@@ -1301,52 +1407,216 @@ class InstrumentManager:
                     and self._recoverable_read_error(result)
                 ):
                     self._begin_recovery(instrument_id, result)
-                    continue
-                severity = Severity.WARNING if isinstance(result, InstrumentWarning) else Severity.ERROR
+                    return
+                severity = (
+                    Severity.WARNING
+                    if isinstance(result, InstrumentWarning)
+                    else Severity.ERROR
+                )
                 code = getattr(result, "code", "POLL_FAILED")
                 context = getattr(result, "context", "")
                 self._poll_issues[instrument_id].add((code, context))
-                self.events.report(severity, instrument_id, code, str(result), context)
-                if (
-                    not isinstance(result, InstrumentWarning)
-                    and (
-                        not isinstance(result, InstrumentError)
-                        or not self._recoverable_read_error(result)
-                    )
-                ):
+                if not isinstance(result, InstrumentWarning):
                     self._mark_snapshot_unavailable(
                         instrument_id,
                         InstrumentConnectionState.CONNECTED,
                         str(result),
                     )
-            else:
-                measured[instrument_id] = result
-                self.events.resolve(instrument_id, "POLL_FAILED")
-                for code, context in self._poll_issues[instrument_id]:
-                    self.events.resolve(instrument_id, code, context)
-                self._poll_issues[instrument_id].clear()
+                elif not measurement:
+                    self._invalidate_stability_on_poll_failure(instrument_id)
+                self.events.report(
+                    severity, instrument_id, code, str(result), context
+                )
+                if not measurement:
+                    if self._update_stale_state(
+                        instrument_id,
+                        time.monotonic(),
+                        poll_succeeded=False,
+                    ):
+                        stale_reported.add(instrument_id)
+                return
+
+            measured[instrument_id] = snapshot
+            self.events.resolve(instrument_id, "POLL_FAILED")
+            for code, context in self._poll_issues[instrument_id]:
+                self.events.resolve(instrument_id, code, context)
+            self._poll_issues[instrument_id].clear()
             if not measurement:
+                if self._update_stale_state(
+                    instrument_id,
+                    time.monotonic(),
+                    poll_succeeded=True,
+                ):
+                    stale_reported.add(instrument_id)
+
+        await asyncio.gather(
+            *(
+                poll_one_instrument(instrument_id, generation)
+                for instrument_id, generation in poll_targets
+            )
+        )
+        if not measurement:
+            end_now = time.monotonic()
+            for instrument_id, _generation in poll_targets:
+                if instrument_id in stale_reported:
+                    continue
+                if (
+                    self._connection_states[instrument_id]
+                    is not InstrumentConnectionState.CONNECTED
+                ):
+                    continue
                 self._update_stale_state(
                     instrument_id,
-                    now,
-                    poll_succeeded=not isinstance(result, Exception),
+                    end_now,
+                    poll_succeeded=False,
                 )
         return deepcopy(measured if measurement else self.latest)
+
+    def _invalidate_stability_on_poll_failure(self, instrument_id: str) -> None:
+        """完整状态轮询失败但保留连接时，撤销连续判稳证据并暂退缓存稳定态。"""
+
+        config = self.instrument_configs[instrument_id]
+        for panel in self._controller_panels(config):
+            evaluator = self._stability.get(panel.key)
+            if evaluator is not None:
+                evaluator.invalidate()
+        snapshot = self.latest.get(instrument_id)
+        if snapshot is None:
+            return
+        for control_state in snapshot.controls.values():
+            if control_state.stability is StabilityState.STABLE:
+                control_state.stability = StabilityState.SETTLING
+        if snapshot.stability is StabilityState.STABLE:
+            snapshot.stability = StabilityState.SETTLING
+
+    def _publish_status(self, instrument_id: str, snapshot: InstrumentSnapshot) -> None:
+        config = self.instrument_configs[instrument_id]
+        panels_by_control: dict[str, list[InstrumentPanelConfig]] = {}
+        for panel in self._controller_panels(config):
+            panels_by_control.setdefault(panel.control_id, []).append(panel)
+
+        for control_id, panels in panels_by_control.items():
+            control_key = (instrument_id, control_id)
+            states = [snapshot.controls[panel.id] for panel in panels]
+            lead = states[0]
+            confirmed_hold = False
+            if control_key in self._pending_hold_readbacks:
+                pending_command = self._pending_hold_commands.pop(control_key, None)
+                if lead.use_commanded_target:
+                    if pending_command is not None:
+                        for state in states:
+                            state.target = pending_command["target"]
+                            state.rate_per_minute = pending_command["rate"]
+                        self._pending_hold_readbacks.discard(control_key)
+                        self._expected_targets[control_key] = lead.target
+                        self._expected_rates[control_key] = lead.rate_per_minute
+                        confirmed_hold = True
+                elif lead.target is not None:
+                    self._pending_hold_readbacks.discard(control_key)
+                    self._expected_targets[control_key] = lead.target
+                    self._expected_rates[control_key] = lead.rate_per_minute
+                    confirmed_hold = True
+            elif lead.target is not None and control_key not in self._expected_targets:
+                self._expected_targets[control_key] = lead.target
+                self._expected_rates[control_key] = lead.rate_per_minute
+
+            still_unconfirmed = control_key in self._pending_hold_readbacks
+            for state in states:
+                state.hold_unconfirmed = still_unconfirmed
+            if (
+                snapshot.connected
+                and snapshot.activity is not InstrumentActivity.FAULT
+                and snapshot.stability is not StabilityState.STALE
+                and not still_unconfirmed
+                and lead.activity is not InstrumentActivity.FAULT
+                and lead.stability is not StabilityState.STALE
+                and not lead.target_pending_readback
+                and not lead.target_write_in_progress
+            ):
+                if lead.target is None:
+                    self._target_loss_counts[control_key] = (
+                        self._target_loss_counts.get(control_key, 0) + 1
+                    )
+                previous_observed = self._last_observed_targets.get(
+                    control_key, _TARGET_UNSET
+                )
+                if previous_observed is not _TARGET_UNSET and not _targets_equal(
+                    previous_observed, lead.target
+                ):
+                    self._target_change_versions[control_key] = (
+                        self._target_change_versions.get(control_key, 0) + 1
+                    )
+                self._last_observed_targets[control_key] = lead.target
+
+            for panel, state in zip(panels, states, strict=True):
+                evaluator = self._stability.get(panel.key)
+                if evaluator is None:
+                    continue
+                if confirmed_hold and state.target is not None:
+                    evaluator.reset(state.target, snapshot.timestamp)
+                if state.current is None or state.target is None:
+                    evaluator.invalidate()
+                else:
+                    result = evaluator.update(
+                        state.current,
+                        state.target,
+                        snapshot.timestamp,
+                        ready=state.ready,
+                        moving=state.activity is InstrumentActivity.MOVING,
+                    )
+                    state.stability = result.state
+                    timeout_code = "STABILITY_TIMEOUT"
+                    if result.state is StabilityState.TIMED_OUT:
+                        self.events.report(
+                            Severity.WARNING,
+                            instrument_id,
+                            timeout_code,
+                            f"{panel.display_name} did not stabilize within "
+                            f"{result.elapsed_seconds:.1f} seconds",
+                            panel.key,
+                        )
+                    else:
+                        self.events.resolve(
+                            instrument_id,
+                            timeout_code,
+                            panel.key,
+                        )
+        self._sync_primary_control_fields(config, snapshot)
+        # 必须在仍持有仪表锁时发布：否则较早开始的 poll 可能在 set_target 完成后才返回，
+        # 用旧目标覆盖刚写入的新目标。
+        self.latest[instrument_id] = snapshot
 
     async def _poll_one(
         self,
         instrument_id: str,
         *,
         measurement: bool = False,
+        expected_generation: int | None = None,
     ) -> InstrumentSnapshot:
         """读取、校验并在仪表锁内发布一台仪表的最新状态。"""
 
+        generation = (
+            self._generation[instrument_id]
+            if expected_generation is None
+            else expected_generation
+        )
+
+        def _ensure_poll_current() -> None:
+            if (
+                self._generation[instrument_id] != generation
+                or self._connection_states[instrument_id]
+                is not InstrumentConnectionState.CONNECTED
+            ):
+                raise _StalePollAborted()
+
         async def poll() -> InstrumentSnapshot:
+            _ensure_poll_current()
             client = self.instruments[instrument_id]
             if measurement:
                 reading = await client.read_measurement()  # type: ignore[attr-defined]
             else:
                 reading = await client.read_status()  # type: ignore[attr-defined]
+            _ensure_poll_current()
             snapshot = self._snapshot_from_reading(
                 instrument_id,
                 reading,
@@ -1357,65 +1627,32 @@ class InstrumentManager:
                 snapshot,
                 measurement=measurement,
             )
+            _ensure_poll_current()
             self._connection_states[instrument_id] = (
                 InstrumentConnectionState.CONNECTED
             )
             if not measurement:
-                config = self.instrument_configs[instrument_id]
-                for panel in self._controller_panels(config):
-                    state = snapshot.controls[panel.id]
-                    control_key = (instrument_id, panel.control_id)
-                    if control_key not in self._expected_targets:
-                        self._expected_targets[control_key] = state.target
-                        self._expected_rates[control_key] = (
-                            state.rate_per_minute
-                        )
-                    evaluator = self._stability.get(panel.key)
-                    if (
-                        evaluator is not None
-                        and state.current is not None
-                        and state.target is not None
-                    ):
-                        result = evaluator.update(
-                            state.current,
-                            state.target,
-                            snapshot.timestamp,
-                            ready=state.ready,
-                            moving=state.activity is InstrumentActivity.MOVING,
-                        )
-                        state.stability = result.state
-                        timeout_code = "STABILITY_TIMEOUT"
-                        if result.state is StabilityState.TIMED_OUT:
-                            self.events.report(
-                                Severity.WARNING,
-                                instrument_id,
-                                timeout_code,
-                                f"{panel.display_name} did not stabilize within "
-                                f"{result.elapsed_seconds:.1f} seconds",
-                                panel.key,
-                            )
-                        else:
-                            self.events.resolve(
-                                instrument_id,
-                                timeout_code,
-                                panel.key,
-                            )
-                self._sync_primary_control_fields(config, snapshot)
-                # 必须在仍持有仪表锁时发布：否则较早开始的 poll 可能在 set_target 完成后才返回，
-                # 用旧目标覆盖刚写入的新目标。
-                self.latest[instrument_id] = snapshot
+                self._publish_status(instrument_id, snapshot)
             return snapshot
 
-        return await self._operate(
-            instrument_id,
-            "poll_measurement" if measurement else "poll",
-            poll,
-            priority=(
-                _INSTRUMENT_MEASUREMENT_PRIORITY
-                if measurement
-                else _INSTRUMENT_BACKGROUND_PRIORITY
-            ),
-        )
+        try:
+            return await self._operate(
+                instrument_id,
+                "poll_measurement" if measurement else "poll",
+                poll,
+                priority=(
+                    _INSTRUMENT_MEASUREMENT_PRIORITY
+                    if measurement
+                    else _INSTRUMENT_BACKGROUND_PRIORITY
+                ),
+            )
+        except _StalePollAborted:
+            raise
+        except Exception:
+            _ensure_poll_current()
+            if not measurement:
+                self._invalidate_stability_on_poll_failure(instrument_id)
+            raise
 
     def _snapshot_from_reading(
         self,
@@ -1583,22 +1820,19 @@ class InstrumentManager:
                     "INVALID_INSTRUMENT_READING",
                     panel.key,
                 )
+            use_commanded = payload.get("use_commanded_target", False)
+            if use_commanded:
+                key = (instrument_id, panel.control_id)
+                target = self._expected_targets.get(key)
+                rate = self._expected_rates.get(key)
+            else:
+                target = payload.get("target")
+                rate = payload.get("rate")
             snapshot.controls[panel.id] = InstrumentControlState(
-                current=(
-                    None
-                    if current_value is None
-                    else float(current_value)
-                ),
-                target=(
-                    None
-                    if payload.get("target") is None
-                    else float(payload["target"])
-                ),
-                rate_per_minute=(
-                    None
-                    if payload.get("rate") is None
-                    else float(payload["rate"])
-                ),
+                current=None if current_value is None else float(current_value),
+                target=None if target is None else float(target),
+                rate_per_minute=None if rate is None else float(rate),
+                use_commanded_target=use_commanded,
                 activity=(
                     InstrumentActivity.MOVING
                     if moving_value
@@ -1794,16 +2028,20 @@ class InstrumentManager:
         now: float,
         *,
         poll_succeeded: bool,
-    ) -> None:
-        """根据单调时钟锁存或解除读数过期事件。"""
+    ) -> bool:
+        """根据单调时钟锁存或解除读数过期事件；返回本次是否判定过期。"""
 
         snapshot = self.latest.get(instrument_id)
         if snapshot is None:
-            return
+            return False
         config = self.instrument_configs[instrument_id]
         age = max(0.0, now - snapshot.timestamp)
         stale = age > config.stale_after_seconds
         if stale:
+            for panel in self._controller_panels(config):
+                evaluator = self._stability.get(panel.key)
+                if evaluator is not None:
+                    evaluator.invalidate()
             snapshot.stability = StabilityState.STALE
             for control_state in snapshot.controls.values():
                 control_state.stability = StabilityState.STALE
@@ -1828,6 +2066,7 @@ class InstrumentManager:
         elif poll_succeeded and instrument_id in self._stale_instruments:
             self._stale_instruments.remove(instrument_id)
             self.events.resolve(instrument_id, "STALE_READING", instrument_id)
+        return stale
 
     def first_instrument_id(self, kind: InstrumentKind) -> str:
         """取得指定类型的标准主控仪表 ID。"""
@@ -1896,12 +2135,12 @@ class InstrumentManager:
 
         return self.resolve_control_panel(kind, requested).instrument_id
 
-    def _controller_panel(
+    def _controller_panels_for_control(
         self,
         instrument_id: str,
         control: str,
-    ) -> InstrumentPanelConfig:
-        """返回物理实例中指定的已启用控制回路面板。"""
+    ) -> tuple[InstrumentPanelConfig, ...]:
+        """返回物理实例中绑定到指定控制回路的全部已启用控制面板。"""
 
         config = self.instrument_configs.get(instrument_id)
         if config is None:
@@ -1910,18 +2149,31 @@ class InstrumentManager:
                 "UNKNOWN_INSTRUMENT",
                 instrument_id,
             )
-        for panel in config.panels:
+        panels = tuple(
+            panel
+            for panel in config.panels
             if (
                 panel.enabled
                 and panel.template == "controller"
                 and panel.control_id == control
-            ):
-                return panel
-        raise InstrumentError(
-            f"Instrument {instrument_id} has no enabled control {control!r}",
-            "TARGET_NOT_CONTROLLABLE",
-            instrument_id,
+            )
         )
+        if not panels:
+            raise InstrumentError(
+                f"Instrument {instrument_id} has no enabled control {control!r}",
+                "TARGET_NOT_CONTROLLABLE",
+                instrument_id,
+            )
+        return panels
+
+    def _controller_panel(
+        self,
+        instrument_id: str,
+        control: str,
+    ) -> InstrumentPanelConfig:
+        """返回物理实例中指定的已启用控制回路面板。"""
+
+        return self._controller_panels_for_control(instrument_id, control)[0]
 
     def validate_target(
         self,
@@ -1931,11 +2183,10 @@ class InstrumentManager:
         *,
         control: str,
     ) -> None:
-        """在任何写入前强制检查有限值、上下限、最大速率和仪表角色。"""
+        """在任何写入前强制检查有限值、上下限、最大速率和所有绑定面板的安全约束。"""
 
-        panel = self._controller_panel(instrument_id, control)
+        panels = self._controller_panels_for_control(instrument_id, control)
         config = self.instrument_configs[instrument_id]
-        reading = config.reading(panel.reading)
         if not math.isfinite(value):
             raise SafetyViolation(
                 f"{config.display_name} target must be finite",
@@ -1948,29 +2199,31 @@ class InstrumentManager:
                 "RATE_NOT_FINITE",
                 instrument_id,
             )
-        if not panel.min_value <= value <= panel.max_value:
-            raise SafetyViolation(
-                f"{panel.display_name} target {value:g} {reading.unit} is outside the allowed range "
-                f"[{panel.min_value:g}, {panel.max_value:g}] {reading.unit}",
-                "TARGET_OUT_OF_RANGE",
-                instrument_id,
-            )
-        if rate_per_minute <= 0 or rate_per_minute > panel.max_rate_per_minute:
-            raise SafetyViolation(
-                f"{panel.display_name} rate {rate_per_minute:g} {reading.unit}/min is outside the allowed range "
-                f"(0, {panel.max_rate_per_minute:g}]",
-                "RATE_OUT_OF_RANGE",
-                instrument_id,
-            )
+        for panel in panels:
+            reading = config.reading(panel.reading)
+            if not panel.min_value <= value <= panel.max_value:
+                raise SafetyViolation(
+                    f"{panel.display_name} target {value:g} {reading.unit} is outside the allowed range "
+                    f"[{panel.min_value:g}, {panel.max_value:g}] {reading.unit}",
+                    "TARGET_OUT_OF_RANGE",
+                    instrument_id,
+                )
+            if rate_per_minute <= 0 or rate_per_minute > panel.max_rate_per_minute:
+                raise SafetyViolation(
+                    f"{panel.display_name} rate {rate_per_minute:g} {reading.unit}/min is outside the allowed range "
+                    f"(0, {panel.max_rate_per_minute:g}]",
+                    "RATE_OUT_OF_RANGE",
+                    instrument_id,
+                )
 
-        target_decimals = panel.target_precision(value)
-        try:
-            if target_decimals is not None:
-                require_precision(value, target_decimals, f"{panel.display_name} target")
-            if panel.rate_decimals is not None:
-                require_precision(rate_per_minute, panel.rate_decimals, f"{panel.display_name} rate")
-        except ValueError as exc:
-            raise SafetyViolation(str(exc), "SETPOINT_PRECISION", instrument_id) from exc
+            target_decimals = panel.target_precision(value)
+            try:
+                if target_decimals is not None:
+                    require_precision(value, target_decimals, f"{panel.display_name} target")
+                if panel.rate_decimals is not None:
+                    require_precision(rate_per_minute, panel.rate_decimals, f"{panel.display_name} rate")
+            except ValueError as exc:
+                raise SafetyViolation(str(exc), "SETPOINT_PRECISION", instrument_id) from exc
 
     async def set_target(
         self,
@@ -1984,73 +2237,206 @@ class InstrumentManager:
     ) -> bool:
         """设置目标；手动来源在 SEQ 持有控制租约时会被运行时拒绝。"""
 
-        try:
-            self._ensure_event_response_control(instrument_id, origin)
-            self.validate_target(
-                instrument_id,
+        control_key = (instrument_id, control)
+        snapshot_before: InstrumentSnapshot | None = None
+        previous_snapshot_stability: StabilityState | None = None
+        previous_control_flags: list[tuple[InstrumentControlState, bool, StabilityState]] = []
+        entered_write = False
+        succeeded = False
+        rejected_cleanly = False
+
+        async def _send_target() -> None:
+            nonlocal snapshot_before, previous_snapshot_stability, entered_write
+            entered_write = True
+            self._sets_in_progress.add(control_key)
+            config = self.instrument_configs[instrument_id]
+            snapshot_before = self.latest.get(instrument_id)
+            previous_snapshot_stability = (
+                None if snapshot_before is None else snapshot_before.stability
+            )
+            if snapshot_before is not None:
+                for panel in self._controller_panels(config):
+                    if panel.control_id != control:
+                        continue
+                    state = snapshot_before.controls.get(panel.id)
+                    if state is not None:
+                        previous_control_flags.append(
+                            (state, state.target_pending_readback, state.stability)
+                        )
+                        state.target_pending_readback = True
+                        state.target_write_in_progress = True
+                        if state.stability is StabilityState.STABLE:
+                            state.stability = StabilityState.SETTLING
+                if snapshot_before.stability is StabilityState.STABLE:
+                    snapshot_before.stability = StabilityState.SETTLING
+            await self.instruments[instrument_id].set_target(
                 value,
                 rate_per_minute,
+                mode,
                 control=control,
             )
-            await self._operate(
-                instrument_id,
-                "set_target",
-                lambda: self.instruments[instrument_id].set_target(
+
+        try:
+            try:
+                self._ensure_event_response_control(instrument_id, origin)
+                self.validate_target(
+                    instrument_id,
                     value,
                     rate_per_minute,
-                    mode,
                     control=control,
-                ),
-                origin=origin,
-                priority=(
-                    _INSTRUMENT_EVENT_RESPONSE_PRIORITY
-                    if origin == "event_response"
-                    else _INSTRUMENT_CONTROL_PRIORITY
-                ),
-            )
-        except InstrumentWarning as exc:
-            self.events.report(Severity.WARNING, instrument_id, exc.code, str(exc), exc.context)
-            return False
-        except InstrumentError as exc:
-            if self._uncertain_write_error(exc):
-                await self._fault_uncertain_write(
+                )
+                await self._operate(
                     instrument_id,
                     "set_target",
-                    exc,
+                    _send_target,
+                    origin=origin,
+                    priority=(
+                        _INSTRUMENT_EVENT_RESPONSE_PRIORITY
+                        if origin == "event_response"
+                        else _INSTRUMENT_CONTROL_PRIORITY
+                    ),
                 )
-                raise InstrumentError(
-                    f"{self.instrument_configs[instrument_id].display_name} set_target "
-                    "could not be confirmed and was not replayed",
-                    "INSTRUMENT_WRITE_RESULT_UNKNOWN",
-                    instrument_id,
-                ) from exc
-            self.events.report(Severity.ERROR, instrument_id, exc.code, str(exc), exc.context)
-            raise
-        control_key = (instrument_id, control)
-        self._expected_targets[control_key] = value
-        self._expected_rates[control_key] = rate_per_minute
-        config = self.instrument_configs[instrument_id]
-        snapshot = self.latest.get(instrument_id)
-        if snapshot is not None:
+            except InstrumentWarning as exc:
+                rejected_cleanly = True
+                self.events.report(Severity.WARNING, instrument_id, exc.code, str(exc), exc.context)
+                return False
+            except SafetyViolation as exc:
+                rejected_cleanly = True
+                self.events.report(Severity.ERROR, instrument_id, exc.code, str(exc), exc.context)
+                raise
+            except InstrumentError as exc:
+                if self._uncertain_write_error(exc):
+                    self._invalidate_hold_target(control_key)
+                    await self._fault_uncertain_write(
+                        instrument_id,
+                        "set_target",
+                        exc,
+                    )
+                    raise InstrumentError(
+                        f"{self.instrument_configs[instrument_id].display_name} set_target "
+                        "could not be confirmed and was not replayed",
+                        "INSTRUMENT_WRITE_RESULT_UNKNOWN",
+                        instrument_id,
+                    ) from exc
+                if entered_write:
+                    self._invalidate_hold_target(control_key)
+                    self._mark_snapshot_unavailable(
+                        instrument_id, InstrumentConnectionState.CONNECTED, str(exc)
+                    )
+                self.events.report(Severity.ERROR, instrument_id, exc.code, str(exc), exc.context)
+                raise
+            except asyncio.CancelledError:
+                if entered_write:
+                    self._invalidate_hold_target(control_key)
+                raise
+            except Exception as exc:
+                if entered_write:
+                    self._invalidate_hold_target(control_key)
+                    self._mark_snapshot_unavailable(
+                        instrument_id, InstrumentConnectionState.CONNECTED, str(exc)
+                    )
+                raise
+            self._pending_hold_readbacks.discard(control_key)
+            self._pending_hold_commands.pop(control_key, None)
+            previous_expected = self._expected_targets.get(
+                control_key, _TARGET_UNSET
+            )
+            previous_observed = self._last_observed_targets.get(
+                control_key, _TARGET_UNSET
+            )
+            snapshot = self.latest.get(instrument_id)
+            config = self.instrument_configs[instrument_id]
+            snapshot_target: float | None = None
+            if snapshot is not None:
+                for panel in self._controller_panels(config):
+                    if panel.control_id == control:
+                        panel_state = snapshot.controls.get(panel.id)
+                        if panel_state is not None:
+                            snapshot_target = panel_state.target
+                            break
+            self._expected_targets[control_key] = value
+            self._expected_rates[control_key] = rate_per_minute
+            if (
+                previous_expected is _TARGET_UNSET
+                or not _targets_equal(previous_expected, value)
+                or (
+                    previous_observed is not _TARGET_UNSET
+                    and not _targets_equal(previous_observed, value)
+                )
+                or (
+                    snapshot_target is not None
+                    and not _targets_equal(snapshot_target, value)
+                )
+            ):
+                self._target_write_versions[control_key] = (
+                    self._target_write_versions.get(control_key, 0) + 1
+                )
+            if snapshot is not None:
+                for panel in self._controller_panels(config):
+                    if panel.control_id != control:
+                        continue
+                    state = snapshot.controls.get(panel.id)
+                    if state is not None:
+                        state.target_pending_readback = True
+                        state.target_write_in_progress = False
+                        state.hold_unconfirmed = False
+            # 写入成功不能替代故障后的完整有效轮询。
+            if (
+                snapshot is not None
+                and snapshot.connected
+                and snapshot.activity is not InstrumentActivity.FAULT
+                and snapshot.stability is not StabilityState.STALE
+            ):
+                for panel in self._controller_panels(config):
+                    if panel.control_id != control:
+                        continue
+                    state = snapshot.controls.get(panel.id)
+                    if (
+                        state is None
+                        or state.activity is InstrumentActivity.FAULT
+                        or state.stability is StabilityState.STALE
+                    ):
+                        continue
+                    state.target = value
+                    state.rate_per_minute = rate_per_minute
+                    state.activity = InstrumentActivity.MOVING
+                    state.stability = StabilityState.MOVING
+                self._sync_primary_control_fields(config, snapshot)
+            reset_at = time.monotonic()
             for panel in self._controller_panels(config):
                 if panel.control_id != control:
                     continue
-                state = snapshot.controls[panel.id]
-                state.target = value
-                state.rate_per_minute = rate_per_minute
-                state.activity = InstrumentActivity.MOVING
-                state.stability = StabilityState.MOVING
-            self._sync_primary_control_fields(config, snapshot)
-        reset_at = time.monotonic()
-        for panel in self._controller_panels(config):
-            if panel.control_id != control:
-                continue
-            evaluator = self._stability.get(panel.key)
-            if evaluator is not None:
-                evaluator.reset(value, reset_at)
-        self.events.resolve(instrument_id, "TARGET_OUT_OF_RANGE", instrument_id)
-        self.events.resolve(instrument_id, "RATE_OUT_OF_RANGE", instrument_id)
-        return True
+                evaluator = self._stability.get(panel.key)
+                if evaluator is not None:
+                    evaluator.reset(value, reset_at)
+            self.events.resolve(instrument_id, "TARGET_OUT_OF_RANGE", instrument_id)
+            self.events.resolve(instrument_id, "RATE_OUT_OF_RANGE", instrument_id)
+            succeeded = True
+            return True
+        finally:
+            if entered_write:
+                self._sets_in_progress.discard(control_key)
+                current_snapshot = self.latest.get(instrument_id)
+                for candidate_snapshot in (snapshot_before, current_snapshot):
+                    if candidate_snapshot is None:
+                        continue
+                    for panel in self._controller_panels(self.instrument_configs[instrument_id]):
+                        if panel.control_id != control:
+                            continue
+                        state = candidate_snapshot.controls.get(panel.id)
+                        if state is not None:
+                            state.target_write_in_progress = False
+                if (
+                    rejected_cleanly
+                    and not succeeded
+                    and snapshot_before is not None
+                    and current_snapshot is snapshot_before
+                ):
+                    for state, prev_pending, prev_stability in previous_control_flags:
+                        state.target_pending_readback = prev_pending
+                        state.stability = prev_stability
+                    if previous_snapshot_stability is not None:
+                        snapshot_before.stability = previous_snapshot_stability
 
     async def set_target_by_kind(
         self,
@@ -2288,36 +2674,153 @@ class InstrumentManager:
                 pass
         return result
 
-    def _record_confirmed_hold(
-        self,
-        instrument_id: str,
-        control: str,
-    ) -> None:
-        """Update cached state after one backend control endpoint confirms Hold."""
+    def _clear_pending_hold_commands(self, instrument_id: str) -> None:
+        """连接中断或写故障后丢弃旧连接上暂存的 Hold 命令目标。"""
 
-        snapshot = self.latest.get(instrument_id)
-        if snapshot is None:
-            return
-        config = self.instrument_configs[instrument_id]
-        panels = tuple(
-            panel
-            for panel in self._controller_panels(config)
-            if panel.control_id == control
+        for key in tuple(self._pending_hold_commands):
+            if key[0] == instrument_id:
+                self._pending_hold_commands.pop(key, None)
+
+    def _invalidate_hold_target(self, key: tuple[str, str]) -> None:
+        """Hold 之后，在同一连接确认新目标前不能接受重连状态或放行控制就绪。"""
+        self._expected_targets.pop(key, None)
+        self._expected_rates.pop(key, None)
+        self._pending_hold_commands.pop(key, None)
+        self._pending_hold_readbacks.add(key)
+        self._target_write_versions[key] = (
+            self._target_write_versions.get(key, 0) + 1
         )
-        reference = snapshot.controls[panels[0].id]
-        control_key = (instrument_id, control)
-        self._expected_targets[control_key] = reference.current
-        self._expected_rates[control_key] = reference.rate_per_minute
-        reset_at = time.monotonic()
-        for panel in panels:
-            state = snapshot.controls[panel.id]
-            state.target = reference.current
-            state.activity = InstrumentActivity.HOLDING
-            state.stability = StabilityState.SETTLING
+        instrument_id, control = key
+        config = self.instrument_configs.get(instrument_id)
+        if config is None:
+            return
+        snapshot = self.latest.get(instrument_id)
+        for panel in self._controller_panels(config):
+            if panel.control_id != control:
+                continue
             evaluator = self._stability.get(panel.key)
-            if evaluator is not None and reference.current is not None:
-                evaluator.reset(reference.current, reset_at)
-        self._sync_primary_control_fields(config, snapshot)
+            if evaluator is not None:
+                evaluator.invalidate()
+            if snapshot is not None:
+                state = snapshot.controls.get(panel.id)
+                if state is not None:
+                    state.hold_unconfirmed = True
+                    if state.stability is StabilityState.STABLE:
+                        state.stability = StabilityState.SETTLING
+        if snapshot is not None and snapshot.stability is StabilityState.STABLE:
+            snapshot.stability = StabilityState.SETTLING
+
+    async def _hold_and_read_back(self, instrument_id: str, control: str) -> None:
+        """在同一个仪表锁内执行 Hold 并回读实际设定，供重连核对。"""
+
+        client = self.instruments[instrument_id]
+        config = self.instrument_configs[instrument_id]
+        key = (instrument_id, control)
+        snapshot_before = self.latest.get(instrument_id)
+        previous_snapshot_stability = (
+            None if snapshot_before is None else snapshot_before.stability
+        )
+        previous_control_flags: list[tuple[InstrumentControlState, bool, StabilityState]] = []
+        self._holds_in_progress.add(key)
+        if snapshot_before is not None:
+            for panel in self._controller_panels(config):
+                if panel.control_id != control:
+                    continue
+                state = snapshot_before.controls.get(panel.id)
+                if state is not None:
+                    previous_control_flags.append(
+                        (state, state.hold_unconfirmed, state.stability)
+                    )
+                    state.hold_unconfirmed = True
+                    if state.stability is StabilityState.STABLE:
+                        state.stability = StabilityState.SETTLING
+            if snapshot_before.stability is StabilityState.STABLE:
+                snapshot_before.stability = StabilityState.SETTLING
+        try:
+            try:
+                command = _hold_payload(await client.hold(control=control))
+            except asyncio.CancelledError:
+                self._invalidate_hold_target(key)
+                raise
+            except (InstrumentWarning, SafetyViolation):
+                raise
+            except Exception as exc:
+                if isinstance(exc, (TimeoutError, ConnectionError)) or (
+                    isinstance(exc, InstrumentError)
+                    and (
+                        self._uncertain_write_error(exc)
+                        or self._recoverable_read_error(exc)
+                    )
+                ):
+                    self._invalidate_hold_target(key)
+                    raise InstrumentError(
+                        f"Hold failed during communication: {exc}",
+                        "INSTRUMENT_WRITE_RESULT_UNKNOWN",
+                        instrument_id,
+                    ) from exc
+                # 无法证明硬件未执行 Hold（含 HOLD_UNCONFIRMED 或未分类驱动异常），
+                # 必须使旧目标失效并标记快照不可用，直到取得可信确认。
+                self._invalidate_hold_target(key)
+                self._mark_snapshot_unavailable(
+                    instrument_id, InstrumentConnectionState.CONNECTED, str(exc)
+                )
+                raise
+            self._invalidate_hold_target(key)
+            if command is not None:
+                self._pending_hold_commands[key] = command
+            try:
+                reading = await client.read_status()
+                snapshot = self._snapshot_from_reading(instrument_id, reading, measurement=False)
+                states = self._states_for_control(config, snapshot, control)
+                held = states[0]
+                # 普通回路始终使用硬件回读，避免命令舍入误差污染重连基准。
+                if held.use_commanded_target:
+                    if command is not None:
+                        for state in states:
+                            state.target = command["target"]
+                            state.rate_per_minute = command["rate"]
+                        self._sync_primary_control_fields(config, snapshot)
+                else:
+                    self._pending_hold_commands.pop(key, None)
+                self._validate_snapshot(instrument_id, snapshot)
+                if held.target is None:
+                    raise InstrumentError(
+                        "Hold sent but the controller reported no target",
+                        "HOLD_UNCONFIRMED",
+                        instrument_id,
+                    )
+            except Exception as exc:
+                if isinstance(exc, (TimeoutError, ConnectionError)) or (
+                    isinstance(exc, InstrumentError) and self._recoverable_read_error(exc)
+                ):
+                    self._pending_hold_commands.pop(key, None)
+                    raise InstrumentError(
+                        f"Hold sent but readback failed: {exc}",
+                        "INSTRUMENT_WRITE_RESULT_UNKNOWN",
+                        instrument_id,
+                    ) from exc
+                self._mark_snapshot_unavailable(
+                    instrument_id, InstrumentConnectionState.CONNECTED, str(exc)
+                )
+                if isinstance(exc, (InstrumentError, InstrumentWarning)):
+                    raise
+                raise InstrumentError(
+                    f"Hold sent but readback failed: {exc}", "HOLD_UNCONFIRMED", instrument_id
+                ) from exc
+            self._publish_status(instrument_id, snapshot)
+        finally:
+            self._holds_in_progress.discard(key)
+            # 若 Hold 在真正作用于硬件前被明确拒绝，且快照仍是原对象，则恢复调用前状态。
+            if (
+                key not in self._pending_hold_readbacks
+                and snapshot_before is not None
+                and self.latest.get(instrument_id) is snapshot_before
+            ):
+                for state, prev_unconfirmed, prev_stability in previous_control_flags:
+                    state.hold_unconfirmed = prev_unconfirmed
+                    state.stability = prev_stability
+                if previous_snapshot_stability is not None:
+                    snapshot_before.stability = previous_snapshot_stability
 
     async def hold_all(self) -> bool:
         """尽力 Hold 所有可控温度和磁场仪表，并返回是否全部成功。"""
@@ -2349,11 +2852,8 @@ class InstrumentManager:
                 await self._operate(
                     instrument_id,
                     "hold",
-                    lambda: self.instruments[instrument_id].hold(  # type: ignore[attr-defined]
-                        control=control
-                    ),
+                    lambda: self._hold_and_read_back(instrument_id, control),
                 )
-                self._record_confirmed_hold(instrument_id, control)
                 return True
             except InstrumentWarning as exc:
                 self.events.report(
@@ -2366,6 +2866,7 @@ class InstrumentManager:
                 return False
             except InstrumentError as exc:
                 if self._uncertain_write_error(exc):
+                    self._invalidate_hold_target((instrument_id, control))
                     await self._fault_uncertain_write(
                         instrument_id,
                         "hold",
@@ -2419,9 +2920,7 @@ class InstrumentManager:
             await self._operate(
                 instrument_id,
                 "hold",
-                lambda: self.instruments[instrument_id].hold(  # type: ignore[attr-defined]
-                    control=control
-                ),
+                lambda: self._hold_and_read_back(instrument_id, control),
                 origin=origin,
             )
         except (InstrumentError, InstrumentWarning) as exc:
@@ -2430,6 +2929,7 @@ class InstrumentManager:
                 and not isinstance(exc, InstrumentWarning)
                 and self._uncertain_write_error(exc)
             ):
+                self._invalidate_hold_target((instrument_id, control))
                 await self._fault_uncertain_write(
                     instrument_id,
                     "hold",
@@ -2444,7 +2944,43 @@ class InstrumentManager:
             severity = Severity.WARNING if isinstance(exc, InstrumentWarning) else Severity.ERROR
             self.events.report(severity, instrument_id, exc.code, str(exc), exc.context)
             raise
-        self._record_confirmed_hold(instrument_id, control)
+
+    def target_loss_count(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路在有效已连接完整轮询中发布 target=None 的累计次数。"""
+
+        return self._target_loss_counts.get((instrument_id, control), 0)
+
+    def target_write_version(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路发生目标写入或目标失效的累计版本号。"""
+
+        return self._target_write_versions.get((instrument_id, control), 0)
+
+    def target_change_version(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路在有效已连接完整轮询中目标发生变化的累计版本号。"""
+
+        return self._target_change_versions.get((instrument_id, control), 0)
+
+    def commanded_target(self, instrument_id: str, control: str) -> float | None:
+        """返回框架当前记录的指定控制回路最新期望/命令目标。"""
+
+        return self._expected_targets.get((instrument_id, control))
+
+    def has_active_event_response(self, instrument_id: str) -> bool:
+        """返回指定仪表是否仍有正在执行或排队的事件响应任务。"""
+
+        return any(
+            event_key in self._latched_event_responses
+            and self._latched_event_responses[event_key][1] == instrument_id
+            for event_key in self._event_response_tasks
+        )
+
+    def set_sequence_write_guard(
+        self,
+        guard: Callable[[], None] | None,
+    ) -> None:
+        """设置 SEQ 写操作取得仪表锁后的最终放行检查。"""
+
+        self._sequence_write_guard = guard
 
     def acquire_sequence_control(self) -> None:
         """由运行时在 SEQ 开始前取得唯一控制租约。"""

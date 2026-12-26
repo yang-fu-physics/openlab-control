@@ -44,24 +44,45 @@ HIGH_FIELD_WARNING_OE = 100.0
 
 _FIELD_UNIT_TO_OE: dict[str, float] = {
     "oe": 1.0,
-    "g": 1.0,
+    "G": 1.0,
     "gauss": 1.0,
     "koe": 1000.0,
-    "kg": 1000.0,
-    "t": 10000.0,
+    "kG": 1000.0,
+    "T": 10000.0,
     "tesla": 10000.0,
     "mt": 10.0,
     "ut": 0.01,
     "µt": 0.01,
 }
 
+_EXPLICIT_FIELD_UNIT_TO_OE: dict[str, float] = {
+    **_FIELD_UNIT_TO_OE,
+    "g": 1.0,
+    "kg": 1000.0,
+    "t": 10000.0,
+}
 
-def field_magnitude_oe(value: float | None, unit: str) -> float | None:
+
+def field_magnitude_oe(
+    value: float | None,
+    unit: str,
+    *,
+    allow_case_insensitive: bool = False,
+) -> float | None:
     """把磁场读数的绝对值换算为 Oe；单位未知或读数无效时返回 None。"""
 
     if value is None or not math.isfinite(value):
         return None
-    factor = _FIELD_UNIT_TO_OE.get(unit.strip().lower())
+    symbol = unit.strip()
+    # 默认严格区分 G/kG/T 与质量单位 g/kg/t；明确指定 field 角色时保留大小写兼容。
+    table = (
+        _EXPLICIT_FIELD_UNIT_TO_OE
+        if allow_case_insensitive
+        else _FIELD_UNIT_TO_OE
+    )
+    factor = table.get(symbol)
+    if factor is None:
+        factor = table.get(symbol.lower())
     if factor is None:
         return None
     return abs(float(value)) * factor
@@ -164,10 +185,10 @@ class ControllerPanel(QFrame):
                 StabilityState.STALE: "Stale",
             }.get(state.stability, state.activity.value)
         )
-        mag_oe = (
-            field_magnitude_oe(state.current, self.reading.unit)
-            if kind is InstrumentKind.FIELD
-            else None
+        mag_oe = field_magnitude_oe(
+            state.current,
+            self.reading.unit,
+            allow_case_insensitive=self.panel.role == "field",
         )
         high_field = mag_oe is not None and mag_oe > HIGH_FIELD_WARNING_OE
         self.high_field_active = high_field
@@ -270,8 +291,7 @@ class ReadoutPanel(QFrame):
         )
         mag_oe = (
             field_magnitude_oe(float(value), self.reading.unit)
-            if snapshot.kind is InstrumentKind.FIELD
-            and isinstance(value, (int, float))
+            if isinstance(value, (int, float))
             and not isinstance(value, bool)
             else None
         )
@@ -310,6 +330,7 @@ class ReadoutGridPanel(QFrame):
             )
         self.readings = readings
         self.main_reading = main_reading
+        self.high_field_active = False
         self.name_labels: dict[str, QLabel] = {}
         self.value_labels: dict[str, QLabel] = {}
         self.setObjectName("instrumentPanel")
@@ -360,11 +381,13 @@ class ReadoutGridPanel(QFrame):
         if not snapshot.connected:
             for value_label in self.value_labels.values():
                 value_label.setText("—")
+            self.high_field_active = False
             self.setToolTip(snapshot.message)
             self._set_state_style(snapshot.connection_state.value)
             return
         self.setToolTip("")
         has_reading = False
+        high_field = False
         for reading in self.readings:
             if reading.key == self.main_reading:
                 value = snapshot.current
@@ -380,11 +403,30 @@ class ReadoutGridPanel(QFrame):
             self.value_labels[reading.key].setText(
                 _formatted_reading(value, reading.unit, decimals)
             )
+            mag_oe = (
+                field_magnitude_oe(float(value), reading.unit)
+                if isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                else None
+            )
+            if mag_oe is not None and mag_oe > HIGH_FIELD_WARNING_OE:
+                high_field = True
             has_reading = has_reading or value is not None
-        self._set_state_style("stable" if has_reading else "stale")
+        self.high_field_active = high_field
+        self._set_state_style(
+            "stable" if has_reading else "stale",
+            high_field=high_field,
+        )
 
-    def _set_state_style(self, state: str) -> None:
-        self.setStyleSheet(_instrument_panel_style(state))
+    def _set_state_style(
+        self,
+        state: str,
+        *,
+        high_field: bool = False,
+    ) -> None:
+        self.setStyleSheet(
+            _instrument_panel_style(state, high_field=high_field)
+        )
 
 
 class SwitchPanel(QFrame):
