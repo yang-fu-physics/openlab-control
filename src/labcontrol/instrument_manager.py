@@ -203,6 +203,7 @@ class InstrumentManager:
         self._pending_hold_commands: dict[tuple[str, str], dict[str, float]] = {}
         self._expected_targets: dict[tuple[str, str], float | None] = {}
         self._expected_rates: dict[tuple[str, str], float | None] = {}
+        self._target_loss_counts: dict[tuple[str, str], int] = {}
         self._metric_schemas: dict[
             str,
             tuple[tuple[str, str, str, int | None], ...],
@@ -1510,6 +1511,20 @@ class InstrumentManager:
             still_unconfirmed = control_key in self._pending_hold_readbacks
             for state in states:
                 state.hold_unconfirmed = still_unconfirmed
+            if (
+                snapshot.connected
+                and snapshot.activity is not InstrumentActivity.FAULT
+                and snapshot.stability is not StabilityState.STALE
+                and not still_unconfirmed
+                and lead.activity is not InstrumentActivity.FAULT
+                and lead.stability is not StabilityState.STALE
+                and not lead.target_pending_readback
+                and not lead.target_write_in_progress
+                and lead.target is None
+            ):
+                self._target_loss_counts[control_key] = (
+                    self._target_loss_counts.get(control_key, 0) + 1
+                )
 
             for panel, state in zip(panels, states, strict=True):
                 evaluator = self._stability.get(panel.key)
@@ -2875,6 +2890,11 @@ class InstrumentManager:
             severity = Severity.WARNING if isinstance(exc, InstrumentWarning) else Severity.ERROR
             self.events.report(severity, instrument_id, exc.code, str(exc), exc.context)
             raise
+
+    def target_loss_count(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路在有效已连接完整轮询中发布 target=None 的累计次数。"""
+
+        return self._target_loss_counts.get((instrument_id, control), 0)
 
     def set_sequence_write_guard(
         self,

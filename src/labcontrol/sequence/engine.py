@@ -96,10 +96,12 @@ class SequenceEngine:
         self._call_depth = 0
         self._call_stack: list[Path] = []
         self._requested_targets: dict[str, float] = {}
+        self._requested_target_loss_baselines: dict[str, int] = {}
         self._failed_sets: set[str] = set()
         self._delay_target_monitor: tuple[
             tuple[tuple[str, InstrumentPanelConfig], ...],
-            dict[str, float],
+            dict[str, float | None],
+            dict[str, int],
         ] | None = None
         self._called_sequences: dict[Path, ParseResult] = {}
         self.events.subscribe_occurrences(self._on_event)
@@ -142,6 +144,7 @@ class SequenceEngine:
         self._call_stack.clear()
         self._called_sequences.clear()
         self._requested_targets.clear()
+        self._requested_target_loss_baselines.clear()
         self._failed_sets.clear()
         self._delay_target_monitor = None
         self._call_depth = 0
@@ -566,7 +569,7 @@ class SequenceEngine:
                 )
             ):
                 self._failed_sets.discard(panel.key)
-                self._requested_targets[panel.key] = target
+                self._record_requested_target(panel, target)
             else:
                 self._failed_sets.add(panel.key)
             return
@@ -885,7 +888,7 @@ class SequenceEngine:
                         break
                     continue
                 self._failed_sets.discard(panel.key)
-                self._requested_targets[panel.key] = point
+                self._record_requested_target(panel, point)
                 await self._wait_for_stability(instrument_id, panel)
             await self._execute_commands(command.children, point_path)
             executed_points += 1
@@ -903,7 +906,7 @@ class SequenceEngine:
                     ):
                         break
                     self._failed_sets.discard(panel.key)
-                    self._requested_targets[panel.key] = points[-1]
+                    self._record_requested_target(panel, points[-1])
                 elif point_index < steps and self._at_sweep_end(
                     instrument_id, panel, points[-1], direction
                 ):
@@ -1265,28 +1268,74 @@ class SequenceEngine:
             if command.params.get(option) is True
         )
 
+    def _record_requested_target(
+        self,
+        panel: InstrumentPanelConfig,
+        target: float,
+    ) -> None:
+        self._requested_targets[panel.key] = target
+        loss_count_getter = getattr(self.instruments, "target_loss_count", None)
+        if callable(loss_count_getter):
+            self._requested_target_loss_baselines[panel.key] = int(
+                loss_count_getter(panel.instrument_id, panel.control_id)
+            )
+        else:
+            self._requested_target_loss_baselines.pop(panel.key, None)
+
     def _confirm_targets_snapshot(
         self,
         targets: tuple[tuple[str, InstrumentPanelConfig], ...],
-        mismatches: dict[str, float],
+        expected_targets: dict[str, float | None],
+        loss_baselines: dict[str, int] | None = None,
     ) -> bool:
-        """核对参与等待的通道当前快照目标是否仍与本轮请求一致。"""
+        """核对参与等待的通道当前快照目标是否仍与进入 Delay 时的基准一致。"""
 
+        loss_count_getter = getattr(self.instruments, "target_loss_count", None)
         all_confirmed = True
         for instrument_id, panel in targets:
+            if callable(loss_count_getter) and loss_baselines is not None:
+                baseline = loss_baselines.get(panel.key)
+                if (
+                    baseline is not None
+                    and loss_count_getter(instrument_id, panel.control_id) > baseline
+                ):
+                    raise InstrumentError(
+                        f"{panel.display_name} stopped reporting its target",
+                        "CONTROL_TARGET_UNAVAILABLE",
+                        panel.key,
+                    )
             snapshot = self.instruments.latest.get(instrument_id)
             state = None if snapshot is None else snapshot.controls.get(panel.id)
-            if snapshot is None or state is None or state.target_pending_readback:
-                continue
-            if not self._target_confirmed(
-                panel,
-                state.target,
-                self._requested_targets.get(panel.key),
-                snapshot.timestamp,
-                state.stability is StabilityState.STABLE,
-                mismatches,
+            if (
+                snapshot is None
+                or not snapshot.connected
+                or snapshot.activity is InstrumentActivity.FAULT
+                or snapshot.stability is StabilityState.STALE
+                or state is None
+                or state.activity is InstrumentActivity.FAULT
+                or state.stability is StabilityState.STALE
+                or state.target_pending_readback
+                or state.target_write_in_progress
+                or state.hold_unconfirmed
             ):
                 all_confirmed = False
+                continue
+            if state.target is None:
+                raise InstrumentError(
+                    f"{panel.display_name} stopped reporting its target",
+                    "CONTROL_TARGET_UNAVAILABLE",
+                    panel.key,
+                )
+            expected = expected_targets.get(panel.key)
+            if expected is not None and not math.isclose(
+                state.target, expected, rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise InstrumentError(
+                    f"{panel.display_name} reports target {state.target:g}, "
+                    f"but SEQ requested {expected:g}",
+                    "CONTROL_TARGET_MISMATCH",
+                    panel.key,
+                )
         return all_confirmed
 
     async def _execute_wait(self, command: Command) -> None:
@@ -1311,6 +1360,20 @@ class SequenceEngine:
                 targets.append((panel.instrument_id, panel))
         if targets:
             await self._wait_for_all_stability(tuple(targets))
+        expected_targets: dict[str, float | None] = {}
+        delay_loss_baselines: dict[str, int] = {}
+        loss_count_getter = getattr(self.instruments, "target_loss_count", None)
+        for instrument_id, panel in targets:
+            if panel.key in self._requested_targets:
+                expected_targets[panel.key] = self._requested_targets[panel.key]
+            else:
+                snapshot = self.instruments.latest.get(instrument_id)
+                state = None if snapshot is None else snapshot.controls.get(panel.id)
+                expected_targets[panel.key] = None if state is None else state.target
+            if callable(loss_count_getter):
+                delay_loss_baselines[panel.key] = int(
+                    loss_count_getter(instrument_id, panel.control_id)
+                )
         delay_seconds = float(p.get("seconds", 0.0))
         if targets and delay_seconds > 0.0:
             self._publish(
@@ -1318,14 +1381,19 @@ class SequenceEngine:
             )
         if delay_seconds > 0.0 or not targets:
             checked_targets = tuple(targets)
-            delay_mismatches: dict[str, float] = {}
             previous_monitor = self._delay_target_monitor
             if checked_targets:
-                self._delay_target_monitor = (checked_targets, delay_mismatches)
+                self._delay_target_monitor = (
+                    checked_targets,
+                    expected_targets,
+                    delay_loss_baselines,
+                )
             try:
                 await self._interruptible_sleep(delay_seconds)
                 while checked_targets and not self._confirm_targets_snapshot(
-                    checked_targets, delay_mismatches
+                    checked_targets,
+                    expected_targets,
+                    delay_loss_baselines,
                 ):
                     await self._interruptible_sleep(
                         self.config.control_poll_interval_seconds
@@ -1577,16 +1645,36 @@ class SequenceEngine:
         configs = getattr(self.instruments, "instrument_configs", None)
         if not isinstance(latest, dict) or not isinstance(configs, dict):
             return
+        loss_count_getter = getattr(self.instruments, "target_loss_count", None)
         now = time.monotonic()
         for panel_key in self._requested_targets:
             if "." not in panel_key:
                 continue
             instrument_id, panel_id = panel_key.split(".", 1)
             config = configs.get(instrument_id)
+            if config is None:
+                continue
+            try:
+                panel = config.panel(panel_id)
+                display_name = panel.display_name
+                control_id = panel.control_id
+            except Exception:
+                display_name = panel_key
+                control_id = panel_id
+            if callable(loss_count_getter):
+                baseline = self._requested_target_loss_baselines.get(panel_key)
+                if (
+                    baseline is not None
+                    and loss_count_getter(instrument_id, control_id) > baseline
+                ):
+                    raise InstrumentError(
+                        f"{display_name} stopped reporting its target",
+                        "CONTROL_TARGET_UNAVAILABLE",
+                        panel_key,
+                    )
             snapshot = latest.get(instrument_id)
             if (
-                config is None
-                or snapshot is None
+                snapshot is None
                 or not snapshot.connected
                 or snapshot.activity is InstrumentActivity.FAULT
                 or snapshot.stability is StabilityState.STALE
@@ -1603,10 +1691,6 @@ class SequenceEngine:
             ):
                 continue
             if state.target is None:
-                try:
-                    display_name = config.panel(panel_id).display_name
-                except Exception:
-                    display_name = panel_key
                 raise InstrumentError(
                     f"{display_name} stopped reporting its target",
                     "CONTROL_TARGET_UNAVAILABLE",
@@ -1636,9 +1720,15 @@ class SequenceEngine:
                         "Primary instrument communication restored"
                     )
                 if self._delay_target_monitor is not None:
-                    monitored_targets, monitored_mismatches = self._delay_target_monitor
+                    (
+                        monitored_targets,
+                        monitored_expected,
+                        monitored_loss_baselines,
+                    ) = self._delay_target_monitor
                     self._confirm_targets_snapshot(
-                        monitored_targets, monitored_mismatches
+                        monitored_targets,
+                        monitored_expected,
+                        monitored_loss_baselines,
                     )
                 return
             if not self._waiting_for_instruments:
