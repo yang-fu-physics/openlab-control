@@ -2057,7 +2057,7 @@
 <p>为了让数据表干净、易画图，默认只写入：</p>
 <ol>
 <li><strong><code>Timestamp</code></strong>：绝对时间戳（默认 <code>labview_1904</code>，可在 <code>general.toml</code> 改为 <code>unix</code>）；</li>
-<li><strong><code>Temp</code></strong>：角色为 <code>sample_temp</code> 的主控当前温度（未配置主温控时省略此列）；</li>
+<li><strong><code>Temp</code></strong>：按 <code>sample_temp</code> 面板绑定的读数写入温度，未指定精度时保留三位小数。断线、读数缺失、非数值或非有限值留空，未配置主温控时省略此列；</li>
 <li><strong>所有已启用测量模块声明的列</strong>：</li>
 <li>单个基础模块直接使用模块声明名（如 <code>Resistance(Ohm)</code>、<code>Delta_R1(ohm)</code>），不加冗长前缀；</li>
 <li>通过 <strong>Add Instance…</strong> 创建的复用实例自动带上简短实例名前缀 <code>&lt;实例标签&gt;.</code>：若实例 ID 形如 <code>&lt;模板ID&gt;_&lt;名称&gt;</code> 且后缀以字母开头，则直接取后缀作为标签（如 <code>keithley_2400_gate</code> → <code>gate.Resistance(Ohm)</code>、<code>gate.Voltage(V)</code>；<code>keithley_2400_sample</code> → <code>sample.Resistance(Ohm)</code>），否则使用完整实例 ID（如 <code>keithley_2400_2.Resistance(Ohm)</code>）；</li>
