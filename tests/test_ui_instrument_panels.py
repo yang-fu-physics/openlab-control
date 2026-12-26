@@ -1342,6 +1342,84 @@ class InstrumentPanelTests(unittest.TestCase):
             field_panel.close()
             temp_panel.close()
 
+    def test_readout_grid_high_field_warning_in_non_first_cell_and_toolbar(self) -> None:
+        from types import SimpleNamespace
+        from labcontrol.config import InstrumentReadingConfig
+        from labcontrol.ui.main_window import MainWindow
+
+        config = load_simulated_config()
+        temp = config.instrument("temperature")
+        aux_field_reading = InstrumentReadingConfig(
+            key="aux_field",
+            display_name="Aux Field",
+            unit="Oe",
+            decimals=1,
+        )
+        grid_panel_cfg = InstrumentPanelConfig(
+            id="aux_grid",
+            instrument_id=temp.id,
+            display_name="Aux Grid",
+            template="readout_grid",
+            enabled=True,
+            order=2,
+            readings=(temp.main_reading, "aux_field"),
+        )
+        temp_with_grid = replace(
+            temp,
+            readings=(*temp.readings, aux_field_reading),
+            auxiliary_readings=("aux_field",),
+            panels=(*temp.panels, grid_panel_cfg),
+        )
+        grid_config = replace(config, instrument_instances=(temp_with_grid,))
+
+        grid_panel = ReadoutGridPanel(
+            readings=(temp_with_grid.reading(temp.main_reading), aux_field_reading),
+            main_reading=temp.main_reading,
+            title="Aux Grid",
+        )
+        try:
+            snapshot = InstrumentSnapshot(
+                instrument_id=temp.id,
+                display_name=temp.display_name,
+                kind=InstrumentKind.TEMPERATURE,
+                timestamp=time.monotonic(),
+                unit="K",
+                current=300.0,
+                metrics={
+                    "aux_field": InstrumentMetric("Aux Field", 250.0, "Oe", 1),
+                },
+            )
+            grid_panel.update_snapshot(snapshot)
+            self.assertTrue(grid_panel.high_field_active)
+            self.assertIn("background-color: #fff8e1", grid_panel.styleSheet())
+
+            class _FakeAction:
+                def __init__(self) -> None:
+                    self.visible = False
+                    self.text = ""
+                    self.tooltip = ""
+
+                def setVisible(self, value: bool) -> None:
+                    self.visible = value
+
+                def setText(self, value: str) -> None:
+                    self.text = value
+
+                def setToolTip(self, value: str) -> None:
+                    self.tooltip = value
+
+            fake_window = SimpleNamespace(
+                config=grid_config,
+                _high_field_target=None,
+                high_field_action=_FakeAction(),
+            )
+            MainWindow._update_high_field_indicator(fake_window, {temp.id: snapshot})
+            self.assertTrue(fake_window.high_field_action.visible)
+            self.assertEqual(fake_window.high_field_action.text, "Field 250.0 Oe")
+            self.assertIsNone(fake_window._high_field_target)
+        finally:
+            grid_panel.close()
+
 
 if __name__ == "__main__":
     unittest.main()

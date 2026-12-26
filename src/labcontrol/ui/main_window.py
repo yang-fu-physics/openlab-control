@@ -3007,7 +3007,7 @@ class MainWindow(QMainWindow):
 
         active_fields: list[tuple[float, str, tuple[str, str] | None]] = []
         for panel in self.config.panels:
-            if not panel.enabled or panel.template not in {"controller", "readout"}:
+            if not panel.enabled or panel.template not in {"controller", "readout", "readout_grid"}:
                 continue
             snapshot = snapshots.get(panel.instrument_id)
             if snapshot is None or not snapshot.connected:
@@ -3015,33 +3015,40 @@ class MainWindow(QMainWindow):
             instrument = self.config.instrument(panel.instrument_id)
             if panel.template == "controller":
                 control_state = snapshot.controls.get(panel.id)
-                value = None if control_state is None else control_state.current
-                reading = instrument.reading(panel.reading)
-                target_key: tuple[str, str] | None = (instrument.id, panel.id)
+                candidates = [
+                    (
+                        instrument.reading(panel.reading),
+                        None if control_state is None else control_state.current,
+                        (instrument.id, panel.id),
+                    )
+                ]
             else:
-                reading_key = panel.readings[0] if panel.readings else instrument.main_reading
-                reading = instrument.reading(reading_key)
-                if reading_key == instrument.main_reading:
-                    raw = snapshot.current
-                else:
-                    metric = snapshot.metrics.get(reading_key)
-                    raw = None if metric is None else metric.value
-                value = (
-                    float(raw)
-                    if isinstance(raw, (int, float)) and not isinstance(raw, bool)
-                    else None
+                reading_keys = panel.readings if panel.readings else (instrument.main_reading,)
+                candidates = []
+                for reading_key in reading_keys:
+                    reading = instrument.reading(reading_key)
+                    if reading_key == instrument.main_reading:
+                        raw = snapshot.current
+                    else:
+                        metric = snapshot.metrics.get(reading_key)
+                        raw = None if metric is None else metric.value
+                    value = (
+                        float(raw)
+                        if isinstance(raw, (int, float)) and not isinstance(raw, bool)
+                        else None
+                    )
+                    candidates.append((reading, value, None))
+            for reading, value, target_key in candidates:
+                magnitude_oe = field_magnitude_oe(value, reading.unit)
+                if magnitude_oe is None or magnitude_oe <= HIGH_FIELD_WARNING_OE or value is None:
+                    continue
+                precision = (
+                    reading.decimals
+                    if reading.decimals is not None
+                    else control_decimals(InstrumentKind.FIELD, reading.unit)
                 )
-                target_key = None
-            magnitude_oe = field_magnitude_oe(value, reading.unit)
-            if magnitude_oe is None or magnitude_oe <= HIGH_FIELD_WARNING_OE or value is None:
-                continue
-            precision = (
-                reading.decimals
-                if reading.decimals is not None
-                else control_decimals(InstrumentKind.FIELD, reading.unit)
-            )
-            label = f"Field {fixed_number(value, precision)} {reading.unit}"
-            active_fields.append((magnitude_oe, label, target_key))
+                label = f"Field {fixed_number(value, precision)} {reading.unit}"
+                active_fields.append((magnitude_oe, label, target_key))
 
         if not active_fields:
             self._high_field_target = None

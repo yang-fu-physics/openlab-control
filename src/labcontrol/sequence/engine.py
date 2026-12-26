@@ -1274,7 +1274,11 @@ class SequenceEngine:
                     "CONTROL_TARGET_UNAVAILABLE",
                     panel.key,
                 )
-            if state.target is not None or panel.key in self._requested_targets:
+            if (
+                state.target is not None
+                or state.target_pending_readback
+                or panel.key in self._requested_targets
+            ):
                 targets.append((panel.instrument_id, panel))
         if targets:
             await self._wait_for_all_stability(tuple(targets))
@@ -1521,6 +1525,51 @@ class SequenceEngine:
         self._check_control()
         return True
 
+    def _check_requested_targets_available(self) -> None:
+        """检查本轮 SEQ 已下发目标的通道是否在已连接的新鲜回读中丢失了目标。"""
+
+        if not self._requested_targets:
+            return
+        latest = getattr(self.instruments, "latest", None)
+        configs = getattr(self.instruments, "instrument_configs", None)
+        if not isinstance(latest, dict) or not isinstance(configs, dict):
+            return
+        now = time.monotonic()
+        for panel_key in self._requested_targets:
+            if "." not in panel_key:
+                continue
+            instrument_id, panel_id = panel_key.split(".", 1)
+            config = configs.get(instrument_id)
+            snapshot = latest.get(instrument_id)
+            if (
+                config is None
+                or snapshot is None
+                or not snapshot.connected
+                or snapshot.activity is InstrumentActivity.FAULT
+                or snapshot.stability is StabilityState.STALE
+                or now - snapshot.timestamp > config.stale_after_seconds
+            ):
+                continue
+            state = snapshot.controls.get(panel_id)
+            if (
+                state is None
+                or state.activity is InstrumentActivity.FAULT
+                or state.stability is StabilityState.STALE
+                or state.target_pending_readback
+                or state.hold_unconfirmed
+            ):
+                continue
+            if state.target is None:
+                try:
+                    display_name = config.panel(panel_id).display_name
+                except Exception:
+                    display_name = panel_key
+                raise InstrumentError(
+                    f"{display_name} stopped reporting its target",
+                    "CONTROL_TARGET_UNAVAILABLE",
+                    panel_key,
+                )
+
     async def _checkpoint(self) -> None:
         """统一等待用户 Pause 和 primary 仪表恢复，并随时响应 Stop/Error。
 
@@ -1533,6 +1582,7 @@ class SequenceEngine:
             self._check_control()
             await self._pause_gate.wait()
             self._check_control()
+            self._check_requested_targets_available()
             control_ready = bool(
                 getattr(self.instruments, "control_ready", True)
             )
@@ -1572,6 +1622,7 @@ class SequenceEngine:
                     )
                 ):
                     self._check_control()
+                    self._check_requested_targets_available()
                     await asyncio.sleep(0.1)
             finally:
                 self._instrument_wait_total += max(
