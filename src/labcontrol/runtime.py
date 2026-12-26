@@ -466,8 +466,11 @@ class RuntimeService:
         self.progress = RunProgress(RunState.IDLE)
         try:
             self.logger.begin_run_events()
+            self._set_phase(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
+            plan = await self.engine.prepare_plan(document)
+            if plan is None:
+                return self.engine.state
             if apply_modules:
-                self._set_phase(RuntimePhase.PREPARING)
                 for module_id in apply_modules:
                     await self._finish_write(
                         self._apply_for_run, module_id, module_settings[module_id]
@@ -477,7 +480,7 @@ class RuntimeService:
                         return RunState.STOPPED
                 self._check_preparation()
             self._set_phase(RuntimePhase.STARTING)
-            return await self.engine.run(document, module_settings)
+            return await self.engine.run_plan(plan, module_settings)
         finally:
             self._sequence_task = None
             self.run_instance_id = None
@@ -499,8 +502,7 @@ class RuntimeService:
     def _stop_sequence(self) -> None:
         if self.phase is RuntimePhase.PREPARING:
             self._set_phase(RuntimePhase.STOPPING)
-        else:
-            self.engine.request_stop(False, "Stopped by user")
+        self.engine.request_stop(False, "Stopped by user")
 
     def set_target(
         self,

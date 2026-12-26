@@ -410,13 +410,15 @@ class MainWindowLayoutTests(unittest.TestCase):
                 started.set_result(None)
                 await asyncio.wait_for(asyncio.wrap_future(release), 3)
 
-            async def run(document, settings):
-                captured.append(document.commands[0].params["text"])
+            async def run_plan(plan, settings):
+                captured.append(plan.commands[0].params["text"])
+                self.assertIn("validated", plan.sequence_text)
+                self.assertNotIn("edited while applying", plan.sequence_text)
                 return RunState.COMPLETED
 
             with (
                 patch.object(window.runtime.modules, "apply_settings", side_effect=apply),
-                patch.object(window.runtime.engine, "run", side_effect=run),
+                patch.object(window.runtime.engine, "run_plan", side_effect=run_plan),
             ):
                 window._start_sequence({"demo": {"v": 1}}, apply_modules=("demo",))
                 started.result(timeout=3)

@@ -74,6 +74,10 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 `GET /status` 的 `phase` 可能为 `idle`、`preparing`、`starting`、`running`、`paused` 或 `stopping`。GUI 的 Apply and Run 从准备到结束独占控制权。手动写入尚未完成时不能启动，在准备期间按 Stop 会等待当前调用结束并跳过后续步骤，已生效的设置不会回滚。准备失败的事件保留在事件历史中，不会写入下一次实验的 events.dat。
 
+本机操作员每次启动时，引擎在后台检查当前 SEQ 和子序列，生成仅供本次运行使用的扫描计划。GUI 的 Apply and Run 会先完成这一步，再应用模块设置。预检失败或在校验扫描点时停止，不会执行后续 Apply 和移动目标。相同的子序列只读取一次，场扫描的两种候选极性路径预先校验，运行到该步时根据新鲜读数选取路径。HTTP 预检结果不能直接用于启动。
+
+模块扫描默认仍向旧模块发送完整的点列表。模块声明 `omit_scan_points_on_execute = true` 后，逐点调用会去掉 `points_field` 指定的列表，保留当前点和其他参数，包括通道列表。此声明只适用于不依赖完整列表的模块。
+
 本机 API 启用时会在写完每行后刷新文件，可能增加写盘开销。活动文件单次最多返回 1 MiB，收到 206 时按 X-Next-Offset 续传，代际变化返回 412。已关闭的文件按 64 KiB 流式传输。历史摘要按顺序扫描 CSV，以正确处理带换行的引号字段。进程重启后旧文件清单中的行数为 null，可通过摘要查询。代际只在本次进程内跟踪，重启后应重新下载。
 
 ## 本次范围

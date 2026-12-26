@@ -15,8 +15,11 @@ import inspect
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
+from types import MappingProxyType
 from typing import TypeVar
 
 from ..config import AppConfig, InstrumentPanelConfig
@@ -26,7 +29,7 @@ from ..events import EventManager
 from ..formatting import control_decimals, fixed_number
 from ..models import InstrumentActivity, InstrumentKind, EventNotice, RunProgress, RunState, Severity, StabilityState
 from ..measurement.service import MeasurementModuleService
-from ..module_commands import estimate_module_scan_points, resolve_module_scan_points
+from ..module_commands import resolve_module_scan_points
 from ..instrument_manager import InstrumentManager
 from ..units import UnitConversionError, convert_value
 from .model import (
@@ -36,7 +39,7 @@ from .model import (
     SystemInstrumentCommandSpec,
     validate_command_parameters,
 )
-from .parser import ParseResult, format_command, load_sequence, parse_temperature_points, serialize_sequence
+from .parser import format_command, load_sequence, parse_temperature_points, serialize_sequence
 
 
 class SequenceAbort(RuntimeError):
@@ -49,6 +52,29 @@ class _SequenceWriteDeferred(Exception):
 
 ProgressCallback = Callable[[RunProgress], None]
 _WriteResult = TypeVar("_WriteResult")
+
+
+@dataclass(frozen=True)
+class ControlScan:
+    panel: InstrumentPanelConfig
+    rate: float
+    points: tuple[float, ...]
+    inverted: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class PrevalidatedSequencePlan:
+    """Private to one run snapshot. Each call references the exact document validated."""
+
+    subsequences: Mapping[str, SequenceDocument]
+    controls: Mapping[str, ControlScan]
+    module_points: Mapping[str, tuple[object, ...]]
+    child_steps: Mapping[str, int]
+    labels: Mapping[str, str]
+    total_steps: int
+    commands: tuple[Command, ...]
+    sequence_name: str
+    sequence_text: str
 
 
 class SequenceEngine:
@@ -94,14 +120,14 @@ class SequenceEngine:
         self._current_path = ""
         self._current_command_id = ""
         self._call_depth = 0
-        self._call_stack: list[Path] = []
+        self._planning_stop: Event | None = None
         self._requested_targets: dict[str, float] = {}
         self._failed_sets: set[str] = set()
         self._delay_target_monitor: tuple[
             tuple[tuple[str, InstrumentPanelConfig], ...],
             dict[str, float],
         ] | None = None
-        self._called_sequences: dict[Path, ParseResult] = {}
+        self._plan: PrevalidatedSequencePlan | None = None
         self._checkpoint_count = 0
         self.events.subscribe_occurrences(self._on_event)
 
@@ -115,7 +141,7 @@ class SequenceEngine:
         if (
             not notice.is_resolution
             and notice.event.severity is Severity.ERROR
-            and self.state in (RunState.RUNNING, RunState.PAUSED)
+            and (self._planning_stop is not None or self.state in (RunState.RUNNING, RunState.PAUSED))
         ):
             self.request_stop(fatal=True, message=notice.event.message)
 
@@ -126,7 +152,16 @@ class SequenceEngine:
     ) -> RunState:
         """执行一次完整 Run，并保证所有退出路径都经过模块收尾和日志关闭。"""
 
-        if self.state in (RunState.RUNNING, RunState.PAUSED, RunState.STOPPING):
+        plan = await self.prepare_plan(document)
+        if plan is None:
+            return self.state
+        return await self.run_plan(plan, module_settings)
+
+    async def prepare_plan(self, document: SequenceDocument) -> PrevalidatedSequencePlan | None:
+        """Validate the leased snapshot before any Apply or execution."""
+        if self._planning_stop is not None or self.state in (
+            RunState.RUNNING, RunState.PAUSED, RunState.STOPPING,
+        ):
             raise RuntimeError("A sequence is already running")
         self._abort_requested = False
         self._fatal_abort = False
@@ -140,45 +175,31 @@ class SequenceEngine:
         self._instrument_wait_total = 0.0
         self._waiting_for_instruments = False
         self._completed_steps = 0
-        self._call_stack.clear()
-        self._called_sequences.clear()
+        self._current_path = ""
+        self._total_steps = 0
         self._requested_targets.clear()
         self._failed_sets.clear()
         self._delay_target_monitor = None
         self._call_depth = 0
         self._current_command_id = ""
-        if document.path is not None:
-            self._call_stack.append(document.path.resolve())
-        # 在连接仪表、创建运行目录或移动第一个设定点之前递归验证全部参数，防止后段的
-        # 非法点让实验只执行一半。
-        invalid_parameter = self._find_invalid_parameter(document.commands)
-        if invalid_parameter is not None:
-            command, parameter_issues = invalid_parameter
-            self.state = RunState.FAULTED
-            self._fatal_abort = True
-            self._abort_message = (
-                "Invalid sequence parameter: " + "; ".join(parameter_issues)
-            )
-            self.events.report(
-                Severity.ERROR,
-                "sequence",
-                "INVALID_SEQUENCE_PARAMETER",
-                self._abort_message,
-                command.raw_text or command.type.value,
-            )
-            self._publish(self._abort_message)
-            return self.state
-        base_directory = (
-            self._call_stack[-1].parent
-            if self._call_stack
-            else self.config.project_root
-        )
+        # The runtime owns the document snapshot and holds the control lease.
+        # The worker only reads configuration and builds a private plan.
+        self._planning_stop = Event()
         try:
-            invalid_dynamic_command = self._find_invalid_dynamic_command(
-                document.commands,
-                base_directory,
-                frozenset(self._call_stack),
-            )
+            try:
+                plan = await asyncio.to_thread(self._build_plan, document, self._planning_stop)
+                self._check_control()
+                return plan
+            finally:
+                self._planning_stop.set()
+                self._planning_stop = None
+        except asyncio.CancelledError:
+            self.state = RunState.STOPPED
+            raise
+        except SequenceAbort:
+            self.state = RunState.FAULTED if self._fatal_abort else RunState.STOPPED
+            self._publish(self._abort_message)
+            return None
         except (InstrumentError, UnitConversionError) as exc:
             self.state = RunState.FAULTED
             self._fatal_abort = True
@@ -190,43 +211,15 @@ class SequenceEngine:
                 exc.context if isinstance(exc, InstrumentError) else "",
             )
             self._publish(self._abort_message)
-            return self.state
-        if invalid_dynamic_command is not None:
-            command, issues = invalid_dynamic_command
-            instrument_command = (
-                command.type is CommandType.INSTRUMENT_COMMAND
-            )
-            self.state = RunState.FAULTED
-            self._fatal_abort = True
-            self._abort_message = (
-                (
-                    "Invalid System Instrument sequence command: "
-                    if instrument_command
-                    else "Invalid module sequence command: "
-                )
-                + "; ".join(issues)
-            )
-            self.events.report(
-                Severity.ERROR,
-                "sequence",
-                (
-                    "INSTRUMENT_SEQUENCE_COMMAND_INVALID"
-                    if instrument_command
-                    else "MODULE_SEQUENCE_COMMAND_INVALID"
-                ),
-                self._abort_message,
-                format_command(command, preserve_raw=False),
-            )
-            self._publish(self._abort_message)
-            return self.state
-        self._total_steps = max(
-            self._estimate_execution_steps(
-                document.commands,
-                base_directory,
-                frozenset(self._call_stack),
-            ),
-            1,
-        )
+            return None
+
+    async def run_plan(
+        self,
+        plan: PrevalidatedSequencePlan,
+        module_settings: dict[str, dict[str, object]] | None,
+    ) -> RunState:
+        """Consume the current lease's plan without reopening files or expanding scans."""
+        self._total_steps = plan.total_steps
         try:
             # 新鲜读回预检确保 primary 温度/磁场可用，不能仅凭缓存的 Connected UI
             # 状态开始 Run。
@@ -250,8 +243,8 @@ class SequenceEngine:
             # 配置、模块 desired settings 和 status-at-start。
             descriptors, module_status = await self.modules.prepare_sequence()
             run_paths = self.logger.open_run(
-                document.name,
-                serialize_sequence(document),
+                plan.sequence_name,
+                plan.sequence_text,
                 descriptors,
                 module_settings or {},
                 module_status,
@@ -284,12 +277,13 @@ class SequenceEngine:
             str(run_paths.directory),
             str(run_paths.data_file),
         )
+        self._plan = plan
         self._publish("Sequence started")
-        self.events.report(Severity.INFO, "sequence", "RUN_STARTED", f"Running {document.name}")
+        self.events.report(Severity.INFO, "sequence", "RUN_STARTED", f"Running {plan.sequence_name}")
         try:
             self._check_control()
             await self.modules.begin_sequence()
-            await self._execute_commands(document.commands, [])
+            await self._execute_commands(plan.commands, [])
             self._check_control()
         except SequenceAbort:
             # 用户 Stop 和事件 Error 共用这里，区别只在最终 STOPPED/FAULTED。
@@ -330,6 +324,7 @@ class SequenceEngine:
         else:
             self.state = RunState.COMPLETED
         finally:
+            self._plan = None
             self._set_stability_paused(False)
             # run_end 对 completed/stopped/error 都发送。它不是 close：Stop 后模块
             # 保持 Enabled，只结束本次运行资源。
@@ -459,12 +454,18 @@ class SequenceEngine:
         第三方驱动调用仍受模块操作总超时约束。
         """
 
-        if self.state not in (RunState.RUNNING, RunState.PAUSED, RunState.STOPPING):
+        if self._planning_stop is None and self.state not in (
+            RunState.RUNNING, RunState.PAUSED, RunState.STOPPING,
+        ):
             return
         self._abort_requested = True
         self._fatal_abort = self._fatal_abort or fatal
         self._abort_message = message
         self.state = RunState.STOPPING
+        if self._planning_stop is not None:
+            self._planning_stop.set()
+            self._publish(message)
+            return
         cancel_modules = getattr(
             self.modules,
             "cancel_operations",
@@ -484,22 +485,12 @@ class SequenceEngine:
         if self._call_depth == 0:
             self._current_command_id = command_id
 
-    async def _execute_commands(self, commands: list[Command], prefix: list[str]) -> None:
+    async def _execute_commands(self, commands: Sequence[Command], prefix: list[str]) -> None:
         for index, command in enumerate(commands, start=1):
             # 每条命令（包括嵌套 Scan 子命令）前都有统一 Pause/Stop/仪表恢复检查点。
             await self._checkpoint()
             self._set_current_command(command.id)
-            parameter_issues = validate_command_parameters(command)
-            if parameter_issues:
-                self._current_path = " / ".join(
-                    prefix + [f"{index}:{command.type.value}"]
-                )
-                raise InstrumentError(
-                    "Invalid sequence parameter: " + "; ".join(parameter_issues),
-                    "INVALID_SEQUENCE_PARAMETER",
-                    self._current_path,
-                )
-            label = format_command(command)[:512]
+            label = self._plan.labels[command.id]
             path = prefix + [f"{index}:{label}"]
             self._current_path = " / ".join(path)[:512]
             if not command.enabled:
@@ -535,13 +526,6 @@ class SequenceEngine:
 
     async def _execute_command(self, command: Command, path: list[str]) -> None:
         p = command.params
-        parameter_issues = validate_command_parameters(command)
-        if parameter_issues:
-            raise InstrumentError(
-                "Invalid sequence parameter: " + "; ".join(parameter_issues),
-                "INVALID_SEQUENCE_PARAMETER",
-                self._current_path,
-            )
         if command.type is CommandType.SET_DATAFILE:
             destination = self.logger.set_datafile(
                 str(p.get("path", "experiment.dat")),
@@ -604,7 +588,12 @@ class SequenceEngine:
             )
             return
         if command.type is CommandType.CALL_SEQUENCE:
-            await self._call_sequence(str(p.get("path", "")), path)
+            sub = self._plan.subsequences[command.id]
+            self._call_depth += 1
+            try:
+                await self._execute_commands(sub.commands, path + [f"call {sub.name}"])
+            finally:
+                self._call_depth -= 1
             return
         if command.type is CommandType.INJECT_WARNING:
             self.events.report(
@@ -627,7 +616,7 @@ class SequenceEngine:
             Severity.WARNING,
             "sequence",
             "UNKNOWN_COMMAND",
-            f"Skipped unknown command: {format_command(command)}",
+            f"Skipped unknown command: {self._plan.labels[command.id]}"[:512],
             self._current_path,
         )
 
@@ -718,7 +707,8 @@ class SequenceEngine:
 
     def _validate_scan_points(
         self, command: Command, panel: InstrumentPanelConfig, rate: float, points: list[float],
-    ) -> tuple[list[float], int]:
+        stop: Event | None = None,
+    ) -> tuple[float, ...]:
         is_list_mode = str(command.params.get("point_mode", "Linear")).casefold() == "list"
         sweep = str(command.params.get("mode", "Settle")).casefold() == "sweep"
         # 仅量化自动生成的中间插值点；用户输入的起止端点与手写 List 点保留原值严格校验。
@@ -739,6 +729,8 @@ class SequenceEngine:
             ) or (panel,)
             quantized: list[float] = [points[0]]
             for point in points[1:-1]:
+                if stop is not None and stop.is_set():
+                    raise SequenceAbort
                 precisions = [
                     candidate_precision
                     for candidate in bound_panels
@@ -764,13 +756,15 @@ class SequenceEngine:
         # 在移动第一个设定点之前验证完整路径。后面的坏点不能让实验停在“已执行一半”
         # 的中间状态。
         for point in points:
+            if stop is not None and stop.is_set():
+                raise SequenceAbort
             self.instruments.validate_target(
                 instrument_id,
                 point,
                 rate,
                 control=panel.control_id,
             )
-        return points, direction
+        return tuple(points)
 
     async def _scan_controlled(
         self,
@@ -778,7 +772,8 @@ class SequenceEngine:
         kind: InstrumentKind,
         path: list[str],
     ) -> None:
-        panel, rate, points = self._scan_parameters(command, kind)
+        scan = self._plan.controls[command.id]
+        panel, rate, points = scan.panel, scan.rate, scan.points
         instrument_id = panel.instrument_id
         config = self.instruments.instrument_configs[instrument_id]
         instrument_unit = config.reading(panel.reading).unit
@@ -828,9 +823,7 @@ class SequenceEngine:
             inverted_start = -entered_start
             invert = abs(current - inverted_start) < abs(current - entered_start)
             if invert:
-                # 整条扫描路径一起反号，不能只改变起点；显式消除 -0.0，避免日志和
-                # 数据路径出现容易误读的负零。
-                points = [0.0 if point == 0.0 else -point for point in points]
+                points = scan.inverted
             decimals = control_decimals(InstrumentKind.FIELD, instrument_unit)
             chosen = "sign-inverted" if invert else "entered"
             self.events.report(
@@ -844,8 +837,8 @@ class SequenceEngine:
                 self._current_path,
             )
 
-        points, direction = self._validate_scan_points(command, panel, rate, points)
-        scan_label = format_command(command)[:512]
+        direction = 1 if points[-1] > points[0] else -1
+        scan_label = self._plan.labels[command.id]
         decimals = control_decimals(kind, instrument_unit)
         executed_points = 0
         for point_index, point in enumerate(points, start=1):
@@ -911,21 +904,17 @@ class SequenceEngine:
                     self._report_sweep_end(instrument_id, panel)
                     break
         if sweep:
-            base_directory = self._call_stack[-1].parent if self._call_stack else self.config.project_root
-            self._total_steps -= (steps - executed_points) * self._estimate_execution_steps(
-                command.children, base_directory, frozenset(self._call_stack)
-            )
+            self._total_steps -= (steps - executed_points) * self._plan.child_steps[command.id]
 
     async def _scan_time(self, command: Command, path: list[str]) -> None:
         duration = float(command.params.get("duration_seconds", 0.0))
         steps = int(command.params.get("steps", 1))
-        offsets = self._linspace(0.0, duration, steps)
         await self._checkpoint()
         started = self._active_time()
         deadline = started + duration
-        scan_label = format_command(command)[:512]
+        scan_label = self._plan.labels[command.id]
         executed_points = 0
-        for index, offset in enumerate(offsets, start=1):
+        for index in range(1, steps + 1):
             await self._checkpoint()
             if duration > 0.0 and index > 1 and self._active_time() >= deadline:
                 self._current_path = " / ".join(path)[:512]
@@ -937,6 +926,7 @@ class SequenceEngine:
                     self._current_path,
                 )
                 break
+            offset = 0.0 if index == 1 else duration * (index - 1) / (steps - 1)
             point_label = f"time {index}/{steps}={offset:g} s"
             point_path = path + [point_label]
             self._set_current_command(command.id)
@@ -945,19 +935,7 @@ class SequenceEngine:
             await self._sleep_until(started + offset)
             await self._execute_commands(command.children, point_path)
             executed_points += 1
-        if executed_points < steps:
-            base_directory = (
-                self._call_stack[-1].parent
-                if self._call_stack
-                else self.config.project_root
-            )
-            self._total_steps -= (
-                steps - executed_points
-            ) * self._estimate_execution_steps(
-                command.children,
-                base_directory,
-                frozenset(self._call_stack),
-            )
+        self._total_steps -= (steps - executed_points) * self._plan.child_steps[command.id]
 
     async def _execute_module_command(self, command: Command) -> bool:
         """执行一个不写 DAT 的模块动作，并在调用前后保留统一控制检查点。"""
@@ -980,16 +958,9 @@ class SequenceEngine:
                 "MODULE_SEQUENCE_COMMAND_UNAVAILABLE",
                 f"{command.module_id}.{command.module_command_id}",
             )
-        try:
-            points = resolve_module_scan_points(spec, command.params)
-        except ValueError as exc:
-            raise InstrumentError(
-                str(exc),
-                "MODULE_SEQUENCE_COMMAND_INVALID",
-                f"{command.module_id}.{command.module_command_id}",
-            ) from exc
+        points = self._plan.module_points[command.id]
         total = len(points)
-        scan_label = format_command(command)[:512]
+        scan_label = self._plan.labels[command.id]
         for index, point in enumerate(points, start=1):
             await self._checkpoint()
             point_text = json.dumps(
@@ -1024,237 +995,144 @@ class SequenceEngine:
         await self.modules.measure_all(self.logger, self._current_path)
         await self._checkpoint()
 
-    def _load_called_sequence(self, source: Path) -> ParseResult:
-        if source not in self._called_sequences:
-            self._called_sequences[source] = load_sequence(
-                source, instrument_commands=self.instrument_sequence_commands,
-            )
-        return self._called_sequences[source]
+    def _build_plan(self, document: SequenceDocument, stop: Event) -> PrevalidatedSequencePlan:
+        """Expand each source once, before opening a run or moving any target."""
+        sources: dict[Path, tuple[SequenceDocument, int]] = {}
+        subsequences = {}
+        controls = {}
+        module_points = {}
+        child_steps = {}
+        labels = {}
 
-    async def _call_sequence(self, requested: str, path: list[str]) -> None:
-        source = Path(requested)
-        if not source.is_absolute():
-            base = self._call_stack[-1].parent if self._call_stack else self.config.project_root
-            source = (base / source).resolve()
-        else:
-            source = source.resolve()
-        if source in self._call_stack:
-            raise InstrumentError(f"Circular sequence call detected: {source}", "SEQUENCE_CALL_CYCLE", str(source))
-        if source not in self._called_sequences and not source.exists():
-            raise InstrumentError(f"Subsequence does not exist: {source}", "SEQUENCE_NOT_FOUND", str(source))
-        try:
-            result = self._load_called_sequence(source)
-        except OSError as exc:
-            raise InstrumentError(
-                f"Subsequence could not be read: {source}: {exc}",
-                "SEQUENCE_READ_ERROR",
-                str(source),
-            ) from exc
-        if result.has_errors:
-            details = "; ".join(issue.message for issue in result.issues if issue.level == "error")
-            raise InstrumentError(f"Subsequence parsing failed: {details}", "SEQUENCE_PARSE_ERROR", str(source))
-        self._call_stack.append(source)
-        self._call_depth += 1
-        try:
-            await self._execute_commands(result.document.commands, path + [f"call {source.name}"])
-        finally:
-            self._call_depth -= 1
-            self._call_stack.pop()
-
-    def _estimate_execution_steps(
-        self,
-        commands: list[Command],
-        base_directory: Path,
-        call_stack: frozenset[Path],
-    ) -> int:
-        total = 0
-        for command in commands:
-            if not command.enabled:
-                continue
-            total += 1
-            if command.type.is_container:
-                try:
-                    if command.type is CommandType.MODULE_SCAN:
-                        spec = self.modules.sequence_command_spec(
-                            command.module_id,
-                            command.module_command_id,
-                        )
-                        iterations = (
-                            0
-                            if spec is None
-                            else estimate_module_scan_points(spec, command.params)
-                        )
-                    elif (
-                        command.type is CommandType.SCAN_TEMPERATURE
-                        and str(
-                            command.params.get("point_mode", "Linear")
-                        ).casefold()
-                        == "list"
-                    ):
-                        iterations = len(
-                            parse_temperature_points(
-                                command.params.get("points", "")
-                            )
-                        )
-                    else:
-                        iterations = max(
-                            1,
-                            int(command.params.get("steps", 1)),
-                        )
-                except (TypeError, ValueError):
-                    iterations = 0
-                child_steps = self._estimate_execution_steps(
-                    command.children,
-                    base_directory,
-                    call_stack,
-                )
-                total += iterations * child_steps
-            elif command.type is CommandType.CALL_SEQUENCE:
-                source = Path(str(command.params.get("path", "")))
-                if not source.is_absolute():
-                    source = (base_directory / source).resolve()
-                else:
-                    source = source.resolve()
-                if source in call_stack or not source.exists():
-                    continue
-                try:
-                    result = self._load_called_sequence(source)
-                except OSError:
-                    continue
-                if result.has_errors:
-                    continue
-                total += self._estimate_execution_steps(
-                    result.document.commands,
-                    source.parent,
-                    call_stack | {source},
-                )
-        return total
-
-    def _find_invalid_dynamic_command(
-        self,
-        commands: list[Command],
-        base_directory: Path,
-        call_stack: frozenset[Path],
-        *,
-        parent_enabled: bool = True,
-    ) -> tuple[Command, tuple[str, ...]] | None:
-        """在产生运行目录或移动仪表前递归验证所有会执行的动态指令。"""
-
-        for command in commands:
-            effective_enabled = parent_enabled and command.enabled
-            if not effective_enabled:
-                continue
-            parameter_issues = validate_command_parameters(command)
-            if parameter_issues:
-                raise InstrumentError(
-                    "Invalid sequence parameter: " + "; ".join(parameter_issues),
-                    "INVALID_SEQUENCE_PARAMETER",
-                    command.raw_text or command.type.value,
-                )
-            if command.type in (CommandType.SET_TEMPERATURE, CommandType.SET_FIELD):
-                panel, target, rate = self._set_parameters(command)
-                self.instruments.validate_target(
-                    panel.instrument_id, target, rate, control=panel.control_id
-                )
-            elif command.type in (CommandType.SCAN_TEMPERATURE, CommandType.SCAN_FIELD):
-                kind = (
-                    InstrumentKind.FIELD if command.type is CommandType.SCAN_FIELD
-                    else InstrumentKind.TEMPERATURE
-                )
-                panel, rate, points = self._scan_parameters(command, kind)
-                self._validate_scan_points(command, panel, rate, points)
-                # 执行时才知道实际极性，预检必须覆盖两种可能的路径。
-                if kind is InstrumentKind.FIELD and command.params.get("nearest_polarity"):
-                    self._validate_scan_points(
-                        command,
-                        panel,
-                        rate,
-                        [0.0 if v == 0.0 else -v for v in points],
-                    )
-            elif command.type is CommandType.WAIT:
-                self._wait_panels(command)
-            elif command.type is CommandType.INSTRUMENT_COMMAND:
-                if not self.instruments.has_sequence_command(
-                    command.instrument_id,
-                    command.instrument_command_id,
-                ):
-                    return command, (
-                        "command is not declared by the configured instrument: "
-                        f"{command.instrument_id}."
-                        f"{command.instrument_command_id}",
-                    )
-            elif command.type in {
-                CommandType.MODULE_COMMAND,
-                CommandType.MODULE_SCAN,
-            }:
-                issues = self.modules.sequence_command_issues(command)
+        def visit(
+            commands: list[Command], base: Path, stack: set[Path], enabled: bool = True,
+        ) -> int:
+            total = 0
+            for command in commands:
+                if stop.is_set():
+                    raise SequenceAbort
+                issues = validate_command_parameters(command)
                 if issues:
-                    return command, issues
-            invalid_child = self._find_invalid_dynamic_command(
-                command.children,
-                base_directory,
-                call_stack,
-                parent_enabled=effective_enabled,
-            )
-            if invalid_child is not None:
-                return invalid_child
-            if command.type is not CommandType.CALL_SEQUENCE:
-                continue
-            source = Path(str(command.params.get("path", "")))
-            if not source.is_absolute():
-                source = (base_directory / source).resolve()
-            else:
-                source = source.resolve()
-            if source in call_stack:
-                raise InstrumentError(
-                    f"Circular sequence call detected: {source}",
-                    "SEQUENCE_CALL_CYCLE",
-                    str(source),
-                )
-            if source not in self._called_sequences and not source.exists():
-                raise InstrumentError(
-                    f"Subsequence does not exist: {source}",
-                    "SEQUENCE_NOT_FOUND",
-                    str(source),
-                )
-            try:
-                result = self._load_called_sequence(source)
-            except OSError as exc:
-                raise InstrumentError(
-                    f"Subsequence could not be read: {source}: {exc}",
-                    "SEQUENCE_READ_ERROR",
-                    str(source),
-                ) from exc
-            if result.has_errors:
-                details = "; ".join(
-                    issue.message for issue in result.issues if issue.level == "error"
-                )
-                raise InstrumentError(
-                    f"Subsequence parsing failed: {details}",
-                    "SEQUENCE_PARSE_ERROR",
-                    str(source),
-                )
-            invalid_called = self._find_invalid_dynamic_command(
-                result.document.commands,
-                source.parent,
-                call_stack | {source},
-            )
-            if invalid_called is not None:
-                return invalid_called
-        return None
+                    raise InstrumentError(
+                        "Invalid sequence parameter: " + "; ".join(issues),
+                        "INVALID_SEQUENCE_PARAMETER",
+                        (command.raw_text or command.type.value)[:512],
+                    )
+                labels[command.id] = format_command(command)[:512]
+                if not enabled or not command.enabled:
+                    visit(command.children, base, stack, False)
+                    continue
+                total += 1
+                kind = command.type
+                if kind in (CommandType.SET_TEMPERATURE, CommandType.SET_FIELD):
+                    panel, target, rate = self._set_parameters(command)
+                    self.instruments.validate_target(
+                        panel.instrument_id, target, rate, control=panel.control_id
+                    )
+                elif kind in (CommandType.SCAN_TEMPERATURE, CommandType.SCAN_FIELD):
+                    control = (
+                        InstrumentKind.FIELD if kind is CommandType.SCAN_FIELD
+                        else InstrumentKind.TEMPERATURE
+                    )
+                    panel, rate, raw = self._scan_parameters(command, control)
+                    points = self._validate_scan_points(command, panel, rate, raw, stop)
+                    inverted = ()
+                    if control is InstrumentKind.FIELD and command.params.get("nearest_polarity"):
+                        inverted = self._validate_scan_points(
+                            command, panel, rate, [0.0 if v == 0.0 else -v for v in raw], stop
+                        )
+                    controls[command.id] = ControlScan(panel, rate, points, inverted)
+                    iterations = len(points)
+                elif kind is CommandType.SCAN_TIME:
+                    iterations = int(command.params.get("steps", 1))
+                elif kind is CommandType.WAIT:
+                    self._wait_panels(command)
+                elif kind is CommandType.INSTRUMENT_COMMAND:
+                    if not self.instruments.has_sequence_command(
+                        command.instrument_id, command.instrument_command_id,
+                    ):
+                        raise InstrumentError(
+                            "Invalid System Instrument sequence command: command is not "
+                            "declared by the configured instrument: "
+                            f"{command.instrument_id}.{command.instrument_command_id}",
+                            "INSTRUMENT_SEQUENCE_COMMAND_INVALID",
+                            labels[command.id],
+                        )
+                elif kind in (CommandType.MODULE_COMMAND, CommandType.MODULE_SCAN):
+                    issues = self.modules.sequence_command_issues(command)
+                    if issues:
+                        raise InstrumentError(
+                            "Invalid module sequence command: " + "; ".join(issues),
+                            "MODULE_SEQUENCE_COMMAND_INVALID",
+                            labels[command.id],
+                        )
+                    if kind is CommandType.MODULE_SCAN:
+                        spec = self.modules.sequence_command_spec(
+                            command.module_id, command.module_command_id
+                        )
+                        try:
+                            values = resolve_module_scan_points(spec, command.params)
+                        except ValueError as exc:
+                            raise InstrumentError(
+                                str(exc), "MODULE_SEQUENCE_COMMAND_INVALID", labels[command.id]
+                            ) from exc
+                        module_points[command.id] = tuple(values)
+                        iterations = len(values)
+                elif kind is CommandType.CALL_SEQUENCE:
+                    source = (base / str(command.params.get("path", ""))).resolve()
+                    if source in stack:
+                        raise InstrumentError(
+                            f"Circular sequence call detected: {source}",
+                            "SEQUENCE_CALL_CYCLE", str(source),
+                        )
+                    if source not in sources:
+                        try:
+                            result = load_sequence(
+                                source, instrument_commands=self.instrument_sequence_commands
+                            )
+                        except FileNotFoundError as exc:
+                            raise InstrumentError(
+                                f"Subsequence does not exist: {source}",
+                                "SEQUENCE_NOT_FOUND", str(source),
+                            ) from exc
+                        except OSError as exc:
+                            raise InstrumentError(
+                                f"Subsequence could not be read: {source}: {exc}",
+                                "SEQUENCE_READ_ERROR", str(source),
+                            ) from exc
+                        if result.has_errors:
+                            details = "; ".join(
+                                i.message for i in result.issues if i.level == "error"
+                            )
+                            raise InstrumentError(
+                                f"Subsequence parsing failed: {details}",
+                                "SEQUENCE_PARSE_ERROR", str(source),
+                            )
+                        count = visit(result.document.commands, source.parent, stack | {source})
+                        sources[source] = result.document, count
+                    subsequences[command.id], count = sources[source]
+                    total += count
 
-    def _find_invalid_parameter(
-        self,
-        commands: list[Command],
-    ) -> tuple[Command, tuple[str, ...]] | None:
-        for command in commands:
-            issues = validate_command_parameters(command)
-            if issues:
-                return command, issues
-            invalid_child = self._find_invalid_parameter(command.children)
-            if invalid_child is not None:
-                return invalid_child
-        return None
+                if kind.is_container:
+                    count = visit(command.children, base, stack)
+                    child_steps[command.id] = count
+                    total += iterations * count
+            return total
+
+        source = document.path.resolve() if document.path is not None else None
+        steps = visit(
+            document.commands,
+            source.parent if source else self.config.project_root,
+            {source} if source else set(),
+        )
+        if stop.is_set():
+            raise SequenceAbort
+        return PrevalidatedSequencePlan(
+            MappingProxyType(subsequences), MappingProxyType(controls),
+            MappingProxyType(module_points), MappingProxyType(child_steps),
+            MappingProxyType(labels), max(steps, 1), tuple(document.commands),
+            document.name, serialize_sequence(document),
+        )
 
     def _wait_panels(self, command: Command) -> tuple[InstrumentPanelConfig, ...]:
         return tuple(

@@ -21,7 +21,7 @@ from labcontrol.config import load_config, ConfigurationError
 from labcontrol.runtime import RuntimeService
 from labcontrol.instruments.base import InstrumentError
 from labcontrol.models import RunState, Severity
-from labcontrol.sequence.model import SequenceDocument
+from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
 from labcontrol.api.planning import ApiError, plan_modules
@@ -187,6 +187,96 @@ class LocalApiTests(unittest.TestCase):
             self.runtime.disable_module(mid).result(5)
         self.assertIsNone(self.request("capabilities")["modules"][0]["last_applied_request"])
 
+    def test_invalid_late_scan_prevents_first_apply(self):
+        runtime = self.runtime
+        doc = SequenceDocument(
+            [
+                Command(CommandType.MEASURE),
+                Command(CommandType.SCAN_TEMPERATURE, {"start": 300, "stop": 10, "steps": 0}),
+            ]
+        )
+        with patch.object(runtime.modules, "apply_settings") as apply:
+            try:
+                result = runtime.run_sequence(doc, {"a": {}}, apply_modules=("a",)).result(3)
+                self.assertEqual(result, RunState.FAULTED)
+                apply.assert_not_awaited()
+                self.assertEqual(self.request("status")["phase"], "idle")
+            finally:
+                resolved = runtime.events.resolve(
+                    "sequence", "INVALID_SEQUENCE_PARAMETER", CommandType.SCAN_TEMPERATURE.value
+                )
+                self.assertIsNotNone(resolved)
+
+    def test_large_scan_executes_from_one_validated_plan(self):
+        runtime = self.runtime
+        engine = runtime.engine
+        scan = Command(
+            CommandType.SCAN_TEMPERATURE,
+            {"start": 300, "stop": 10, "steps": 100000, "rate": 1},
+            [Command(CommandType.MEASURE)],
+        )
+        written = []
+
+        async def stop_after_first_target(instrument, point, *args, **kwargs):
+            written.append((instrument, point))
+            engine.request_stop()
+            return True
+
+        with (
+            patch.object(engine, "_scan_parameters", wraps=engine._scan_parameters) as expand,
+            patch.object(
+                engine, "_validate_scan_points", wraps=engine._validate_scan_points
+            ) as check,
+            patch.object(runtime.instruments, "set_target", stop_after_first_target),
+        ):
+            result = runtime.run_sequence(SequenceDocument([scan])).result(15)
+            self.assertEqual(result, RunState.STOPPED)
+            expand.assert_called_once()
+            check.assert_called_once()
+            self.assertEqual(len(check.call_args.args[3]), 100000)
+        self.assertEqual(written, [("temperature", 300)])
+        self.assertEqual(runtime.progress.total_steps, 100001)
+
+    def test_stop_while_validating_100k_points_prevents_writes(self):
+        runtime = self.runtime
+        entered, release = Future(), Future()
+        validated = 0
+        validate = runtime.instruments.validate_target
+
+        def check(*args, **kwargs):
+            nonlocal validated
+            validated += 1
+            if validated == 100:
+                entered.set_result(None)
+                release.result(5)
+            validate(*args, **kwargs)
+
+        scan = Command(
+            CommandType.SCAN_TEMPERATURE,
+            {"start": 300, "stop": 10, "steps": 100000, "rate": 1},
+            [Command(CommandType.MEASURE)],
+        )
+        with (
+            patch.object(runtime.instruments, "validate_target", check),
+            patch.object(runtime.instruments, "set_target") as write,
+            patch.object(runtime.modules, "apply_settings") as apply,
+        ):
+            pending = runtime.run_sequence(
+                SequenceDocument([scan]), {"a": {}}, apply_modules=("a",)
+            )
+            try:
+                entered.result(4)
+                self.assertEqual(self.request("status")["phase"], "preparing")
+                runtime.stop_sequence()
+                self.assertEqual(self.request("status")["phase"], "stopping")
+            finally:
+                release.set_result(None)
+            self.assertEqual(pending.result(3), RunState.STOPPED)
+            self.assertEqual(validated, 100)
+            write.assert_not_awaited()
+            apply.assert_not_awaited()
+        self.assertEqual(self.request("status")["phase"], "idle")
+
     def test_preparation_lease_and_stop(self):
         runtime = self.runtime
         started, release = Future(), Future()
@@ -199,7 +289,7 @@ class LocalApiTests(unittest.TestCase):
 
         with (
             patch.object(runtime.modules, "apply_settings", side_effect=apply),
-            patch.object(runtime.engine, "run") as run,
+            patch.object(runtime.engine, "run_plan") as run,
         ):
             pending = runtime.run_sequence(
                 SequenceDocument(), {"a": {}, "b": {}}, apply_modules=("a", "b")
@@ -271,7 +361,7 @@ class LocalApiTests(unittest.TestCase):
 
         with (
             patch.object(runtime.modules, "apply_settings", side_effect=transient_error) as apply,
-            patch.object(runtime.engine, "run") as run,
+            patch.object(runtime.engine, "run_plan") as run,
         ):
             for before in (True, False):
                 if before:

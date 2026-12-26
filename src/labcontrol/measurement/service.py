@@ -968,10 +968,11 @@ class MeasurementModuleService:
             for name in values
             if name in declared_names
         }
-        if spec.omit_scan_points_on_execute and spec.points_field in declared_values:
-            # The engine validated the complete list before entering this scan.
+        if spec.kind == "scan" and spec.points_field in declared_values:
+            # Validate just this point. Legacy workers still receive the full list.
             declared_values[spec.points_field] = [values[spec.point_parameter]]
-            del values[spec.points_field]
+            if spec.omit_scan_points_on_execute:
+                del values[spec.points_field]
         issues = validate_module_command_parameters(spec, declared_values)
         if issues:
             raise InstrumentError(
