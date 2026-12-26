@@ -1,0 +1,63 @@
+"""Open regular files and verify the final handle before reading any bytes."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import stat
+from pathlib import Path
+
+from .policy import checked, token_bytes
+
+
+def open_read(root: Path, path: Path):
+    checked(root, path)
+    if os.name == "nt":
+        from .windows import open_verified
+
+        return open_verified(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    handle = os.fdopen(fd, "rb")
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or not os.path.samestat(info, path.stat())
+        or path.resolve() != path
+    ):
+        handle.close()
+        raise ValueError("Expected a regular file under the approved root")
+    return handle
+
+
+def credentials(config, port: int) -> tuple[bytes, Path | None]:
+    local = config.api.local
+    if local.token_env and local.token_env in os.environ:
+        return token_bytes(os.environ[local.token_env]), None
+    if local.token_file:
+        path = (config.project_root / local.token_file).resolve()
+        with open_read(path.parent, path) as f:
+            raw = f.read(259).decode("ascii")
+        return token_bytes(raw.removesuffix("\n").removesuffix("\r")), None
+    if local.token_env:
+        raise ValueError(f"API token environment variable {local.token_env} is not set")
+    token = secrets.token_hex(32)
+    data = json.dumps({"host": local.host, "port": port, "token": token}).encode("ascii")
+    name = f"local-api-{os.getpid()}.json"
+    if os.name == "nt":
+        from .windows import create_private
+
+        path = Path(os.environ["LOCALAPPDATA"]) / "OpenLab" / name
+        create_private(path, data)
+    else:
+        path = Path.home() / ".openlab" / name
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        info = path.parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("Insecure session directory")
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    return token.encode("ascii"), path

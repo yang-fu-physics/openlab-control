@@ -23,6 +23,7 @@ from .instrument_resources import (
     load_instrument_resources,
 )
 from .models import InstrumentKind, Severity
+from .api.policy import ApiConfig, parse_config
 
 
 class ConfigurationError(ValueError):
@@ -306,6 +307,7 @@ class AppConfig:
     system_instruments: SystemInstrumentConfig
     instrument_resources: tuple[InstrumentResource, ...]
     instrument_instances: tuple[InstrumentConfig, ...]
+    api: ApiConfig = ApiConfig()
 
     @property
     def panels(self) -> tuple[InstrumentPanelConfig, ...]:
@@ -482,6 +484,7 @@ def load_config(path: str | Path) -> AppConfig:
         raw = tomllib.load(handle)
 
     allowed_top_level = {
+        "api",
         "application",
         "logging",
         "alarms",
@@ -644,8 +647,18 @@ def load_config(path: str | Path) -> AppConfig:
         reporting_raw.get("token_file", "")
     ).strip()
 
+    try:
+        api = parse_config(
+            raw.get("api", {}), source.resolve().parent.parent,
+            str(logging_raw.get("directory", "runs")),
+            str(module_raw.get("data_directory", "module_data")),
+        )
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"Invalid API configuration: {exc}") from exc
+
     return AppConfig(
         source_path=source,
+        api=api,
         title=str(application.get("title", "OpenLab Control")),
         ui_scale=_ui_scale(application.get("ui_scale", "auto")),
         ui_refresh_ms=ui_refresh_ms,

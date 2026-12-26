@@ -49,6 +49,19 @@ class ModuleRuntimeRecord:
     client: ModuleWorkerClient | None = None
     sequence_commands: tuple[ModuleCommandSpec, ...] = ()
     resource_addresses: frozenset[str] = frozenset()
+    configurable: bool | None = None
+    settings_revision: int = 0
+    settings_state: str = "disabled"
+    settings_confirmation: str = "none"
+    last_applied_request: dict[str, Any] | None = None
+    confirmed_settings: dict[str, Any] | None = None
+
+    def reset_settings(self, state: str) -> None:
+        self.settings_revision += 1
+        self.settings_state = state
+        self.settings_confirmation = state if state in ("unknown", "not_configurable") else "none"
+        self.last_applied_request = None
+        self.confirmed_settings = None
 
 
 @dataclass(slots=True)
@@ -196,6 +209,8 @@ class MeasurementModuleService:
             "status": deepcopy(record.status),
             "message": message,
             "resources_retained": bool(record.resource_addresses),
+            "settings_state": record.settings_state,
+            "settings_revision": record.settings_revision,
             "display_columns": (
                 list(record.descriptor.display_columns)
                 if record.enabled
@@ -542,6 +557,7 @@ class MeasurementModuleService:
             record.client = None
             record.enabled = False
             record.state = "faulted"
+            record.reset_settings("unknown")
             record.sequence_commands = ()
             self._publish(record, str(error))
         if warning_allowed and severity is Severity.WARNING:
@@ -586,6 +602,7 @@ class MeasurementModuleService:
         record.enabled = False
         record.state = "disabled"
         record.sequence_commands = ()
+        record.reset_settings("unknown")
         self._publish(record, message)
 
     async def enable(self, module_id: str) -> None:
@@ -669,6 +686,8 @@ class MeasurementModuleService:
         # 使用的模块。
         record.status.update(result)
         record.enabled = True
+        record.configurable = client.configurable
+        record.reset_settings("unapplied" if record.configurable else "not_configurable")
         record.state = "enabled"
         self.events.resolve_source(f"module:{module_id}")
         self._publish(record, f"{record.descriptor.name} enabled")
@@ -712,6 +731,7 @@ class MeasurementModuleService:
         record.enabled = False
         record.state = "disabled"
         record.sequence_commands = ()
+        record.reset_settings("disabled" if failure is None else "unknown")
         if failure is None:
             record.resource_addresses = frozenset()
             self.events.resolve_source(f"module:{module_id}")
@@ -751,15 +771,31 @@ class MeasurementModuleService:
         record = self.records[module_id]
         if not record.enabled:
             raise InstrumentError("Module is disabled", "MODULE_DISABLED", module_id)
+        if record.configurable is False:
+            if not settings:
+                return
+            raise InstrumentError("Module has no configure()", "MODULE_NOT_CONFIGURABLE", module_id)
         addresses = self._check_resource_addresses(record, settings)
         # Keep the old and new addresses reserved until configure confirms the change.
         record.resource_addresses |= addresses
+        completed = False
         try:
             result = await self._request(record, "configure", {"settings": dict(settings)})
+            completed = True
         except WorkerRequestError as exc:
             error = self._operation_error(record, exc)
             assert error is not None
             raise error from exc
+        finally:
+            if not completed and record.enabled:
+                record.reset_settings("unknown")
+                self._publish(record, "Configuration outcome unknown")
+        record.reset_settings("applied")
+        record.last_applied_request = deepcopy(dict(settings))
+        effective = result.get("effective_settings")
+        if isinstance(effective, dict):
+            record.confirmed_settings = deepcopy(effective)
+        record.settings_confirmation = "declared_effective" if record.confirmed_settings is not None else "request_only"
         record.resource_addresses = addresses
         record.status.update(result)
         self._publish(record, "Settings applied")
@@ -932,6 +968,10 @@ class MeasurementModuleService:
             for name in values
             if name in declared_names
         }
+        if spec.omit_scan_points_on_execute and spec.points_field in declared_values:
+            # The engine validated the complete list before entering this scan.
+            declared_values[spec.points_field] = [values[spec.point_parameter]]
+            del values[spec.points_field]
         issues = validate_module_command_parameters(spec, declared_values)
         if issues:
             raise InstrumentError(

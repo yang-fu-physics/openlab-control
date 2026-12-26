@@ -1,0 +1,68 @@
+# OpenLab Control 本机 API 试用说明
+
+本分支基于 OpenLab Control 0.20.10 和 PR #30 的温场预检接口。默认关闭 API。启用 `preflight_only` 后，可在同一台电脑上验证 SEQ、保存草稿、读取运行状态和实验数据。API 不会执行 SEQ、调用模块的写方法或批准作业。主程序启动仍会按本机仪表配置正常连接和轮询。
+
+## 先用模拟环境验收
+
+在仓库根目录使用已安装项目依赖的 Python 3.11+ 运行以下命令。测试在临时目录配置模拟仪表，启动随机回环端口，运行结束后关闭。无需先配置实机或令牌。
+
+```powershell
+$env:QT_QPA_PLATFORM = 'offscreen'
+python -m unittest -v tests.test_local_api
+Remove-Item Env:QT_QPA_PLATFORM
+```
+
+## 启用本机接口
+
+按仓库 README 完成环境配置。在 `configs/general.toml` 末尾加入下表。如已有该表，修改已有值。下面使用每次启动生成的令牌。
+
+```toml
+[api.local]
+mode = "preflight_only"
+host = "127.0.0.1"
+port = 18765
+token_env = ""
+token_file = ""
+```
+
+从项目根目录用 `python run.py` 启动。Windows 上会话文件保存在 `%LOCALAPPDATA%\OpenLab\local-api-<pid>.json`，正常退出时删除。已有目录的所有者或 ACL 不符合要求会阻止接口启动。也可以设置 `token_env = "OPENLAB_LOCAL_API_TOKEN"`，在启动前提供 32 到 256 个无空白的可打印 ASCII 字符，或通过独立的 `token_file` 指定密钥文件。不要把令牌放入项目配置、运行目录或脚本。
+
+下例在只有一个会话文件时读取该实例的能力并预检一份 SEQ。多实例时按 PID 选取会话文件。示例不会启动测量。
+
+```powershell
+$files = @(Get-ChildItem "$env:LOCALAPPDATA\OpenLab\local-api-*.json")
+if ($files.Count -ne 1) { throw "请按 OpenLab 进程 PID 选择会话文件" }
+$session = Get-Content -LiteralPath $files[0].FullName -Raw | ConvertFrom-Json
+$headers = @{ Authorization = "Bearer $($session.token)" }
+$url = "http://127.0.0.1:$($session.port)/api/v1"
+Invoke-RestMethod "$url/capabilities" -Headers $headers
+$job = @{
+    action = "preflight"
+    name = "sample"
+    sequence_text = "T Set Datafile create sample.dat`nT Measure`nT End Sequence`n"
+}
+Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Headers $headers -Body ($job | ConvertTo-Json)
+```
+
+将 `$job.action` 改为 `"stage"` 再提交即可生成唯一草稿目录。用 GUI 打开响应中的 `sequence_path`，检查模块配置、精度和待确认项目。每次 stage 都生成新包。预检成功不保证仪表就绪，`deferred_checks` 中的模块命令必须在本机启用模块后复核。未启用的模块扫描会被拒绝，因为无法从声明确认点数。
+
+## 查询和数据读取
+
+| 路径，相对于 /api/v1 | 用途 |
+| --- | --- |
+| GET /status、GET /capabilities | 仪表、模块、采样状态和静态配置摘要 |
+| GET /events?active_only=false&limit=100 | 进程内最近 500 条事件或变更，默认只列活动告警 |
+| POST /jobs、GET /jobs/{job_id} | JSON 预检与草稿，查询已记录的结果 |
+| GET /audit?limit=100 | SQLite WAL 保存最近 5,000 条作业记录，含预检失败 |
+| GET /runs?limit=50、GET /runs/{run_id} | 运行目录与可下载文件，后续页传入 cursor |
+| GET /runs/{run_id}/data/summary?file=sample.dat&tail=20 | DAT 表头、列名、已提交行数与最多 200 行末尾记录 |
+| GET /runs/{run_id}/files/{rel_path} | DAT、events.dat 和 rawdata 的字节下载，支持单段 Range、If-Range 和 If-Match |
+
+本机 API 启用时会在写完每行后刷新文件，可能增加写盘开销。活动文件单次最多返回 1 MiB，收到 206 时按 X-Next-Offset 续传，代际变化返回 412。已关闭的文件按 64 KiB 流式传输。历史摘要按顺序扫描 CSV，以正确处理带换行的引号字段。进程重启后旧文件清单中的行数为 null，可通过摘要查询。代际只在本次进程内跟踪，重启后应重新下载。
+
+## 本次范围
+
+- 可选的 `[api]` 字段包括 `sequence_directories`、`inbox_directory`、`state_directory`、`max_body_bytes` 和固定为 false 的 `allow_external_seq_paths`。默认目录依次为 sequences 与 examples、sequences/inbox、.openlab_api。请求上限 1 MiB，最多 16 个子文件、8 层调用、10 万扫描点、20 万步。预检在 HTTP 工作线程检查 5 秒预算，无法强制中断单次阻塞的文件操作。
+- 只在可信本机目录试用。Windows 对下载及子序列读取核对最终句柄，对会话凭据使用创建时私有 DACL。草稿和 SQLite 目录依赖本机文件系统权限，尚未完成所有并发路径替换攻击场景的验证。
+- 未实现自动运行、本地审批、硬件写入幂等和恢复、Relay 或 MCP。不要直接复制 RFC 中包含这些选项的完整 TOML。关闭时设为 `mode = "off"` 后重启。
+- 配套 [OpenLab Skill](../skills/openlab-local/SKILL.md) 随源码提供，不会安装到用户全局目录。

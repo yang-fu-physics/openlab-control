@@ -69,13 +69,17 @@ def _render_table(values: Mapping[str, Any], prefix: tuple[str, ...], lines: lis
         _render_table(dict(nested), prefix + (key,), lines)
 
 
+def render_settings(settings: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+    _render_table(dict(settings), (), lines)
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def save_settings(path: Path, settings: Mapping[str, Any]) -> None:
     """以 UTF-8/LF 和同目录原子替换方式保存模块设置。"""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines: list[str] = []
-    _render_table(dict(settings), (), lines)
-    text = "\n".join(lines).rstrip() + "\n"
+    text = render_settings(settings)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(text, encoding="utf-8", newline="\n")
     temporary.replace(path)

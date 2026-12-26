@@ -18,12 +18,15 @@ from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any
+from uuid import uuid4
 
 _LOGGER = logging.getLogger(__name__)
 
 from .alarm_reporting import AlarmReporter, validate_alarm_token
 from .config import AppConfig, AlarmReportingConfig, validate_alarm_reporting
 from .datafile import DatRunLogger
+from .api.server import OpenLabLocalAPI
+from .api.journal import RunFileJournal
 from .system_log import SystemLogRecorder
 from .events import EventManager
 from .models import EventNotice, RunProgress, RunState, RuntimeMessage, Severity
@@ -61,6 +64,9 @@ class RuntimeService:
         self.instruments: InstrumentManager | None = None
         self.logger: DatRunLogger | None = None
         self.engine: SequenceEngine | None = None
+        self.local_api: OpenLabLocalAPI | None = None
+        self.progress = RunProgress(RunState.IDLE)
+        self.run_instance_id: str | None = None
         self.modules: MeasurementModuleService | None = None
         self.alarm_reporter: AlarmReporter | None = None
         self.module_descriptors = (
@@ -109,7 +115,8 @@ class RuntimeService:
                 self.events,
                 self.instrument_descriptors,
             )
-            self.logger = DatRunLogger(self.config, self.events)
+            journal = RunFileJournal() if self.config.api.local.mode != "off" else None
+            self.logger = DatRunLogger(self.config, self.events, journal)
             self.modules = MeasurementModuleService(
                 self.module_descriptors,
                 self.events,
@@ -135,6 +142,8 @@ class RuntimeService:
                 RuntimeMessage("snapshots", initial_snapshots)
             )
             self._poll_task = loop.create_task(self._poll_loop())
+            if journal:
+                self.local_api = OpenLabLocalAPI(self)
         except Exception as exc:
             self.messages.put(RuntimeMessage("startup_error", str(exc)))
         finally:
@@ -203,6 +212,7 @@ class RuntimeService:
         self.messages.put(RuntimeMessage("event", notice))
 
     def _on_progress(self, progress: RunProgress) -> None:
+        self.progress = progress
         self.messages.put(RuntimeMessage("progress", progress))
 
     def _on_module_message(self, kind: str, payload: dict[str, Any]) -> None:
@@ -389,6 +399,7 @@ class RuntimeService:
         assert self.instruments is not None
         # lease 让手动 Set/Hold 在 SEQ 期间被运行时拒绝，不能只依赖 UI 按钮变灰。
         self.instruments.acquire_sequence_control()
+        self.run_instance_id = str(uuid4())
         self._sequence_task = asyncio.create_task(
             self.engine.run(document, module_settings)
         )
@@ -396,6 +407,7 @@ class RuntimeService:
             return await self._sequence_task
         finally:
             self._sequence_task = None
+            self.run_instance_id = None
             self.instruments.release_sequence_control()
 
     def pause_sequence(self) -> None:
@@ -736,6 +748,12 @@ class RuntimeService:
         )
 
         cleanup_errors: list[str] = []
+        if self.local_api is not None:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.local_api.close), 0.5)
+            except OSError as exc:
+                cleanup_errors.append(f"local_api.close: {type(exc).__name__}: {exc}")
+            self.local_api = None
         seq_budget = min(
             3.0,
             max(

@@ -40,6 +40,7 @@ from ..measurement.manifest import (
     ModuleDescriptor,
     is_valid_module_id,
 )
+from ..sequence.module_settings import module_settings_equal
 from .scaling import scaled
 from .window_sizing import fit_initial_window_width
 
@@ -186,14 +187,28 @@ class ModuleWindow(QDialog):
     ) -> None:
         """只更新 Settings 控件，不把任何值发送给模块 worker。
 
-        普通 Enable 读取模块自己的持久设置时保持干净；从 SEQ 伴随文件切换实验参数或启动恢复
+        启用可配置模块、从 SEQ 伴随文件切换实验参数或启动恢复
         上次模块配置时，``mark_unapplied`` 会明确标记为待 Apply，等待操作者确认写入仪表。
         """
 
         self.frontend.load(deepcopy(dict(settings)))
         self._baseline_settings = self.settings()
         self._dirty = mark_unapplied
-        if mark_unapplied:
+        if mark_unapplied and unapplied_message is None and not module_settings_equal(
+            settings, self._baseline_settings
+        ):
+            self.message_label.setText("Imported settings changed by frontend — not applied")
+            warning = QMessageBox(
+                QMessageBox.Icon.Warning,
+                "SEQ Module Settings Import",
+                "The module controls changed the imported settings. Check precision, "
+                "ranges and missing fields before applying. No settings were sent to the module.",
+                QMessageBox.StandardButton.Ok,
+                self,
+            )
+            warning.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            warning.open()
+        elif mark_unapplied:
             self.message_label.setText(
                 unapplied_message or "SEQ settings imported — not applied"
             )

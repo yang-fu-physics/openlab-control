@@ -3646,7 +3646,8 @@ class MainWindow(QMainWindow):
                 else:
                     window.load_settings(
                         load_settings(self._module_settings_path(module_id)),
-                        mark_unapplied=False,
+                        mark_unapplied=payload.get("settings_state") == "unapplied",
+                        unapplied_message="Module enabled — settings not yet applied",
                     )
                     window.show_in_front()
             elif state == "faulted":

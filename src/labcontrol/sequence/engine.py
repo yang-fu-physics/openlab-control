@@ -102,6 +102,7 @@ class SequenceEngine:
             dict[str, float],
         ] | None = None
         self._called_sequences: dict[Path, ParseResult] = {}
+        self._checkpoint_count = 0
         self.events.subscribe_occurrences(self._on_event)
 
     def _on_event(self, notice: EventNotice) -> None:
@@ -498,9 +499,9 @@ class SequenceEngine:
                     "INVALID_SEQUENCE_PARAMETER",
                     self._current_path,
                 )
-            label = format_command(command)
+            label = format_command(command)[:512]
             path = prefix + [f"{index}:{label}"]
-            self._current_path = " / ".join(path)
+            self._current_path = " / ".join(path)[:512]
             if not command.enabled:
                 self.events.report(
                     Severity.INFO,
@@ -521,7 +522,7 @@ class SequenceEngine:
             )
             await self._execute_command(command, path)
             self._set_current_command(command.id)
-            self._current_path = " / ".join(path)
+            self._current_path = " / ".join(path)[:512]
             self._completed_steps += 1
             self.events.report(
                 Severity.INFO,
@@ -599,7 +600,7 @@ class SequenceEngine:
             return
         if command.type is CommandType.REMARK:
             self.events.report(
-                Severity.INFO, "sequence", "REMARK", str(p.get("text", "")), self._current_path
+                Severity.INFO, "sequence", "REMARK", str(p.get("text", ""))[:512], self._current_path
             )
             return
         if command.type is CommandType.CALL_SEQUENCE:
@@ -844,7 +845,7 @@ class SequenceEngine:
             )
 
         points, direction = self._validate_scan_points(command, panel, rate, points)
-        scan_label = format_command(command)
+        scan_label = format_command(command)[:512]
         decimals = control_decimals(kind, instrument_unit)
         executed_points = 0
         for point_index, point in enumerate(points, start=1):
@@ -855,7 +856,7 @@ class SequenceEngine:
             )
             point_path = path + [point_label]
             self._set_current_command(command.id)
-            self._current_path = " / ".join(point_path)
+            self._current_path = " / ".join(point_path)[:512]
             self._publish(f"{scan_label} ({point_label})")
             sweep_end_reached = False
             if sweep and point_index > 1:
@@ -868,7 +869,7 @@ class SequenceEngine:
                         f"{fixed_number(points[-1], decimals)} {instrument_unit}"
                     )
                     point_path = path + [point_label]
-                    self._current_path = " / ".join(point_path)
+                    self._current_path = " / ".join(point_path)[:512]
                     self._publish(f"{scan_label} ({point_label})")
             else:
                 applied = await self._run_sequence_instrument_write(
@@ -922,12 +923,12 @@ class SequenceEngine:
         await self._checkpoint()
         started = self._active_time()
         deadline = started + duration
-        scan_label = format_command(command)
+        scan_label = format_command(command)[:512]
         executed_points = 0
         for index, offset in enumerate(offsets, start=1):
             await self._checkpoint()
             if duration > 0.0 and index > 1 and self._active_time() >= deadline:
-                self._current_path = " / ".join(path)
+                self._current_path = " / ".join(path)[:512]
                 self.events.report(
                     Severity.INFO,
                     "sequence",
@@ -939,7 +940,7 @@ class SequenceEngine:
             point_label = f"time {index}/{steps}={offset:g} s"
             point_path = path + [point_label]
             self._set_current_command(command.id)
-            self._current_path = " / ".join(point_path)
+            self._current_path = " / ".join(point_path)[:512]
             self._publish(f"{scan_label} ({point_label})")
             await self._sleep_until(started + offset)
             await self._execute_commands(command.children, point_path)
@@ -988,7 +989,7 @@ class SequenceEngine:
                 f"{command.module_id}.{command.module_command_id}",
             ) from exc
         total = len(points)
-        scan_label = format_command(command)
+        scan_label = format_command(command)[:512]
         for index, point in enumerate(points, start=1):
             await self._checkpoint()
             point_text = json.dumps(
@@ -1000,7 +1001,7 @@ class SequenceEngine:
             point_label = f"point {index}/{total}={point_text}"
             point_path = path + [point_label]
             self._set_current_command(command.id)
-            self._current_path = " / ".join(point_path)
+            self._current_path = " / ".join(point_path)[:512]
             self._publish(f"{scan_label} ({point_label})")
             parameters = dict(command.params)
             parameters[spec.point_parameter] = point
@@ -1621,6 +1622,9 @@ class SequenceEngine:
         ``_instrument_wait_total``，不消耗 Settle/Wait/Scan Time 的逻辑时限。
         """
 
+        self._checkpoint_count += 1
+        if self._checkpoint_count % 32 == 0:
+            await asyncio.sleep(0)
         while True:
             self._check_control()
             await self._pause_gate.wait()
@@ -1759,7 +1763,7 @@ class SequenceEngine:
         self.progress_callback(RunProgress(
             state=self.state,
             step_path=self._current_path,
-            message=message,
+            message=message[:512],
             completed_steps=self._completed_steps,
             total_steps=self._total_steps,
             command_id=self._current_command_id,

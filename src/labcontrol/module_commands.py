@@ -456,6 +456,7 @@ class ModuleCommandSpec:
     point_unit: str = ""
     point_decimals: int | None = None
     point_limits: ModulePointLimitSpec | None = None
+    omit_scan_points_on_execute: bool = False
 
     @property
     def command_type(self) -> CommandType:
@@ -532,6 +533,8 @@ class ModuleCommandSpec:
             ],
         }
         if self.kind == "scan":
+            if self.omit_scan_points_on_execute:
+                payload["omit_scan_points_on_execute"] = True
             payload["points_field"] = self.points_field
             payload["point_parameter"] = self.point_parameter
             if self.scan_modes:
@@ -632,6 +635,7 @@ def normalize_module_commands(
                 "point_unit",
                 "point_decimals",
                 "point_limits",
+                "omit_scan_points_on_execute",
             }
         )
         if unknown:
@@ -749,6 +753,9 @@ def normalize_module_commands(
             kind,
             field_by_name,
         )
+        omit_points = raw.get("omit_scan_points_on_execute", False)
+        if not isinstance(omit_points, bool) or (omit_points and kind != "scan"):
+            raise TypeError("omit_scan_points_on_execute must be a boolean for a scan")
         spec = ModuleCommandSpec(
             normalized_module_id,
             command_id,
@@ -763,6 +770,7 @@ def normalize_module_commands(
             point_unit,
             point_decimals,
             point_limits,
+            omit_points,
         )
         # 确保 ready IPC 自身也满足严格 JSON，尤其拒绝 NaN/Infinity。
         json.dumps(spec.to_payload(), ensure_ascii=False, allow_nan=False)

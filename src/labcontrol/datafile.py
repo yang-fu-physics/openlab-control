@@ -21,6 +21,7 @@ from typing import Any, Mapping, TextIO
 
 from . import __version__
 from .config import AppConfig
+from .api.journal import RunFileJournal
 from .events import EventManager
 from .formatting import control_decimals, fixed_number
 from .models import InstrumentKind, InstrumentMetric, InstrumentSnapshot, EventNotice, Severity
@@ -49,7 +50,7 @@ class RunPaths:
 class DatRunLogger:
     """为一条 SEQ 写入模板兼容的 DAT、事件文件和可复现实验快照。"""
 
-    def __init__(self, config: AppConfig, events: EventManager) -> None:
+    def __init__(self, config: AppConfig, events: EventManager, journal: RunFileJournal | None = None) -> None:
         """订阅事件并初始化惰性文件句柄；此时尚不创建运行目录。"""
 
         self.config = config
@@ -73,6 +74,7 @@ class DatRunLogger:
         self._raw_handles: dict[tuple[Path, str], TextIO] = {}
         self._raw_writers: dict[tuple[Path, str], csv.writer] = {}
         self._pending_events: list[EventNotice] = []
+        self.journal = journal
         self.events.subscribe(self.on_event)
 
     def open_run(
@@ -176,6 +178,8 @@ class DatRunLogger:
         self._data_file_initialized = False
         self._started_monotonic = time.monotonic()
         self._last_instrument_status_monotonic = None
+        if self.journal:
+            self.journal.active = directory
         self._open_event_file(event_file)
         self._open_instrument_status_file(instrument_status_file)
         for notice in self._pending_events:
@@ -226,6 +230,12 @@ class DatRunLogger:
         if not destination.name:
             raise ValueError("Data file path must name a file")
         destination_resolved = destination.resolve()
+        managed_root = self.paths.directory.parent.resolve()
+        if (
+            destination_resolved.is_relative_to(managed_root)
+            and not destination_resolved.is_relative_to(self.paths.directory.resolve())
+        ):
+            raise ValueError("Cannot overwrite another managed run")
         module_settings_resolved = (
             self.paths.module_settings_directory.resolve()
         )
@@ -308,6 +318,17 @@ class DatRunLogger:
             if append is not None
             else self._validate_data_file_plan(path, normalized, planned_columns)
         )
+        if self.journal:
+            entry = self.journal.entry(path)
+            with entry.truncation_lock:
+                if not should_append or not entry.generation:
+                    entry.reset()
+                self._write_data_header(path, planned_columns, should_append)
+                entry.opened(self._data_handle, self._columns)
+        else:
+            self._write_data_header(path, planned_columns, should_append)
+
+    def _write_data_header(self, path: Path, planned_columns: list[str], should_append: bool) -> None:
         handle_mode = "a" if should_append else "w"
         self._data_handle = path.open(handle_mode, encoding="utf-8", newline="")
         self._data_writer = csv.writer(self._data_handle, lineterminator="\n")
@@ -587,6 +608,10 @@ class DatRunLogger:
             self._instrument_status_columns()
         )
         self._instrument_status_handle.flush()
+        if self.journal:
+            entry = self.journal.entry(path)
+            entry.reset()
+            entry.opened(self._instrument_status_handle, self._instrument_status_columns())
 
     def _instrument_status_columns(self) -> list[str]:
         """按配置顺序构造稳定且可直接导入表格软件的状态列。"""
@@ -782,7 +807,9 @@ class DatRunLogger:
             row.extend(self._metric_values(instrument.id, snapshot))
         self._instrument_status_writer.writerow(row)
         self._last_instrument_status_monotonic = now
-        if (
+        if self.journal:
+            self.journal.entry(self.paths.instrument_status_file).append(self._instrument_status_handle, row)
+        elif (
             self.config.logging.flush_every_row
             and self._instrument_status_handle is not None
         ):
@@ -832,13 +859,10 @@ class DatRunLogger:
 
         self.ensure_data_file()
         assert self._data_writer is not None
-        self._data_writer.writerow(
-            self._row(
-                snapshots,
-                module_values,
-                sequence_step,
-            )
-        )
+        row = self._row(snapshots, module_values, sequence_step)
+        self._data_writer.writerow(row)
+        if self.journal:
+            self.journal.entry(self.paths.data_file).append(self._data_handle, row)
         for module_id, values in (raw_values or {}).items():
             self._write_raw_row(module_id, values)
         self._flush_data()
@@ -864,12 +888,23 @@ class DatRunLogger:
                 data_path,
                 module_id,
             )
-            handle = path.open("a", encoding="utf-8", newline="")
+            if self.journal:
+                entry = self.journal.entry(path)
+                with entry.truncation_lock:
+                    if not entry.generation or entry.deleted:
+                        entry.reset()
+                    handle = path.open("a", encoding="utf-8", newline="")
+                    entry.opened(handle)
+            else:
+                handle = path.open("a", encoding="utf-8", newline="")
             writer = csv.writer(handle, lineterminator="\n")
             self._raw_handles[key] = handle
             self._raw_writers[key] = writer
         writer.writerow(f"{value:.17g}" for value in values)
-        if self.config.logging.flush_every_row:
+        if self.journal:
+            handle = self._raw_handles[key]
+            self.journal.entry(Path(handle.name)).append(handle)
+        elif self.config.logging.flush_every_row:
             self._raw_handles[key].flush()
 
     def _raw_sidecar_path(
@@ -930,7 +965,13 @@ class DatRunLogger:
                 descriptor.id,
             )
             if sidecar.exists():
-                sidecar.unlink()
+                if self.journal:
+                    entry = self.journal.entry(sidecar)
+                    with entry.truncation_lock:
+                        sidecar.unlink()
+                        entry.reset(deleted=True)
+                else:
+                    sidecar.unlink()
 
     def write_system_row(
         self,
@@ -939,12 +980,7 @@ class DatRunLogger:
     ) -> None:
         """写入只含系统仪表快照、不含模块结果的行。"""
 
-        self.ensure_data_file()
-        assert self._data_writer is not None
-        self._data_writer.writerow(
-            self._row(snapshots, {}, sequence_step)
-        )
-        self._flush_data()
+        self.write_measurement_row(snapshots, {}, sequence_step)
 
     def _row(
         self,
@@ -1061,6 +1097,10 @@ class DatRunLogger:
             "Timestamp(s)", "ISO8601", "Severity", "Source", "Code", "State", "Count", "Context", "Message"
         ])
         self._event_handle.flush()
+        if self.journal:
+            entry = self.journal.entry(path)
+            entry.reset()
+            entry.opened(self._event_handle)
 
     def on_event(self, notice: EventNotice) -> None:
         """接收事件；运行目录建立前先排队，之后立即落盘。"""
@@ -1094,7 +1134,9 @@ class DatRunLogger:
             event.context,
             event.message,
         ])
-        if self._event_handle is not None:
+        if self.journal:
+            self.journal.entry(self.paths.event_file).append(self._event_handle)
+        elif self._event_handle is not None:
             self._event_handle.flush()
 
     def _flush_data(self) -> None:
@@ -1147,6 +1189,8 @@ class DatRunLogger:
             first_error = first_error or failure
         self._event_handle = None
         self._event_writer = None
+        if self.journal:
+            self.journal.close()
         if first_error is not None:
             raise first_error
 
