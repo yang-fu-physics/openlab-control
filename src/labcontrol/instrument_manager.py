@@ -144,7 +144,9 @@ def control_block_reason(
             if state.activity is InstrumentActivity.FAULT:
                 return f"{panel.display_name} is unavailable"
             if state.hold_unconfirmed:
-                return f"{panel.display_name} Hold target has not been confirmed"
+                return f"{panel.display_name} target has not been confirmed"
+            if state.target_write_in_progress:
+                return f"{panel.display_name} target change is in progress"
             if (
                 state.stability is StabilityState.STALE
                 or snapshot.stability is StabilityState.STALE
@@ -581,7 +583,7 @@ class InstrumentManager:
                     control_key in self._pending_hold_readbacks
                     or control_key in self._holds_in_progress
                 ):
-                    return f"{panel.display_name} Hold target has not been confirmed"
+                    return f"{panel.display_name} target has not been confirmed"
                 if control_key in self._sets_in_progress:
                     return f"{panel.display_name} target change is in progress"
         return control_block_reason(self.config, self.latest)
@@ -2225,6 +2227,7 @@ class InstrumentManager:
                             (state, state.target_pending_readback, state.stability)
                         )
                         state.target_pending_readback = True
+                        state.target_write_in_progress = True
                         if state.stability is StabilityState.STABLE:
                             state.stability = StabilityState.SETTLING
                 if snapshot_before.stability is StabilityState.STABLE:
@@ -2266,6 +2269,7 @@ class InstrumentManager:
                 raise
             except InstrumentError as exc:
                 if self._uncertain_write_error(exc):
+                    self._invalidate_hold_target(control_key)
                     await self._fault_uncertain_write(
                         instrument_id,
                         "set_target",
@@ -2278,17 +2282,19 @@ class InstrumentManager:
                         instrument_id,
                     ) from exc
                 if entered_write:
-                    self._expected_targets.pop(control_key, None)
-                    self._expected_rates.pop(control_key, None)
+                    self._invalidate_hold_target(control_key)
                     self._mark_snapshot_unavailable(
                         instrument_id, InstrumentConnectionState.CONNECTED, str(exc)
                     )
                 self.events.report(Severity.ERROR, instrument_id, exc.code, str(exc), exc.context)
                 raise
+            except asyncio.CancelledError:
+                if entered_write:
+                    self._invalidate_hold_target(control_key)
+                raise
             except Exception as exc:
                 if entered_write:
-                    self._expected_targets.pop(control_key, None)
-                    self._expected_rates.pop(control_key, None)
+                    self._invalidate_hold_target(control_key)
                     self._mark_snapshot_unavailable(
                         instrument_id, InstrumentConnectionState.CONNECTED, str(exc)
                     )
@@ -2306,6 +2312,7 @@ class InstrumentManager:
                     state = snapshot.controls.get(panel.id)
                     if state is not None:
                         state.target_pending_readback = True
+                        state.target_write_in_progress = False
                         state.hold_unconfirmed = False
             # 写入成功不能替代故障后的完整有效轮询。
             if (
@@ -2343,11 +2350,21 @@ class InstrumentManager:
         finally:
             if entered_write:
                 self._sets_in_progress.discard(control_key)
+                current_snapshot = self.latest.get(instrument_id)
+                for candidate_snapshot in (snapshot_before, current_snapshot):
+                    if candidate_snapshot is None:
+                        continue
+                    for panel in self._controller_panels(self.instrument_configs[instrument_id]):
+                        if panel.control_id != control:
+                            continue
+                        state = candidate_snapshot.controls.get(panel.id)
+                        if state is not None:
+                            state.target_write_in_progress = False
                 if (
                     rejected_cleanly
                     and not succeeded
                     and snapshot_before is not None
-                    and self.latest.get(instrument_id) is snapshot_before
+                    and current_snapshot is snapshot_before
                 ):
                     for state, prev_pending, prev_stability in previous_control_flags:
                         state.target_pending_readback = prev_pending

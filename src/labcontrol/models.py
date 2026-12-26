@@ -99,6 +99,7 @@ class InstrumentControlState:
     ready: bool | None = None
     use_commanded_target: bool = False
     target_pending_readback: bool = False
+    target_write_in_progress: bool = False
     hold_unconfirmed: bool = False
 
 

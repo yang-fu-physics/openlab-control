@@ -97,6 +97,10 @@ class SequenceEngine:
         self._call_stack: list[Path] = []
         self._requested_targets: dict[str, float] = {}
         self._failed_sets: set[str] = set()
+        self._delay_target_monitor: tuple[
+            tuple[tuple[str, InstrumentPanelConfig], ...],
+            dict[str, float],
+        ] | None = None
         self._called_sequences: dict[Path, ParseResult] = {}
         self.events.subscribe_occurrences(self._on_event)
 
@@ -139,6 +143,7 @@ class SequenceEngine:
         self._called_sequences.clear()
         self._requested_targets.clear()
         self._failed_sets.clear()
+        self._delay_target_monitor = None
         self._call_depth = 0
         self._current_command_id = ""
         if document.path is not None:
@@ -1260,6 +1265,30 @@ class SequenceEngine:
             if command.params.get(option) is True
         )
 
+    def _confirm_targets_snapshot(
+        self,
+        targets: tuple[tuple[str, InstrumentPanelConfig], ...],
+        mismatches: dict[str, float],
+    ) -> bool:
+        """核对参与等待的通道当前快照目标是否仍与本轮请求一致。"""
+
+        all_confirmed = True
+        for instrument_id, panel in targets:
+            snapshot = self.instruments.latest.get(instrument_id)
+            state = None if snapshot is None else snapshot.controls.get(panel.id)
+            if snapshot is None or state is None or state.target_pending_readback:
+                continue
+            if not self._target_confirmed(
+                panel,
+                state.target,
+                self._requested_targets.get(panel.key),
+                snapshot.timestamp,
+                state.stability is StabilityState.STABLE,
+                mismatches,
+            ):
+                all_confirmed = False
+        return all_confirmed
+
     async def _execute_wait(self, command: Command) -> None:
         """仅真正未设目标的通道可以跳过等待。"""
 
@@ -1288,7 +1317,21 @@ class SequenceEngine:
                 f"{format_command(command)} (Delay {fixed_number(delay_seconds, 1)} secs)"
             )
         if delay_seconds > 0.0 or not targets:
-            await self._interruptible_sleep(delay_seconds)
+            checked_targets = tuple(targets)
+            delay_mismatches: dict[str, float] = {}
+            previous_monitor = self._delay_target_monitor
+            if checked_targets:
+                self._delay_target_monitor = (checked_targets, delay_mismatches)
+            try:
+                await self._interruptible_sleep(delay_seconds)
+                while checked_targets and not self._confirm_targets_snapshot(
+                    checked_targets, delay_mismatches
+                ):
+                    await self._interruptible_sleep(
+                        self.config.control_poll_interval_seconds
+                    )
+            finally:
+                self._delay_target_monitor = previous_monitor
 
     async def _wait_for_stability(
         self,
@@ -1592,6 +1635,11 @@ class SequenceEngine:
                     self._publish(
                         "Primary instrument communication restored"
                     )
+                if self._delay_target_monitor is not None:
+                    monitored_targets, monitored_mismatches = self._delay_target_monitor
+                    self._confirm_targets_snapshot(
+                        monitored_targets, monitored_mismatches
+                    )
                 return
             if not self._waiting_for_instruments:
                 self._waiting_for_instruments = True
@@ -1631,9 +1679,10 @@ class SequenceEngine:
                 )
 
     def _ensure_sequence_write_allowed(self) -> None:
-        """在取得仪表锁后、实际下发硬件写指令前复核 Stop/Error/Pause/就绪态。"""
+        """在取得仪表锁后、实际下发硬件写指令前复核 Stop/Error/Pause/就绪态与目标有效性。"""
 
         self._check_control()
+        self._check_requested_targets_available()
         if not self._pause_gate.is_set() or not bool(
             getattr(self.instruments, "control_ready", True)
         ):

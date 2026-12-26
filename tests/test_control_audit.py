@@ -1441,3 +1441,228 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                             1,
                         )
                 self.assertEqual(error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+    async def test_set_target_unclassified_error_invalidates_pending_hold_and_blocks_wait(self) -> None:
+        commanded_reading = {
+            "value": 290.0,
+            "controls": {
+                "main": {
+                    "use_commanded_target": True,
+                    "ready": False,
+                    "moving": True,
+                }
+            },
+        }
+        self.temp.read_status = AsyncMock(return_value=commanded_reading)
+        await self.manager.set_target("temperature", 290.0, 5.0, control="main")
+        await self.manager.poll_all()
+
+        # 先制造一个暂存的 Hold 命令（Hold 成功但非通信回读失败）。
+        self.temp.hold = AsyncMock(return_value={"target": 298.5, "rate": 1.0})
+        with patch.object(
+            self.temp,
+            "read_status",
+            AsyncMock(side_effect=InstrumentError("glitch", "QD_TEMPERATURE")),
+        ):
+            with self.assertRaises(InstrumentError):
+                await self.manager.hold_instrument("temperature", control="main")
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_commands)
+
+        # 随后 Set 进入后端写入后抛出未分类异常：必须清除暂存 Hold 命令，且下次轮询保持未确认，不能放行 Wait For。
+        with patch.object(
+            self.temp,
+            "set_target",
+            AsyncMock(
+                side_effect=InstrumentError(
+                    "RuntimeError: failed after writing 240 K",
+                    "UNHANDLED_INSTRUMENT_EXCEPTION",
+                    "set_target",
+                )
+            ),
+        ):
+            with self.assertRaises(InstrumentError) as error:
+                await self.manager.set_target("temperature", 240.0, 5.0, control="main")
+        self.assertEqual(error.exception.code, "UNHANDLED_INSTRUMENT_EXCEPTION")
+        self.assertNotIn(("temperature", "main"), self.manager._pending_hold_commands)
+        self.assertIn(("temperature", "main"), self.manager._pending_hold_readbacks)
+        self.assertFalse(self.manager.control_ready)
+
+        polled = (await self.manager.poll_all())["temperature"]
+        self.assertIsNone(polled.target)
+        self.assertTrue(polled.controls["main"].hold_unconfirmed)
+        self.assertFalse(self.manager.control_ready)
+        with self.assertRaises(InstrumentError) as wait_error:
+            await self.engine._execute_wait(
+                Command(CommandType.WAIT, {"wait_temperature": True})
+            )
+        self.assertEqual(wait_error.exception.code, "CONTROL_TARGET_UNAVAILABLE")
+
+    async def test_wait_delay_detects_target_change_and_prevents_measure(self) -> None:
+        self.modules.measure_all = AsyncMock()
+        sample = self.manager.latest["temperature"]
+        state = sample.controls["main"]
+        sample.current = 300.0
+        sample.target = 300.0
+        sample.stability = StabilityState.STABLE
+        state.current = 300.0
+        state.target = 300.0
+        state.stability = StabilityState.STABLE
+
+        async def mutate_during_delay() -> None:
+            await asyncio.sleep(0.05)
+            sample.timestamp = time.monotonic()
+            sample.current = 290.0
+            sample.target = 290.0
+            sample.stability = StabilityState.STABLE
+            state.current = 290.0
+            state.target = 290.0
+            state.stability = StabilityState.STABLE
+
+        self.engine._wait_for_stability = AsyncMock()
+        doc = SequenceDocument([
+            Command(CommandType.SET_TEMPERATURE, {"target": 300.0, "rate": 5.0}),
+            Command(CommandType.WAIT, {"wait_temperature": True, "seconds": 0.4}),
+            Command(CommandType.MEASURE),
+        ])
+        # 让 Set 后的首次轮询确认 300 K 并进入 STABLE，再在 Delay 期间改设到 290 K。
+        original_set = self.manager.set_target
+
+        async def set_and_stabilize(*args, **kwargs):
+            ok = await original_set(*args, **kwargs)
+            sample.timestamp = time.monotonic()
+            state.target_pending_readback = False
+            sample.stability = StabilityState.STABLE
+            state.stability = StabilityState.STABLE
+            return ok
+
+        mutator = asyncio.create_task(mutate_during_delay())
+        try:
+            with patch.object(self.manager, "set_target", side_effect=set_and_stabilize):
+                result = await asyncio.wait_for(self.engine.run(doc), 3)
+        finally:
+            await mutator
+        self.assertEqual(result, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_MISMATCH", self.codes)
+        self.modules.measure_all.assert_not_awaited()
+
+    async def test_queued_seq_write_rejects_target_lost_while_waiting_for_lock(self) -> None:
+        gate = self.manager._operation_gates["temperature"]
+        poll_holding = asyncio.Event()
+        release_poll = asyncio.Event()
+        original_read_status = self.temp.read_status
+
+        async def blocking_poll_losing_target():
+            poll_holding.set()
+            await release_poll.wait()
+            reading = dict(await original_read_status())
+            reading["target"] = None
+            return reading
+
+        writes = []
+        original_set = self.temp.set_target
+
+        async def record_write(value, rate, mode="Settle", *, control):
+            writes.append(value)
+            return await original_set(value, rate, mode, control=control)
+
+        doc = SequenceDocument([
+            Command(CommandType.SET_TEMPERATURE, {"target": 300.0, "rate": 5.0}),
+            Command(CommandType.SET_TEMPERATURE, {"target": 200.0, "rate": 5.0}),
+        ])
+        poll_task: asyncio.Task[object] | None = None
+        original_manager_set = self.manager.set_target
+
+        async def set_then_start_poll(instrument_id, value, rate, mode="Settle", *, control, origin="sequence"):
+            nonlocal poll_task
+            applied = await original_manager_set(
+                instrument_id, value, rate, mode, control=control, origin=origin
+            )
+            if value == 300.0 and poll_task is None:
+                poll_task = asyncio.create_task(self.manager.poll_all())
+                await poll_holding.wait()
+            return applied
+
+        with (
+            patch.object(self.temp, "read_status", side_effect=blocking_poll_losing_target),
+            patch.object(self.temp, "set_target", side_effect=record_write),
+            patch.object(self.manager, "set_target", side_effect=set_then_start_poll),
+        ):
+            run_task = asyncio.create_task(self.engine.run(doc))
+            await poll_holding.wait()
+            for _ in range(20):
+                if gate._waiters:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(gate._waiters)
+            release_poll.set()
+            assert poll_task is not None
+            await poll_task
+            state = await asyncio.wait_for(run_task, 3)
+
+        self.assertEqual(state, RunState.FAULTED)
+        self.assertIn("CONTROL_TARGET_UNAVAILABLE", self.codes)
+        self.assertEqual(writes, [300.0])
+
+    async def test_shared_control_block_reason_matches_runtime_during_manual_set(self) -> None:
+        from concurrent.futures import Future
+        from labcontrol.instrument_manager import control_block_reason
+
+        write_entered = asyncio.Event()
+        release_write = asyncio.Event()
+        original_set = self.temp.set_target
+
+        async def blocking_set(value, rate, mode="Settle", *, control):
+            write_entered.set()
+            await release_write.wait()
+            return await original_set(value, rate, mode, control=control)
+
+        with patch.object(self.temp, "set_target", side_effect=blocking_set):
+            task = asyncio.create_task(
+                self.manager.set_target(
+                    "temperature", 250.0, 5.0, control="main", origin="manual"
+                )
+            )
+            await write_entered.wait()
+            # 写入进行中：共享函数与运行时检查都必须返回阻塞原因。
+            runtime_reason = self.manager.control_block_reason()
+            shared_reason = control_block_reason(self.config, self.manager.snapshots())
+            self.assertIsNotNone(runtime_reason)
+            self.assertEqual(shared_reason, runtime_reason)
+            release_write.set()
+            self.assertTrue(await task)
+
+        # 写入完成后（即使尚未收到下一次状态轮询，target_pending_readback 仍为 True），非阻塞 Set 允许 Run。
+        self.assertTrue(self.manager.latest["temperature"].controls["main"].target_pending_readback)
+        self.assertFalse(self.manager.latest["temperature"].controls["main"].target_write_in_progress)
+        self.assertIsNone(self.manager.control_block_reason())
+        self.assertIsNone(control_block_reason(self.config, self.manager.snapshots()))
+
+        # MainWindow 发起主控手动 Set 后立即禁用 Run，Future 完成后立即恢复可用。
+        manual_future: Future[bool] = Future()
+        fake_button = SimpleNamespace(
+            enabled=True,
+            tooltip="",
+            setEnabled=lambda value: setattr(fake_button, "enabled", value),
+            setToolTip=lambda text: setattr(fake_button, "tooltip", text),
+        )
+        fake_status_bar = SimpleNamespace(showMessage=lambda *args, **kwargs: None)
+        fake_window = SimpleNamespace(
+            config=self.config,
+            TERMINAL_STATES=MainWindow.TERMINAL_STATES,
+            current_run_state=RunState.IDLE,
+            _pending_run=None,
+            current_snapshots=self.manager.snapshots(),
+            run_button=fake_button,
+            _pending_manual_operations=[],
+            _pending_primary_manual_writes=[],
+            runtime=SimpleNamespace(set_target=lambda *a, **kw: manual_future),
+            statusBar=lambda: fake_status_bar,
+        )
+        fake_window._primary_manual_write_label = MainWindow._primary_manual_write_label.__get__(fake_window)
+        fake_window._update_run_availability = MainWindow._update_run_availability.__get__(fake_window)
+        MainWindow._manual_set_target(fake_window, "temperature", "main", 250.0, 5.0, None)
+        self.assertFalse(fake_button.enabled)
+        self.assertIn("target change is in progress", fake_button.tooltip)
+        manual_future.set_result(True)
+        MainWindow._check_pending_manual_operations(fake_window)
+        self.assertTrue(fake_button.enabled)

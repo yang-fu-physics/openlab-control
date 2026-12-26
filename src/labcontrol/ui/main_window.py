@@ -391,6 +391,7 @@ class MainWindow(QMainWindow):
         ] = {}
         self._minimized_module_windows: set[str] = set()
         self._pending_manual_operations: list[tuple[object, str, ManualControlDialog | None]] = []
+        self._pending_primary_manual_writes: list[tuple[object, str]] = []
         self.alert_dialogs: dict[str, AlertDialog] = {}
         self.run_directory: Path | None = None
         self.trend_dialog = TrendDialog(self)
@@ -2935,6 +2936,14 @@ class MainWindow(QMainWindow):
                 if dialog is not None:
                     dialog.accept()
         self._pending_manual_operations = remaining
+        pending_writes = [
+            item
+            for item in self._pending_primary_manual_writes
+            if not item[0].done()
+        ]
+        if len(pending_writes) != len(self._pending_primary_manual_writes):
+            self._pending_primary_manual_writes = pending_writes
+            self._update_run_availability()
 
     def _check_pending_run(self) -> None:
         if self._pending_run is None:
@@ -3069,6 +3078,23 @@ class MainWindow(QMainWindow):
         )
         self.high_field_action.setVisible(True)
 
+    def _primary_manual_write_label(
+        self,
+        instrument_id: str,
+        control: str,
+        action: str,
+    ) -> str | None:
+        for panel in self.config.panels:
+            if (
+                panel.enabled
+                and panel.template == "controller"
+                and panel.role != "none"
+                and panel.instrument_id == instrument_id
+                and panel.control_id == control
+            ):
+                return f"{panel.display_name} {action}"
+        return None
+
     def _update_run_availability(self) -> None:
         if (
             self.current_run_state not in self.TERMINAL_STATES
@@ -3076,7 +3102,17 @@ class MainWindow(QMainWindow):
         ):
             self.run_button.setEnabled(False)
             return
-        reason = control_block_reason(self.config, self.current_snapshots)
+        pending_writes = [
+            item
+            for item in getattr(self, "_pending_primary_manual_writes", ())
+            if not item[0].done()
+        ]
+        if hasattr(self, "_pending_primary_manual_writes"):
+            self._pending_primary_manual_writes = pending_writes
+        if pending_writes:
+            reason: str | None = pending_writes[0][1]
+        else:
+            reason = control_block_reason(self.config, self.current_snapshots)
         self.run_button.setEnabled(not reason)
         self.run_button.setToolTip(
             reason
@@ -4043,6 +4079,12 @@ class MainWindow(QMainWindow):
                 dialog,
             )
         )
+        write_reason = self._primary_manual_write_label(
+            instrument_id, control, "target change is in progress"
+        )
+        if write_reason is not None:
+            self._pending_primary_manual_writes.append((future, write_reason))
+            self._update_run_availability()
         self.statusBar().showMessage(f"Sending target to {instrument_id}...")
 
     def _manual_hold_instrument(
@@ -4057,6 +4099,12 @@ class MainWindow(QMainWindow):
         self._pending_manual_operations.append(
             (future, f"Hold Current confirmed for {instrument_id}", None)
         )
+        hold_reason = self._primary_manual_write_label(
+            instrument_id, control, "Hold is in progress"
+        )
+        if hold_reason is not None:
+            self._pending_primary_manual_writes.append((future, hold_reason))
+            self._update_run_availability()
         self.statusBar().showMessage(f"Requesting Hold Current for {instrument_id}...")
 
     def _manual_instrument_action(
