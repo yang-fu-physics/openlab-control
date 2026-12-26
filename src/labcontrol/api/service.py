@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import tomllib
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict
+from threading import Lock
 from uuid import uuid4
 
 from .planning import ApiError, digest
@@ -26,12 +28,19 @@ class ControlApiService:
         state = checked(root, root / relative(self.config.api.state_directory))
         state.mkdir(parents=True, exist_ok=True)
         self.db = checked(root, state / "journal.sqlite")
+        self._stage_lock = Lock()
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY, job_id TEXT UNIQUE, created_at REAL,
                 action TEXT, state TEXT, result TEXT)"""
+            )
+
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS stage_keys(
+                key_sha256 TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
+                job_id TEXT UNIQUE NOT NULL, result TEXT)"""
             )
 
     async def snapshot(self, status):
@@ -74,7 +83,6 @@ class ControlApiService:
             return modules, specs
         reason = runtime.instruments.control_block_reason()
         directory = runtime.logger.journal.active
-        phase = runtime.engine.state.value if runtime._sequence_task else "idle"
         readings = {
             k: dict(
                 current=v.current,
@@ -87,7 +95,7 @@ class ControlApiService:
         }
         return dict(
             online=True,
-            phase=phase,
+            phase=runtime.phase.value,
             progress=asdict(runtime.progress),
             run_instance_id=runtime.run_instance_id,
             run_id=directory.name if directory else None,
@@ -139,36 +147,83 @@ class ControlApiService:
                 m["saved_settings"] = {}
         return {**static, "static_config_sha256": sha, "modules": modules}, specs
 
+    def _stage_request(self, key_hash, request_hash, job_id=None):
+        # A committed reservation without a result must never create a second bundle.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            if job_id is not None:
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT request_sha256,job_id,result FROM stage_keys WHERE key_sha256=?",
+                (key_hash,),
+            ).fetchone()
+            if row:
+                if row[0] != request_hash:
+                    raise ApiError(
+                        "IDEMPOTENCY_KEY_CONFLICT", "Key already used for another draft", 409
+                    )
+                if row[2] is None:
+                    raise ApiError(
+                        "STAGE_RESULT_UNKNOWN",
+                        "Check inbox before retrying",
+                        409,
+                        {"job_id": row[1]},
+                    )
+                return json.loads(row[2])
+            if job_id is not None:
+                db.execute(
+                    "INSERT INTO stage_keys(key_sha256,request_sha256,job_id) VALUES(?,?,?)",
+                    (key_hash, request_hash, job_id),
+                )
+
     def submit(self, job):
         action = job.get("action")
-        key = uuid4().hex
+        job_id = uuid4().hex
+        keyed = action == "stage" and "idempotency_key" in job
         try:
             if action not in ("preflight", "stage"):
                 raise ApiError("WRITE_FORBIDDEN", "Only preflight and stage are enabled", 403)
+            if keyed:
+                key = job["idempotency_key"]
+                if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,256}", key):
+                    raise ApiError(
+                        "INVALID_IDEMPOTENCY_KEY", "Expected 1..256 printable ASCII characters", 400
+                    )
+                key_hash, request_hash = digest(key), digest(job)
+                with self._stage_lock:
+                    previous = self._stage_request(key_hash, request_hash)
+                if previous is not None:
+                    return previous
+
             caps, specs = self.capabilities()
-            result = Preflight(self.runtime.engine, caps, specs).submit(job)
+            plan = Preflight(self.runtime.engine, caps, specs)
+            result = plan.validate(job)
+            result["job_id"] = job_id
+            # Validation can run concurrently. Only publication of keyed drafts is serialized.
+            with self._stage_lock if keyed else nullcontext():
+                if keyed:
+                    previous = self._stage_request(key_hash, request_hash, job_id)
+                    if previous is not None:
+                        return previous
+                if action == "stage":
+                    plan.stage(job, result)
+                self.record(job_id, action, result)
+            return result
         except (ApiError, ValueError, TypeError, OSError, RecursionError, OverflowError) as exc:
             error = exc if isinstance(exc, ApiError) else ApiError("INVALID_JOB", str(exc))
-            self.record(key, action, dict(state="failed", code=error.code))
+            self.record(job_id, action, dict(state="failed", code=error.code))
             if error is exc:
                 raise
             raise error from exc
-        result["job_id"] = key
-        self.record(key, action, result)
-        return result
 
-    def record(self, key, action, result):
+    def record(self, job_id, action, result):
+        payload = json.dumps(result, allow_nan=False)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute(
                 "INSERT INTO audit(job_id,created_at,action,state,result) VALUES(?,?,?,?,?)",
-                (
-                    key,
-                    time.time(),
-                    str(action)[:32],
-                    result["state"],
-                    json.dumps(result, allow_nan=False),
-                ),
+                (job_id, time.time(), str(action)[:32], result["state"], payload),
             )
+            if result["state"] == "staged":
+                db.execute("UPDATE stage_keys SET result=? WHERE job_id=?", (payload, job_id))
             db.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id)-5000 FROM audit)")
 
     def audit(self, limit):
@@ -186,7 +241,13 @@ class ControlApiService:
 
     def job(self, key):
         with closing(sqlite3.connect(self.db)) as db:
-            row = db.execute("SELECT result FROM audit WHERE job_id=?", (key,)).fetchone()
+            row = db.execute(
+                "SELECT result FROM audit WHERE job_id=? UNION ALL "
+                "SELECT result FROM stage_keys WHERE job_id=?",
+                (key, key),
+            ).fetchone()
             if not row:
                 raise ApiError("JOB_NOT_FOUND", key, 404)
+            if row[0] is None:
+                return {"job_id": key, "state": "result_unknown"}
             return json.loads(row[0])

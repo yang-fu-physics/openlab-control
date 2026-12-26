@@ -162,6 +162,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(job, dict):
                 raise ApiError("INVALID_JOB", "Expected an object", 400)
             json.dumps(job, allow_nan=False, ensure_ascii=False).encode()
+            keys = h.get_all("Idempotency-Key", [])
+            if keys:
+                if len(keys) != 1 or job.get("idempotency_key", keys[0]) != keys[0]:
+                    raise ApiError("INVALID_IDEMPOTENCY_KEY", "Conflicting idempotency keys", 400)
+                job["idempotency_key"] = keys[0]
             return service.submit(job)
         match route:
             case ["capabilities"]:

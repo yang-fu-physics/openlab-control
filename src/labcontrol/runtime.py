@@ -29,11 +29,12 @@ from .api.server import OpenLabLocalAPI
 from .api.journal import RunFileJournal
 from .system_log import SystemLogRecorder
 from .events import EventManager
-from .models import EventNotice, RunProgress, RunState, RuntimeMessage, Severity
+from .models import EventNotice, RunProgress, RunState, RuntimeMessage, RuntimePhase, Severity
 from .measurement.manifest import ModuleDescriptor, discover_modules
 from .measurement.service import MeasurementModuleService
 from .instruments.manifest import SystemInstrumentDescriptor, discover_system_instruments
 from .instrument_manager import InstrumentManager
+from .instruments.base import InstrumentError
 from .sequence.engine import SequenceEngine
 from .sequence.model import SequenceDocument
 from .system_instrument_commands import (
@@ -67,6 +68,10 @@ class RuntimeService:
         self.local_api: OpenLabLocalAPI | None = None
         self.progress = RunProgress(RunState.IDLE)
         self.run_instance_id: str | None = None
+        self.phase = RuntimePhase.IDLE
+        self._in_flight_manual_ops = 0
+        self._closing = False
+        self._preparation_error = ""
         self.modules: MeasurementModuleService | None = None
         self.alarm_reporter: AlarmReporter | None = None
         self.module_descriptors = (
@@ -105,6 +110,7 @@ class RuntimeService:
             popup_errors=self.config.alarms.popup_errors,
         )
         self.events.subscribe(self._on_event)
+        self.events.subscribe_occurrences(self._watch_preparation)
         self.alarm_reporter = self._new_alarm_reporter(self.config.alarms.reporting)
         self.events.subscribe(self._report_alarm_notice)
         # 报警线程先启动，但它只订阅事件，不参与任何仪表安全决策。
@@ -211,7 +217,18 @@ class RuntimeService:
     def _on_event(self, notice: EventNotice) -> None:
         self.messages.put(RuntimeMessage("event", notice))
 
+    def _watch_preparation(self, notice: EventNotice) -> None:
+        if self.phase is RuntimePhase.PREPARING and notice.event.severity is Severity.ERROR:
+            self._preparation_error = notice.event.message or notice.event.code
+
+    def _set_phase(self, phase: RuntimePhase) -> None:
+        if self.phase is not phase:
+            self.phase = phase
+            self.messages.put(RuntimeMessage("runtime_phase", phase))
+
     def _on_progress(self, progress: RunProgress) -> None:
+        if progress.state in (RunState.RUNNING, RunState.PAUSED, RunState.STOPPING):
+            self._set_phase(RuntimePhase(progress.state.value))
         self.progress = progress
         self.messages.put(RuntimeMessage("progress", progress))
 
@@ -377,38 +394,95 @@ class RuntimeService:
                 self.events.report(Severity.WARNING, "system_log", "SYSTEM_LOG_WRITE_FAILED", error, str(self.system_log.path))
                 return
 
+    def _require_idle(self) -> None:
+        if self.phase is not RuntimePhase.IDLE or self._closing:
+            raise InstrumentError("The runtime is busy", "RUNTIME_BUSY")
+
+    @staticmethod
+    async def _finish_write(operation, *args, **kwargs):
+        # Cancelling a Future does not stop a worker IPC request already in flight.
+        task = asyncio.create_task(operation(*args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
+    async def _manual_write(self, operation, *args, **kwargs):
+        # 同一个 loop 中检查并计数，第一次 await 之前没有可插入 Run 的空隙。
+        self._require_idle()
+        self._in_flight_manual_ops += 1
+        try:
+            return await self._finish_write(operation, *args, **kwargs)
+        finally:
+            self._in_flight_manual_ops -= 1
+
+    def _submit_write(self, operation, *args, **kwargs) -> Future[Any]:
+        return self._submit(self._manual_write(operation, *args, **kwargs))
+
     def run_sequence(
         self,
         document: SequenceDocument,
         module_settings: dict[str, dict[str, object]] | None = None,
+        *,
+        apply_modules: tuple[str, ...] = (),
     ) -> Future[Any]:
         return self._submit(
-            self._run_sequence(deepcopy(document), deepcopy(module_settings or {}))
+            self._run_sequence(deepcopy(document), deepcopy(module_settings or {}), apply_modules)
         )
+
+    def _check_preparation(self) -> None:
+        self.instruments.ensure_run_ready()
+        if self._preparation_error or any(
+            event.severity is Severity.ERROR for event in self.events.active_events()
+        ):
+            raise InstrumentError(
+                self._preparation_error or "Resolve active errors before Apply and Run",
+                "PREPARATION_ERROR",
+            )
+        if self.instruments._event_response_target_locks:
+            raise InstrumentError("Event response still holds control", "EVENT_RESPONSE_LOCKED")
+
+    async def _apply_for_run(self, module_id: str, settings: dict[str, object]) -> None:
+        # Recheck after task scheduling, immediately before entering configure().
+        if self.phase is RuntimePhase.PREPARING:
+            self._check_preparation()
+            await self.modules.apply_settings(module_id, settings)
 
     async def _run_sequence(
         self,
         document: SequenceDocument,
         module_settings: dict[str, dict[str, object]],
-    ) -> Any:
-        """持有 sequence control lease 运行 SEQ，并在任何退出路径释放 lease。"""
-
-        if self._sequence_task is not None and not self._sequence_task.done():
-            raise RuntimeError("A sequence is already running")
-        assert self.engine is not None
-        assert self.instruments is not None
-        # lease 让手动 Set/Hold 在 SEQ 期间被运行时拒绝，不能只依赖 UI 按钮变灰。
-        self.instruments.acquire_sequence_control()
-        self.run_instance_id = str(uuid4())
-        self._sequence_task = asyncio.create_task(
-            self.engine.run(document, module_settings)
-        )
+        apply_modules: tuple[str, ...],
+    ) -> RunState:
+        self._require_idle()
+        if self._in_flight_manual_ops:
+            raise InstrumentError("A manual operation is still in progress", "RUNTIME_BUSY")
+        owner = str(uuid4())
+        self.instruments.acquire_control_lease(owner)
+        self.run_instance_id = owner
+        self._sequence_task = asyncio.current_task()
+        self._preparation_error = ""
+        self.progress = RunProgress(RunState.IDLE)
         try:
-            return await self._sequence_task
+            self.logger.begin_run_events()
+            if apply_modules:
+                self._set_phase(RuntimePhase.PREPARING)
+                for module_id in apply_modules:
+                    await self._finish_write(
+                        self._apply_for_run, module_id, module_settings[module_id]
+                    )
+                    if self.phase is RuntimePhase.STOPPING:
+                        self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
+                        return RunState.STOPPED
+                self._check_preparation()
+            self._set_phase(RuntimePhase.STARTING)
+            return await self.engine.run(document, module_settings)
         finally:
             self._sequence_task = None
             self.run_instance_id = None
-            self.instruments.release_sequence_control()
+            self.instruments.release_control_lease(owner)
+            self._set_phase(RuntimePhase.IDLE)
 
     def pause_sequence(self) -> None:
         if self._loop is not None and self.engine is not None:
@@ -420,7 +494,13 @@ class RuntimeService:
 
     def stop_sequence(self) -> None:
         if self._loop is not None and self.engine is not None:
-            self._loop.call_soon_threadsafe(self.engine.request_stop, False, "Stopped by user")
+            self._loop.call_soon_threadsafe(self._stop_sequence)
+
+    def _stop_sequence(self) -> None:
+        if self.phase is RuntimePhase.PREPARING:
+            self._set_phase(RuntimePhase.STOPPING)
+        else:
+            self.engine.request_stop(False, "Stopped by user")
 
     def set_target(
         self,
@@ -432,15 +512,14 @@ class RuntimeService:
         control: str,
     ) -> Future[Any]:
         assert self.instruments is not None
-        return self._submit(
-            self.instruments.set_target(
-                instrument_id,
-                value,
-                rate_per_minute,
-                mode,
-                control=control,
-                origin="manual",
-            )
+        return self._submit_write(
+            self.instruments.set_target,
+            instrument_id,
+            value,
+            rate_per_minute,
+            mode,
+            control=control,
+            origin="manual",
         )
 
     def hold_instrument(
@@ -450,12 +529,11 @@ class RuntimeService:
         control: str,
     ) -> Future[Any]:
         assert self.instruments is not None
-        return self._submit(
-            self.instruments.hold_instrument(
-                instrument_id,
-                control=control,
-                origin="manual",
-            )
+        return self._submit_write(
+            self.instruments.hold_instrument,
+            instrument_id,
+            control=control,
+            origin="manual",
         )
 
     def instrument_action(
@@ -464,12 +542,11 @@ class RuntimeService:
         command_id: str,
     ) -> Future[Any]:
         assert self.instruments is not None
-        return self._submit(
-            self.instruments.execute_sequence_command(
-                instrument_id,
-                command_id,
-                origin="manual",
-            )
+        return self._submit_write(
+            self.instruments.execute_sequence_command,
+            instrument_id,
+            command_id,
+            origin="manual",
         )
 
     def execute_instrument_action(
@@ -481,28 +558,24 @@ class RuntimeService:
         read_only: bool = False,
     ) -> Future[dict[str, Any]]:
         assert self.instruments is not None
-        return self._submit(
-            self.instruments.execute_action(
-                instrument_id,
-                action,
-                deepcopy(dict(payload or {})),
-                read_only=read_only,
-            )
-        )
+        args = (instrument_id, action, deepcopy(dict(payload or {})))
+        if read_only:
+            return self._submit(self.instruments.execute_action(*args, read_only=True))
+        return self._submit_write(self.instruments.execute_action, *args, read_only=False)
 
     def enable_module(self, module_id: str) -> Future[Any]:
         assert self.modules is not None
-        return self._submit(self.modules.enable(module_id))
+        return self._submit_write(self.modules.enable, module_id)
 
     def disable_module(self, module_id: str) -> Future[Any]:
         assert self.modules is not None
-        return self._submit(self.modules.disable(module_id))
+        return self._submit_write(self.modules.disable, module_id)
 
     def apply_module_settings(
         self, module_id: str, settings: dict[str, object]
     ) -> Future[Any]:
         assert self.modules is not None
-        return self._submit(self.modules.apply_settings(module_id, settings))
+        return self._submit_write(self.modules.apply_settings, module_id, settings)
 
     def refresh_module_status(self, module_id: str) -> Future[Any]:
         assert self.modules is not None
@@ -512,12 +585,12 @@ class RuntimeService:
         self, module_id: str, name: str, payload: dict[str, object]
     ) -> Future[Any]:
         assert self.modules is not None
-        return self._submit(self.modules.action(module_id, name, payload))
+        return self._submit_write(self.modules.action, module_id, name, payload)
 
     def replace_module_descriptors(
         self, descriptors: tuple[ModuleDescriptor, ...]
     ) -> Future[Any]:
-        return self._submit(self._replace_module_descriptors(descriptors))
+        return self._submit_write(self._replace_module_descriptors, descriptors)
 
     async def _replace_module_descriptors(
         self, descriptors: tuple[ModuleDescriptor, ...]
@@ -529,7 +602,7 @@ class RuntimeService:
     def add_module_descriptor(
         self, descriptor: ModuleDescriptor
     ) -> Future[Any]:
-        return self._submit(self._add_module_descriptor(descriptor))
+        return self._submit_write(self._add_module_descriptor, descriptor)
 
     async def _add_module_descriptor(
         self, descriptor: ModuleDescriptor
@@ -539,7 +612,7 @@ class RuntimeService:
         self.module_descriptors = (*self.module_descriptors, descriptor)
 
     def remove_module_descriptor(self, module_id: str) -> Future[Any]:
-        return self._submit(self._remove_module_descriptor(module_id))
+        return self._submit_write(self._remove_module_descriptor, module_id)
 
     async def _remove_module_descriptor(self, module_id: str) -> None:
         assert self.modules is not None
@@ -708,6 +781,9 @@ class RuntimeService:
         6. 若任一步骤超时或失败，完成全部剩余清理后抛出聚合错误，绝不静默吞错。
         """
 
+        self._closing = True
+        if self.phase is RuntimePhase.PREPARING:
+            self._set_phase(RuntimePhase.STOPPING)
         now = time.monotonic()
         total_budget = (
             max(0.5, deadline - now)

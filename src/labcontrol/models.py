@@ -59,6 +59,17 @@ class StabilityState(str, Enum):
     STALE = "stale"
 
 
+class RuntimePhase(str, Enum):
+    """写操作的互斥范围包含引擎启动前的准备和结束后的清理。"""
+
+    IDLE = "idle"
+    PREPARING = "preparing"
+    STARTING = "starting"
+    RUNNING = "running"
+    PAUSED = "paused"
+    STOPPING = "stopping"
+
+
 class RunState(str, Enum):
     """SEQ 从空闲到终态的有限状态集合。"""
 

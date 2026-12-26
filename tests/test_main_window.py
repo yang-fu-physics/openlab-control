@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import sys
@@ -401,19 +402,30 @@ class MainWindowLayoutTests(unittest.TestCase):
         try:
             original = SequenceDocument([Command(CommandType.REMARK, {"text": "validated"})])
             window._set_document(original)
-            future = Future()
-            window._pending_run = (deepcopy(original), {"demo": {"v": 1}}, [future])
-            window.document.commands[0].update_params({"text": "edited while applying"})
-            future.set_result(None)
-            started = []
-            with patch.object(
-                window.runtime,
-                "run_sequence",
-                side_effect=lambda doc, settings: started.append((doc, settings)),
+            started, release = Future(), Future()
+            captured = []
+
+            async def apply(module_id, settings):
+                captured.append((module_id, settings))
+                started.set_result(None)
+                await asyncio.wait_for(asyncio.wrap_future(release), 3)
+
+            async def run(document, settings):
+                captured.append(document.commands[0].params["text"])
+                return RunState.COMPLETED
+
+            with (
+                patch.object(window.runtime.modules, "apply_settings", side_effect=apply),
+                patch.object(window.runtime.engine, "run", side_effect=run),
             ):
-                window._check_pending_run()
-            self.assertEqual(len(started), 1)
-            self.assertEqual(started[0][0].commands[0].params["text"], "validated")
+                window._start_sequence({"demo": {"v": 1}}, apply_modules=("demo",))
+                started.result(timeout=3)
+                window.document.commands[0].update_params({"text": "edited while applying"})
+                release.set_result(None)
+                self.assertEqual(window._pending_run.result(timeout=3), RunState.COMPLETED)
+            self.assertEqual(captured, [("demo", {"v": 1}), "validated"])
+            window._check_pending_run()
+            self.assertIsNone(window._pending_run)
         finally:
             window.current_run_state = RunState.IDLE
             window.close()

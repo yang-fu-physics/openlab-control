@@ -1017,9 +1017,9 @@ class InstrumentManager:
                         instrument_id,
                         origin or "",
                     )
-                if origin == "manual" and self._control_owner == "sequence":
+                if origin == "manual" and self._control_owner is not None:
                     raise InstrumentWarning(
-                        f"{config.display_name} manual control is blocked while a SEQ owns control",
+                        f"{config.display_name} manual control is blocked while {self._control_owner} owns control",
                         "MANUAL_CONTROL_BLOCKED",
                         instrument_id,
                     )
@@ -2884,8 +2884,8 @@ class InstrumentManager:
 
         self._sequence_write_guard = guard
 
-    def acquire_sequence_control(self) -> None:
-        """由运行时在 SEQ 开始前取得唯一控制租约。"""
+    def acquire_control_lease(self, owner: str) -> None:
+        """运行时在准备操作开始前取得唯一控制租约。"""
 
         if self._control_owner is not None:
             raise InstrumentError(
@@ -2893,13 +2893,18 @@ class InstrumentManager:
                 "INSTRUMENT_CONTROL_BUSY",
                 self._control_owner,
             )
-        self._control_owner = "sequence"
+        self._control_owner = owner
+
+    def release_control_lease(self, owner: str) -> None:
+        if self._control_owner != owner:
+            raise RuntimeError("Control lease owner mismatch")
+        self._control_owner = None
+
+    def acquire_sequence_control(self) -> None:
+        self.acquire_control_lease("sequence")
 
     def release_sequence_control(self) -> None:
-        """在 SEQ 的所有退出路径释放控制租约。"""
-
-        if self._control_owner == "sequence":
-            self._control_owner = None
+        self.release_control_lease("sequence")
 
     def snapshots(self) -> dict[str, InstrumentSnapshot]:
         """返回最新状态的深拷贝，防止调用方修改安全判定依据。"""

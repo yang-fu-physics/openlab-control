@@ -44,7 +44,21 @@ $job = @{
 Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Headers $headers -Body ($job | ConvertTo-Json)
 ```
 
-将 `$job.action` 改为 `"stage"` 再提交即可生成唯一草稿目录。用 GUI 打开响应中的 `sequence_path`，检查模块配置、精度和待确认项目。每次 stage 都生成新包。预检成功不保证仪表就绪，`deferred_checks` 中的模块命令必须在本机启用模块后复核。未启用的模块扫描会被拒绝，因为无法从声明确认点数。
+预检成功不保证仪表就绪。`deferred_checks` 中的模块命令必须在本机启用模块后复核。未启用的模块扫描会被拒绝，因为无法从声明确认点数。
+
+## 保存草稿与重试
+
+为本次保存生成一个键。如果请求超时，只重试最后一行，保留原键和请求内容。用 GUI 打开响应中的 `sequence_path`，检查模块配置、精度和待确认项目。
+
+```powershell
+$job.action = "stage"
+$job.idempotency_key = [guid]::NewGuid().ToString()
+Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Headers $headers -Body ($job | ConvertTo-Json)
+```
+
+- 仅 `stage` 支持去重。键为 1 至 256 个不含空格的可打印 ASCII 字符，也可用 `Idempotency-Key` 请求头传入。两处同时提供时必须一致。省略键时每次都会创建新草稿。
+- 同一键和相同请求会返回已保存的结果，即使原子序列文件已变化，也不会重新打包。换用同一键提交不同内容会得到 HTTP 409 和 `IDEMPOTENCY_KEY_CONFLICT`。需要重新保存时使用新键。
+- 如果在登记键之后未能记录最终结果，重试会返回 HTTP 409 和 `STAGE_RESULT_UNKNOWN`。先按返回的 `job_id` 查询作业并核对草稿目录，避免重复生成。键摘要和对应结果保存在 SQLite 中，重启后仍有效，独立于最近 5,000 条审计记录的保留上限。
 
 ## 查询和数据读取
 
@@ -57,6 +71,8 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 | GET /runs?limit=50、GET /runs/{run_id} | 运行目录与可下载文件，后续页传入 cursor |
 | GET /runs/{run_id}/data/summary?file=sample.dat&tail=20 | DAT 表头、列名、已提交行数与最多 200 行末尾记录 |
 | GET /runs/{run_id}/files/{rel_path} | DAT、events.dat 和 rawdata 的字节下载，支持单段 Range、If-Range 和 If-Match |
+
+`GET /status` 的 `phase` 可能为 `idle`、`preparing`、`starting`、`running`、`paused` 或 `stopping`。GUI 的 Apply and Run 从准备到结束独占控制权。手动写入尚未完成时不能启动，在准备期间按 Stop 会等待当前调用结束并跳过后续步骤，已生效的设置不会回滚。准备失败的事件保留在事件历史中，不会写入下一次实验的 events.dat。
 
 本机 API 启用时会在写完每行后刷新文件，可能增加写盘开销。活动文件单次最多返回 1 MiB，收到 206 时按 X-Next-Offset 续传，代际变化返回 412。已关闭的文件按 64 KiB 流式传输。历史摘要按顺序扫描 CSV，以正确处理带换行的引号字段。进程重启后旧文件清单中的行数为 null，可通过摘要查询。代际只在本次进程内跟踪，重启后应重新下载。
 

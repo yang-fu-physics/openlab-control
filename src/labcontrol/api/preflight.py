@@ -52,7 +52,7 @@ class Preflight:
         if self.points > 100000 or self.steps > 200000 or time.monotonic() > self.deadline:
             raise ApiError("SEQUENCE_BUDGET_EXCEEDED", "Preflight work limit exceeded")
 
-    def submit(self, job):
+    def validate(self, job):
         if set(job) - {
             "name",
             "sequence_text",
@@ -68,7 +68,7 @@ class Preflight:
         name = job.get("name", "sequence")
         if not isinstance(text, str) or not isinstance(name, str) or len(name) > 128:
             raise ApiError("INVALID_JOB", "Expected sequence_text and an optional name")
-        self.plan, settings = plan_modules(
+        self.plan, self.settings = plan_modules(
             job, self.modules, self.config.resource_payload("measurement")
         )
         self.deferred.update(
@@ -115,36 +115,38 @@ class Preflight:
             scan_points=self.points,
             deferred_checks=sorted(self.deferred),
         )
-        if job["action"] == "stage":
-            inbox = checked(self.root, self.root / relative(self.config.api.inbox_directory))
-            inbox.mkdir(parents=True, exist_ok=True)
-            safe = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:48]
-            prefix = f"{datetime.now():%Y%m%d_%H%M%S}_{safe}_{fingerprint[:8]}_"
-            with tempfile.TemporaryDirectory(dir=inbox) as temp:
-                folder = Path(temp)
-                if len(self.files) > 1:
-                    (folder / "subsequences").mkdir()
-                for path, contents in self.files.items():
-                    (folder / path).write_text(contents, encoding="utf8", newline="\n")
-                if job.get("modules") is not None:
-                    versions = {k: self.modules[k]["version"] for k in settings}
-                    sidecar = save_sequence_module_settings(
-                        folder / "sequence.seq", settings, versions
-                    )
-                    if sidecar.stat().st_size > MAX_SEQUENCE_MODULE_SETTINGS_BYTES:
-                        raise ApiError(
-                            "INVALID_MODULE_SETTINGS_PERSISTENCE",
-                            "Settings exceed GUI import limit",
-                        )
-                destination = inbox / (prefix + folder.name)
-                checked(self.root, destination)
-                folder.rename(destination)
-            response.update(
-                state="staged",
-                bundle_directory=str(destination),
-                sequence_path=str(destination / "sequence.seq"),
-            )
         return response
+
+    def stage(self, job, response):
+        name = job.get("name", "sequence")
+        settings = self.settings
+        fingerprint = response["approval_fingerprint"]
+        inbox = checked(self.root, self.root / relative(self.config.api.inbox_directory))
+        inbox.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:48]
+        prefix = f"{datetime.now():%Y%m%d_%H%M%S}_{safe}_{fingerprint[:8]}_"
+        with tempfile.TemporaryDirectory(dir=inbox) as temp:
+            folder = Path(temp)
+            if len(self.files) > 1:
+                (folder / "subsequences").mkdir()
+            for path, contents in self.files.items():
+                (folder / path).write_text(contents, encoding="utf8", newline="\n")
+            if job.get("modules") is not None:
+                versions = {k: self.modules[k]["version"] for k in settings}
+                sidecar = save_sequence_module_settings(folder / "sequence.seq", settings, versions)
+                if sidecar.stat().st_size > MAX_SEQUENCE_MODULE_SETTINGS_BYTES:
+                    raise ApiError(
+                        "INVALID_MODULE_SETTINGS_PERSISTENCE",
+                        "Settings exceed GUI import limit",
+                    )
+            destination = inbox / (prefix + folder.name)
+            checked(self.root, destination)
+            folder.rename(destination)
+        response.update(
+            state="staged",
+            bundle_directory=str(destination),
+            sequence_path=str(destination / "sequence.seq"),
+        )
 
     def parse(self, text, source, stack, weight, depth):
         self.total_bytes += len(text.encode())

@@ -77,6 +77,10 @@ class DatRunLogger:
         self.journal = journal
         self.events.subscribe(self.on_event)
 
+    def begin_run_events(self) -> None:
+        """Keep only events from this run, including its preparation before open_run."""
+        self._pending_events.clear()
+
     def open_run(
         self,
         sequence_name: str,

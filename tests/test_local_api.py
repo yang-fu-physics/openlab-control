@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -16,10 +19,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from tests.configuration_fixtures import write_simulated_configuration
 from labcontrol.config import load_config, ConfigurationError
 from labcontrol.runtime import RuntimeService
-from labcontrol.models import RunState
+from labcontrol.instruments.base import InstrumentError
+from labcontrol.models import RunState, Severity
+from labcontrol.sequence.model import SequenceDocument
 from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
 from labcontrol.api.planning import ApiError, plan_modules
+from labcontrol.api.service import ControlApiService
 
 TOKEN = "T" * 48
 HALL = {
@@ -180,6 +186,152 @@ class LocalApiTests(unittest.TestCase):
         finally:
             self.runtime.disable_module(mid).result(5)
         self.assertIsNone(self.request("capabilities")["modules"][0]["last_applied_request"])
+
+    def test_preparation_lease_and_stop(self):
+        runtime = self.runtime
+        started, release = Future(), Future()
+        calls = []
+
+        async def apply(module_id, settings):
+            calls.append(module_id)
+            started.set_result(None)
+            await asyncio.wait_for(asyncio.wrap_future(release), 5)
+
+        with (
+            patch.object(runtime.modules, "apply_settings", side_effect=apply),
+            patch.object(runtime.engine, "run") as run,
+        ):
+            pending = runtime.run_sequence(
+                SequenceDocument(), {"a": {}, "b": {}}, apply_modules=("a", "b")
+            )
+            try:
+                started.result(3)
+                status = self.request("status")
+                self.assertEqual(status["phase"], "preparing")
+                self.assertIsNotNone(status["run_instance_id"])
+                self.assertEqual(runtime.instruments._control_owner, status["run_instance_id"])
+                for future in (
+                    runtime.run_sequence(SequenceDocument()),
+                    runtime.set_target("temperature", 100, 2, control="main"),
+                    runtime.hold_instrument("field", control="main"),
+                    runtime.instrument_action("field", "test"),
+                    runtime.execute_instrument_action("field", "test"),
+                    runtime.enable_module("a"),
+                    runtime.disable_module("a"),
+                    runtime.apply_module_settings("a", {}),
+                    runtime.module_action("a", "test", {}),
+                    runtime.replace_module_descriptors(()),
+                    runtime.add_module_descriptor(runtime.module_descriptors[0]),
+                    runtime.remove_module_descriptor("a"),
+                ):
+                    with self.assertRaises(InstrumentError) as rejected:
+                        future.result(2)
+                    self.assertEqual(rejected.exception.code, "RUNTIME_BUSY")
+                runtime.stop_sequence()
+                self.assertEqual(self.request("status")["phase"], "stopping")
+            finally:
+                release.set_result(None)
+            self.assertEqual(pending.result(3), RunState.STOPPED)
+            self.assertEqual(calls, ["a"])
+            run.assert_not_awaited()
+        self.assertEqual(self.request("status")["phase"], "idle")
+        self.assertIsNone(runtime.instruments._control_owner)
+
+    def test_manual_write_blocks_run_even_if_caller_cancels(self):
+        runtime = self.runtime
+        started, release = Future(), Future()
+
+        async def hold(*args, **kwargs):
+            started.set_result(None)
+            await asyncio.wait_for(asyncio.wrap_future(release), 5)
+
+        with patch.object(runtime.instruments, "hold_instrument", side_effect=hold):
+            pending = runtime.hold_instrument("field", control="main")
+            try:
+                started.result(3)
+                pending.cancel()
+                with self.assertRaises(InstrumentError) as rejected:
+                    runtime.run_sequence(SequenceDocument()).result(2)
+                self.assertEqual(rejected.exception.code, "RUNTIME_BUSY")
+            finally:
+                release.set_result(None)
+
+        async def idle():
+            while runtime._in_flight_manual_ops:
+                await asyncio.sleep(0)
+
+        runtime._submit(asyncio.wait_for(idle(), 2)).result(3)
+
+    def test_error_during_preparation_blocks_remaining_writes(self):
+        runtime = self.runtime
+
+        async def transient_error(*args):
+            runtime.events.report(Severity.ERROR, "test", "FAULT", "test fault")
+            runtime.events.resolve("test", "FAULT")
+
+        with (
+            patch.object(runtime.modules, "apply_settings", side_effect=transient_error) as apply,
+            patch.object(runtime.engine, "run") as run,
+        ):
+            for before in (True, False):
+                if before:
+                    runtime.events.report(Severity.ERROR, "test", "FAULT", "test fault")
+                try:
+                    with self.assertRaises(InstrumentError) as rejected:
+                        runtime.run_sequence(
+                            SequenceDocument(), {"a": {}, "b": {}}, apply_modules=("a", "b")
+                        ).result(3)
+                    self.assertEqual(rejected.exception.code, "PREPARATION_ERROR")
+                    self.assertEqual(apply.await_count, 0 if before else 1)
+                    run.assert_not_awaited()
+                    self.assertIsNone(runtime.instruments._control_owner)
+                finally:
+                    runtime.events.resolve("test", "FAULT")
+
+        sequence = self.root / "after_fault.seq"
+        sequence.write_text("T Measure\nT End Sequence\n")
+        state = runtime.run_sequence(load_sequence(sequence).document).result(12)
+        self.assertEqual(state, RunState.COMPLETED)
+        events = runtime.logger.paths.event_file.read_text(encoding="utf-8")
+        self.assertIn("RUN_STARTED", events)
+        self.assertNotIn("test fault", events)
+        self.assertTrue(any(e.code == "FAULT" for e in runtime.events.recent_events(100)))
+
+    def test_concurrent_stage_and_reopen(self):
+        inbox = self.root / "sequences" / "inbox"
+        job = {"action": "stage", "name": "retry", "sequence_text": "T Measure\nT End Sequence\n"}
+        headers = {"Idempotency-Key": "stage-test-1"}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.request("jobs", job, headers=headers), range(4)))
+        self.assertTrue(all(item == results[0] for item in results))
+        self.assertEqual(len(list(inbox.glob("*_retry_*"))), 1)
+        keyed = {**job, "idempotency_key": "stage-test-1"}
+        service = ControlApiService(self.runtime)
+        with patch.object(service, "capabilities", side_effect=AssertionError("must replay")):
+            self.assertEqual(service.submit(keyed), results[0])
+        conflict = self.request("jobs", {**keyed, "name": "other"}, 409)
+        self.assertEqual(conflict["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT")
+        self.request("jobs", keyed, 400, headers={"Idempotency-Key": "different"})
+        self.request("jobs", {**keyed, "idempotency_key": "bad key"}, 400)
+        self.assertEqual(self.request("jobs/" + results[0]["job_id"]), results[0])
+
+    def test_lost_stage_result_does_not_publish_again(self):
+        service = self.runtime.local_api.service
+        job = {
+            "action": "stage",
+            "idempotency_key": "lost-result",
+            "name": "interrupted",
+            "sequence_text": "T End Sequence\n",
+        }
+        with patch.object(service, "record", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(sqlite3.OperationalError):
+                service.submit(job)
+        with self.assertRaises(ApiError) as unknown:
+            ControlApiService(self.runtime).submit(job)
+        self.assertEqual(unknown.exception.code, "STAGE_RESULT_UNKNOWN")
+        job_id = unknown.exception.details["job_id"]
+        self.assertEqual(service.job(job_id)["state"], "result_unknown")
+        self.assertEqual(len(list((self.root / "sequences/inbox").glob("*_interrupted_*"))), 1)
 
     def test_nested_draft(self):
         a = self.root / "sequences/sub_a.seq"

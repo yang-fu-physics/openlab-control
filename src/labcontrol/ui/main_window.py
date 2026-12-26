@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
@@ -67,6 +68,7 @@ from ..models import (
     EventNotice,
     RunProgress,
     RunState,
+    RuntimePhase,
     Severity,
 )
 from ..module_commands import (
@@ -379,9 +381,7 @@ class MainWindow(QMainWindow):
             str,
             QTreeWidgetItem,
         ] = {}
-        self._pending_run: (
-            tuple[SequenceDocument, dict[str, dict[str, object]], list[object]] | None
-        ) = None
+        self._pending_run: Future[RunState] | None = None
         # Enable/Disable 是提交到后台 event loop 的 Future。必须保留并收取异常，
         # 否则在后台尚未来得及发布最终 module_state 前失败时，复选框会永久停在
         # Initializing/Disabling，用户也看不到可重试的状态。
@@ -2718,18 +2718,17 @@ class MainWindow(QMainWindow):
                 f"The SEQ was not started.\n\n{exc}",
             )
             return
-        dirty = [
-            window.descriptor.name
-            for module_id, window in self.module_windows.items()
-            if module_id in self.enabled_modules and window.has_unapplied_edits()
-        ]
+        dirty = tuple(
+            key for key, window in self.module_windows.items()
+            if key in self.enabled_modules and window.has_unapplied_edits()
+        )
         if dirty:
             message = QMessageBox(self)
             message.setIcon(QMessageBox.Icon.Warning)
             message.setWindowTitle("Unapplied Module Settings")
             message.setText("Some enabled modules contain unapplied setting changes.")
             message.setInformativeText(
-                "\n".join(dirty)
+                "\n".join(self.module_windows[key].descriptor.name for key in dirty)
                 + "\n\nChoose whether to apply those settings before the SEQ starts."
             )
             apply_button = message.addButton(
@@ -2747,24 +2746,7 @@ class MainWindow(QMainWindow):
             if message.clickedButton() is cancel_button:
                 return
             if message.clickedButton() is apply_button:
-                futures: list[object] = []
-                for module_id in self.enabled_modules:
-                    window = self.module_windows.get(module_id)
-                    if window is not None and window.has_unapplied_edits():
-                        futures.append(
-                            self.runtime.apply_module_settings(
-                                module_id, module_settings[module_id]
-                            )
-                        )
-                self._pending_run = (
-                    deepcopy(self.document),
-                    module_settings,
-                    futures,
-                )
-                self._set_runtime_editable(False)
-                self.run_button.setEnabled(False)
-                self._set_run_status_badge("Applying Module Settings", "applying")
-                self.statusBar().showMessage("Applying module settings before Run...")
+                self._start_sequence(module_settings, apply_modules=dirty)
                 return
             assert message.clickedButton() is run_button
         self._start_sequence(module_settings)
@@ -2772,18 +2754,20 @@ class MainWindow(QMainWindow):
     def _start_sequence(
         self,
         module_settings: dict[str, dict[str, object]],
-        document: SequenceDocument | None = None,
+        *,
+        apply_modules: tuple[str, ...] = (),
     ) -> None:
         self._close_after_stop = False
         self.run_directory = None
-        target_document = self.document if document is None else document
-        self.runtime.run_sequence(target_document, module_settings)
+        self._pending_run = self.runtime.run_sequence(
+            self.document, module_settings, apply_modules=apply_modules
+        )
         self._set_runtime_editable(False)
         self.current_run_state = RunState.RUNNING
-        self._set_run_status_badge("Sequence Running", "running")
+        self._set_run_status_badge("Starting Sequence", "starting")
         self.run_detail_label.setText("Running a snapshot; SEQ edits apply to the next Run")
         self.run_button.setEnabled(False)
-        self.pause_button.setEnabled(True)
+        self.pause_button.setEnabled(False)
         self.stop_button.setEnabled(True)
 
     def _pause_or_resume(self) -> None:
@@ -2814,6 +2798,13 @@ class MainWindow(QMainWindow):
                 self._handle_snapshots(message.payload)
             elif message.kind == "event":
                 self._handle_event(message.payload)
+            elif message.kind == "runtime_phase":
+                phase = message.payload
+                if phase is RuntimePhase.PREPARING:
+                    self._set_run_status_badge("Applying Module Settings", "applying")
+                if phase is not RuntimePhase.IDLE:
+                    self.pause_button.setEnabled(phase in (RuntimePhase.RUNNING, RuntimePhase.PAUSED))
+                    self.stop_button.setEnabled(phase is not RuntimePhase.STOPPING)
             elif message.kind == "progress":
                 self._handle_progress(message.payload)
             elif message.kind == "system_log_state":
@@ -2946,25 +2937,20 @@ class MainWindow(QMainWindow):
             self._update_run_availability()
 
     def _check_pending_run(self) -> None:
-        if self._pending_run is None:
-            return
-        document, settings, futures = self._pending_run
-        if not all(future.done() for future in futures):
+        future = self._pending_run
+        if future is None or not future.done():
             return
         self._pending_run = None
-        errors = [future.exception() for future in futures if future.exception() is not None]
-        if errors:
-            self._set_runtime_editable(True)
+        if future.cancelled():
+            self._handle_progress(RunProgress(RunState.STOPPED, message="Sequence cancelled"))
+            return
+        error = future.exception()
+        if error is not None:
+            self._append_log("ERROR", "sequence", "RUN_FAILED", str(error))
+            self._handle_progress(RunProgress(RunState.FAULTED, message=str(error)))
+        else:
             self._apply_deferred_sequence_module_settings()
             self._update_run_availability()
-            self._set_run_status_badge("Sequence Idle", "idle")
-            self.statusBar().showMessage("Run cancelled because module settings could not be applied", 5000)
-            return
-        for module_id in self.enabled_modules:
-            window = self.module_windows.get(module_id)
-            if window is not None and window.has_unapplied_edits():
-                window.mark_applied()
-        self._start_sequence(settings, document=document)
 
     def _handle_snapshots(self, snapshots: dict[str, InstrumentSnapshot]) -> None:
         self.current_snapshots = snapshots

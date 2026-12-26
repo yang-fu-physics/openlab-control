@@ -33,7 +33,8 @@ class RuntimeShutdownTests(unittest.TestCase):
         document = SequenceDocument([Command(CommandType.REMARK, {"text": "this run"})])
         settings = {"example": {"value": 1}}
         captured = []
-        async def execute(snapshot, applied):
+        async def execute(snapshot, applied, apply_modules):
+            self.assertEqual(apply_modules, ())
             captured.append((snapshot, applied))
         with patch.object(runtime, "_run_sequence", side_effect=execute), patch.object(runtime, "_submit", side_effect=lambda coroutine: coroutine):
             pending = runtime.run_sequence(document, settings)
