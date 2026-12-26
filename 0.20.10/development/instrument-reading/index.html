@@ -2008,9 +2008,13 @@
 <blockquote>
 <p><strong>多回路控制器</strong>：若同一物理实例启用了多个不同的 <code>control</code>，顶层仍返回 <code>value</code> 和 <code>auxiliary</code>，但每个回路各自的 <code>target / rate / moving / ready</code> 必须放进 <code>controls[control_id]</code> 返回，详见 <a href="../system-instrument/#multiple-controls">多个独立控制回路</a>。</p>
 </blockquote>
+<p>如某回路使用框架记录的目标，在对应的 <code>controls[control_id]</code> 中返回 <code>use_commanded_target=True</code>、<code>moving</code> 和 <code>ready</code>，省略 <code>target</code> 和 <code>rate</code>。框架按仪表和回路保存本次程序运行中成功下发的目标与速率，首次设定前留空。此时 <code>hold()</code> 应返回本次实际写入的 <code>{"target": value, "rate": rate_per_minute}</code>。自动重连保留记录，不重发指令，也无法凭此记录确认外部修改。其他回路仍按仪表回读核对目标。</p>
+<p>普通回路的 <code>hold()</code> 可返回 <code>None</code>，重连核对采用仪表实际回读。若返回字典，只允许 <code>target</code> 和 <code>rate</code> 两项，均须为非布尔有限数，且速率为正。隔离进程和进程内使用同一校验。Hold 之后尚未确认目标就断线时，重连不能自动放行。通信失败时不会自动重发 Hold。</p>
+<p>判稳和过期提示共用仪表的 <code>stale_after_seconds</code>。失效后须重新积累斜率与驻留时间。慢速轮询还应确保判稳窗口能容纳至少三个有效样本。</p>
 <p>名称、单位和小数位统一来自 <code>instrument.toml</code>，后端不需要重复返回。即使操作员在界面上隐藏了某个辅助读数，<code>read_status()</code> 也仍应照常检查该仪表的关键安全状态。</p>
 <h2 id="2-read_measurement">2. <code>read_measurement()</code>：测量时刻的快速读取<a class="headerlink" href="#2-read_measurement" title="Permanent link">&para;</a></h2>
 <p>当测量模块调用 <code>api.instruments()</code> 或核心准备写一条实验 DAT 行时，框架会主动请求一次<strong>测量专用即时读取</strong>，而不直接拿前面板最多 1 秒前的旧缓存敷衍。同一时刻多个模块的请求会自动合并为一次查询。</p>
+<p>即时采样结果 <code>api.instruments()</code> 只包含本次成功采样的仪表。断线、重连或采样失败时，模块应使用 <code>api.instruments().get(instrument_id)</code> 并处理缺失。初始请求的 <code>system</code> 状态快照仍可能含有断开的仪表。DAT 中失败仪表各列留空，其他仪表照常记录。</p>
 <p>默认基类直接调用 <code>read_status()</code>。如果完整状态太慢，可以只覆盖 <code>read_measurement()</code> 读最关键的主值：</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">read_measurement</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">"value"</span><span class="p">:</span> <span class="n">read_sample_temperature</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_transport</span><span class="p">)}</span>
