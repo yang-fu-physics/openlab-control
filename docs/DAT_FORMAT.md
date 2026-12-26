@@ -42,7 +42,7 @@ Timestamp,Temp,Delta_R1(ohm),Delta_R1_StdDev(ohm),...,Delta_Current,Delta_Status
 为了让数据表干净、易画图，默认只写入：
 
 1. **`Timestamp`**：绝对时间戳（默认 `labview_1904`，可在 `general.toml` 改为 `unix`）；
-2. **`Temp`**：角色为 `sample_temp` 的主控当前温度（未配置主温控时省略此列）；
+2. **`Temp`**：按 `sample_temp` 面板绑定的读数写入温度，未指定精度时保留三位小数。断线、读数缺失、非数值或非有限值留空，未配置主温控时省略此列；
 3. **所有已启用测量模块声明的列**：
    - 单个基础模块直接使用模块声明名（如 `Resistance(Ohm)`、`Delta_R1(ohm)`），不加冗长前缀；
    - 通过 **Add Instance…** 创建的复用实例自动带上简短实例名前缀 `<实例标签>.`：若实例 ID 形如 `<模板ID>_<名称>` 且后缀以字母开头，则直接取后缀作为标签（如 `keithley_2400_gate` → `gate.Resistance(Ohm)`、`gate.Voltage(V)`；`keithley_2400_sample` → `sample.Resistance(Ohm)`），否则使用完整实例 ID（如 `keithley_2400_2.Resistance(Ohm)`）；
