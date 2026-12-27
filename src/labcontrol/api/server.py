@@ -10,7 +10,6 @@ import socket
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread, Lock
 from urllib.parse import unquote, parse_qsl
@@ -22,16 +21,16 @@ from .service import ControlApiService
 
 
 class OpenLabLocalAPI(HTTPServer):
-    def __init__(self, runtime):
+    def __init__(self, runtime, service=None):
         local = runtime.config.api.local
         if local.host == "::1":
             self.address_family = socket.AF_INET6
         super().__init__((local.host, local.port), Handler)
         try:
-            self.service = ControlApiService(runtime)
+            self.service = ControlApiService(runtime) if service is None else service
             self.token, self.session_file = credentials(runtime.config, self.server_port)
         except (OSError, ValueError, sqlite3.Error):
-            if hasattr(self, "service") and self.service.approvals is not None:
+            if service is None and hasattr(self, "service") and self.service.approvals is not None:
                 self.service.approvals.owner.close()
             self.server_close()
             raise
@@ -150,11 +149,17 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         self.authenticate()
         service = self.server.service
-        runtime = service.runtime
         path, _, raw = self.path.partition("?")
         if not path.startswith("/api/v1/"):
             raise ApiError("NOT_FOUND", "Unknown endpoint", 404)
         route = unquote(path[8:], errors="strict").split("/")
+        if (
+            self.command == "POST"
+            and len(route) == 3
+            and route[0] == "jobs"
+            and route[2] in ("approve", "reject")
+        ):
+            raise ApiError("WRITE_FORBIDDEN", "HTTP approvals are disabled", 403)
         query = dict(parse_qsl(raw, strict_parsing=True, max_num_fields=8, errors="strict"))
         if self.command == "POST":
             received = time.monotonic()
@@ -169,7 +174,10 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(length)
             if len(data) != length:
                 raise ApiError("INCOMPLETE_BODY", "Truncated request", 400)
-            if route != ["jobs"] and service.approvals is None:
+            if route != ["jobs"] and service.channel_mode("local") not in (
+                "approval_required",
+                "auto_run",
+            ):
                 raise ApiError("WRITE_FORBIDDEN", "Hardware writes and approvals disabled", 403)
             job = json.loads(data.decode())
             if not isinstance(job, dict):
@@ -213,20 +221,15 @@ class Handler(BaseHTTPRequestHandler):
                 active = query.get("active_only", "true")
                 if active not in ("true", "false"):
                     raise ApiError("INVALID_QUERY", "active_only", 400)
-                events = (
-                    runtime.events.active_events()[:limit]
-                    if active == "true"
-                    else runtime.events.recent_events(limit)
-                )
-                return {"events": [asdict(e) for e in events]}
+                return service.events(active == "true", limit)
             case ["audit"]:
                 return service.audit(number(query, "limit", 100, 500))
             case ["jobs", key]:
                 return service.job(key)
             case ["runs"]:
-                return service.runs.listing(number(query, "limit", 50, 100), query.get("cursor"))
+                return service.runs_listing(number(query, "limit", 50, 100), query.get("cursor"))
             case ["runs", key]:
-                return service.runs.info(key)
+                return service.run_info(key)
             case ["runs", key, "data", "summary"]:
                 return service.runs.read(
                     key, query.get("file", ""), self.headers, tail=number(query, "tail", 20, 200, 0)

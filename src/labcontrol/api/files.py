@@ -31,17 +31,33 @@ def open_read(root: Path, path: Path):
     return handle
 
 
-def credentials(config, port: int) -> tuple[bytes, Path | None]:
-    local = config.api.local
-    if local.token_env and local.token_env in os.environ:
-        return token_bytes(os.environ[local.token_env]), None
-    if local.token_file:
-        path = (config.project_root / local.token_file).resolve()
+def load_secret(
+    project_root: Path,
+    env_name: str,
+    file_path: str,
+    *,
+    required: bool = True,
+    label: str = "API token",
+) -> bytes | None:
+    if env_name and env_name in os.environ:
+        return token_bytes(os.environ[env_name])
+    if file_path:
+        path = (project_root / file_path).resolve()
         with open_read(path.parent, path) as f:
             raw = f.read(259).decode("ascii")
-        return token_bytes(raw.removesuffix("\n").removesuffix("\r")), None
-    if local.token_env:
-        raise ValueError(f"API token environment variable {local.token_env} is not set")
+        return token_bytes(raw.removesuffix("\n").removesuffix("\r"))
+    if env_name:
+        raise ValueError(f"{label} environment variable {env_name} is not set")
+    if required:
+        raise ValueError(f"{label} is not configured")
+    return None
+
+
+def credentials(config, port: int) -> tuple[bytes, Path | None]:
+    local = config.api.local
+    secret = load_secret(config.project_root, local.token_env, local.token_file, required=False)
+    if secret is not None:
+        return secret, None
     token = secrets.token_hex(32)
     data = json.dumps({"host": local.host, "port": port, "token": token}).encode("ascii")
     name = f"local-api-{os.getpid()}.json"

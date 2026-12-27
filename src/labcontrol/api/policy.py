@@ -5,8 +5,11 @@ from __future__ import annotations
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
+
+MODES = ("off", "preflight_only", "approval_required", "auto_run")
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,8 +22,28 @@ class LocalConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RelayConfig:
+    mode: str = "off"
+    endpoint: str = ""
+    station_id: str = ""
+    token_env: str = "OPENLAB_RELAY_TOKEN"
+    token_file: str = ""
+    approval_secret_env: str = ""
+    approval_secret_file: str = ""
+    heartbeat_interval_seconds: float = 5.0
+    heartbeat_timeout_seconds: float = 5.0
+    sync_interval_seconds: float = 5.0
+    sync_timeout_seconds: float = 10.0
+    command_poll_wait_seconds: float = 20.0
+    command_poll_timeout_seconds: float = 30.0
+    upload_rawdata: bool = False
+    upload_raw_module_settings: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ApiConfig:
     local: LocalConfig = LocalConfig()
+    relay: RelayConfig = RelayConfig()
     inbox_directory: str = "sequences/inbox"
     sequence_directories: tuple[str, ...] = ("sequences", "examples")
     state_directory: str = ".openlab_api"
@@ -76,7 +99,7 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
         raise ValueError("api and api.local must be tables")
     values = dict(raw)
     local = LocalConfig(**values.pop("local", {}))
-    if local.mode not in ("off", "preflight_only", "approval_required", "auto_run"):
+    if local.mode not in MODES:
         raise ValueError(
             "Expected off, preflight_only, approval_required or auto_run for api.local.mode"
         )
@@ -86,17 +109,66 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
         or not 0 <= local.port <= 65535
     ):
         raise ValueError("Invalid API loopback host or port")
-    if not isinstance(local.token_env, str) or not re.fullmatch(
-        r"(?:[A-Za-z_][A-Za-z_0-9]*)?", local.token_env
+    options = values.pop("relay", {})
+    if not isinstance(options, dict) or options.keys() - {f.name for f in fields(RelayConfig)}:
+        raise ValueError("Expected an api.relay table with known options only")
+    relay = RelayConfig(**options)
+    if relay.mode not in MODES:
+        raise ValueError("Invalid api.relay.mode")
+    if type(relay.upload_rawdata) is not bool or type(relay.upload_raw_module_settings) is not bool:
+        raise ValueError("Relay upload flags must be booleans")
+    for name in (
+        "heartbeat_interval_seconds",
+        "heartbeat_timeout_seconds",
+        "sync_interval_seconds",
+        "sync_timeout_seconds",
+        "command_poll_wait_seconds",
+        "command_poll_timeout_seconds",
     ):
-        raise ValueError("Invalid api.local.token_env")
-    if not isinstance(local.token_file, str):
-        raise ValueError("Invalid api.local.token_file")
+        value = getattr(relay, name)
+        if type(value) not in (int, float) or not 0 < value <= 300:
+            raise ValueError(f"Invalid api.relay.{name}")
+    if relay.command_poll_timeout_seconds <= relay.command_poll_wait_seconds:
+        raise ValueError("Relay poll timeout must exceed poll wait")
+    secrets = (
+        (local.mode, local.token_env, local.token_file),
+        (relay.mode, relay.token_env, relay.token_file),
+        (relay.mode, relay.approval_secret_env, relay.approval_secret_file),
+    )
+    for _, env, file in secrets:
+        if not isinstance(env, str) or not re.fullmatch(r"(?:[A-Za-z_][A-Za-z_0-9]*)?", env):
+            raise ValueError("Invalid API secret environment variable name")
+        if not isinstance(file, str):
+            raise ValueError("Expected an API secret file path")
+    if relay.mode != "off":
+        if not isinstance(relay.station_id, str) or not re.fullmatch(
+            r"[a-z][a-z0-9_-]{0,63}", relay.station_id
+        ):
+            raise ValueError("Invalid api.relay.station_id")
+        if not isinstance(relay.endpoint, str) or re.search(r"[\s\x00-\x1f?#\\]", relay.endpoint):
+            raise ValueError("Invalid api.relay.endpoint")
+        url = urlsplit(relay.endpoint)
+        if (
+            not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.port == 0
+            or not (
+                url.scheme == "https"
+                or (
+                    url.scheme == "http"
+                    and re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", url.netloc, re.I)
+                )
+            )
+        ):
+            raise ValueError("Expected HTTPS or loopback HTTP for api.relay.endpoint")
+        if not (relay.token_env or relay.token_file):
+            raise ValueError("Relay requires token_env or token_file")
     if "sequence_directories" in values:
         if not isinstance(values["sequence_directories"], list):
             raise ValueError("sequence_directories must be an array")
         values["sequence_directories"] = tuple(values["sequence_directories"])
-    api = ApiConfig(local=local, **values)
+    api = ApiConfig(local=local, relay=relay, **values)
     for field in ("job_ttl_seconds", "approval_ttl_seconds"):
         ttl = getattr(api, field)
         if type(ttl) is not int or not 1 <= ttl <= 900:
@@ -108,7 +180,7 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
     state = root / relative(api.state_directory)
     inbox = root / relative(api.inbox_directory)
     dirs = [root / relative(d) for d in api.sequence_directories]
-    if local.mode != "off":
+    if local.mode != "off" or relay.mode != "off":
         protected = [root / "configs", (root / runs).resolve(), (root / module_data).resolve()]
         for directory in [state, inbox, *dirs]:
             checked(root, directory)
@@ -116,10 +188,13 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
                 raise ValueError("API directories overlap private project data")
         if any(d.is_relative_to(state) or state.is_relative_to(d) for d in [inbox, *dirs]):
             raise ValueError("API state must be separate from sequences")
-        if local.token_env and local.token_env in os.environ:
-            token_bytes(os.environ[local.token_env])
-        if local.token_file:
-            path = (root / local.token_file).resolve()
-            if any(path.is_relative_to(p) for p in [*protected, inbox, state, *dirs]):
-                raise ValueError("Token file must be outside project data directories")
+        for mode, env, file in secrets:
+            if mode == "off":
+                continue
+            if env and env in os.environ:
+                token_bytes(os.environ[env])
+            if file:
+                path = (root / file).resolve()
+                if any(path.is_relative_to(p) for p in [*protected, inbox, state, *dirs]):
+                    raise ValueError("Secret file must be outside project data directories")
     return api
