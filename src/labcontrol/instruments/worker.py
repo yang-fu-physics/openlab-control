@@ -574,6 +574,7 @@ class InstrumentWorkerClient:
         self._process: multiprocessing.Process | None = None
         self._lock = threading.RLock()
         self._state_lock = threading.Lock()
+        self._receiving: set[Connection] = set()
         self._request_number = 0
 
     @property
@@ -637,13 +638,43 @@ class InstrumentWorkerClient:
                 self._connection = None
             if owns_process:
                 self._process = None
-        if connection is not None and owns_connection:
-            try:
+            close_pipe = owns_connection and connection not in self._receiving
+        try:
+            if process is not None and owns_process:
+                self._stop_process(process, timeout_seconds)
+        finally:
+            if connection is not None and close_pipe:
                 connection.close()
-            except OSError:
-                pass
-        if process is not None and owns_process:
-            self._stop_process(process, timeout_seconds)
+
+    def _poll_message(self, connection: Connection, timeout: float) -> dict[str, Any] | None:
+        # Windows must not close a pipe while another thread waits on its handle.
+        # Terminating the peer wakes the reader, which then owns the final close.
+        with self._state_lock:
+            if self._connection is not connection:
+                raise EOFError
+            self._receiving.add(connection)
+        try:
+            deadline = time.monotonic() + timeout
+            while timeout > 0:
+                if connection.poll(min(timeout, 0.05)):
+                    break
+                # During spawn the child may not have acquired its endpoint yet.
+                with self._state_lock:
+                    if self._connection is not connection:
+                        raise EOFError
+                timeout = deadline - time.monotonic()
+            else:
+                return None
+            message = _receive_message(connection)
+        finally:
+            with self._state_lock:
+                self._receiving.remove(connection)
+                detached = self._connection is not connection
+            if detached:
+                connection.close()
+        if detached:
+            raise EOFError
+        return message
 
     def force_stop(self, timeout_seconds: float) -> None:
         """无条件使当前 Pipe 和 worker 失效，供超时与应用关闭兜底。"""
@@ -679,14 +710,13 @@ class InstrumentWorkerClient:
             self._connection = parent
             self._process = process
         try:
-            if not parent.poll(timeout):
-                self._invalidate(parent, process, min(timeout, 1.0))
+            hello = self._poll_message(parent, timeout)
+            if hello is None:
                 raise InstrumentWorkerError(
                     f"Instrument worker startup timed out after {timeout:g} seconds",
                     "INSTRUMENT_WORKER_START_TIMEOUT",
                     self.spec.instrument_config.id,
                 )
-            hello = _receive_message(parent)
         except (InstrumentWorkerError, EOFError, OSError) as exc:
             self._invalidate(parent, process, min(timeout, 1.0))
             if isinstance(exc, InstrumentWorkerError):
@@ -762,25 +792,8 @@ class InstrumentWorkerClient:
                     "INSTRUMENT_WORKER_DISCONNECTED",
                     action,
                 ) from exc
-            remaining = deadline - time.monotonic()
             try:
-                ready = remaining > 0 and connection.poll(remaining)
-            except (EOFError, OSError) as exc:
-                self._invalidate(connection, process, min(timeout, 1.0))
-                raise InstrumentWorkerError(
-                    "Instrument worker connection closed unexpectedly",
-                    "INSTRUMENT_WORKER_DISCONNECTED",
-                    action,
-                ) from exc
-            if not ready:
-                self._invalidate(connection, process, min(timeout, 1.0))
-                raise InstrumentWorkerError(
-                    f"Instrument operation {action!r} timed out after {timeout:g} seconds",
-                    "INSTRUMENT_OPERATION_TIMEOUT",
-                    action,
-                )
-            try:
-                message = _receive_message(connection)
+                message = self._poll_message(connection, deadline - time.monotonic())
             except (InstrumentWorkerError, EOFError, OSError) as exc:
                 self._invalidate(connection, process, min(timeout, 1.0))
                 if isinstance(exc, InstrumentWorkerError):
@@ -790,6 +803,13 @@ class InstrumentWorkerClient:
                     "INSTRUMENT_WORKER_DISCONNECTED",
                     action,
                 ) from exc
+            if message is None:
+                self._invalidate(connection, process, min(timeout, 1.0))
+                raise InstrumentWorkerError(
+                    f"Instrument operation {action!r} timed out after {timeout:g} seconds",
+                    "INSTRUMENT_OPERATION_TIMEOUT",
+                    action,
+                )
             if str(message.get("id", "")) != request_id:
                 self._invalidate(connection, process, min(timeout, 1.0))
                 raise InstrumentWorkerError(

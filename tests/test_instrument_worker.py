@@ -8,6 +8,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from tests.configuration_fixtures import load_simulated_config  # noqa: E402
 from labcontrol.instruments.base import InstrumentError  # noqa: E402
+from labcontrol.instruments.worker import InstrumentWorkerClient, InstrumentWorkerError  # noqa: E402
 from labcontrol.instruments.manifest import discover_system_instruments  # noqa: E402
 from labcontrol.events import EventManager  # noqa: E402
 from labcontrol.instrument_manager import InstrumentManager  # noqa: E402
@@ -77,6 +79,36 @@ def _external_instrument(
 
 
 class InstrumentWorkerTests(unittest.TestCase):
+    def test_force_stop_defers_pipe_close_until_poll_returns(self):
+        for startup in (True, False):
+            with self.subTest(startup=startup):
+                worker = InstrumentWorkerClient(Mock())
+                ctx, pipe, process = Mock(), Mock(), Mock()
+                ctx.Pipe.return_value = (pipe, Mock())
+                ctx.Process.return_value = process
+                if not startup:
+                    worker._connection = pipe
+                    worker._process = process
+
+                def stop_during_poll(timeout):
+                    worker.force_stop(0.1)
+                    pipe.close.assert_not_called()
+                    raise EOFError
+
+                pipe.poll.side_effect = stop_during_poll
+                with (
+                    patch("multiprocessing.get_context", return_value=ctx),
+                    patch.object(worker, "_stop_process") as terminate,
+                    self.assertRaises(InstrumentWorkerError),
+                ):
+                    if startup:
+                        worker.start(1)
+                    else:
+                        worker.request("read_status", {}, 1)
+                terminate.assert_called_once_with(process, 0.1)
+                pipe.close.assert_called_once()
+                self.assertIsNone(worker.pid)
+
     def setUp(self) -> None:
         self.config = load_simulated_config()
 
