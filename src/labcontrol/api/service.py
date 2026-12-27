@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -16,12 +18,19 @@ from uuid import uuid4
 
 from ..models import RunProgress, RunState, RuntimeMessage, RuntimePhase
 from ..instruments.base import InstrumentError
-from .approvals import Review, RunApprovals
+from .approvals import Review, RunApprovals, sign_remote_approval
 from .planning import ApiError, digest
-from .files import open_read
+from .files import load_secret, open_read
 from .policy import checked, relative
 from .preflight import Preflight, module_digest
 from .runs import Runs
+from .sanitize import (
+    sanitize_capabilities,
+    sanitize_events,
+    sanitize_job_report,
+    sanitize_run_info,
+    sanitize_status,
+)
 
 
 class ControlApiService:
@@ -30,29 +39,68 @@ class ControlApiService:
         self.config = runtime.config
         self.runs = Runs(self.config, runtime.logger.journal)
         root = self.config.project_root
+        relay = self.config.api.relay
+        self.approval_secret = None
+        if relay.mode != "off":
+            self.approval_secret = load_secret(
+                root,
+                relay.approval_secret_env,
+                relay.approval_secret_file,
+                required=False,
+                label="Relay approval secret",
+            )
+        self._pending_reviews: dict[str, Review] = {}
+        self._review_lock = Lock()
         state = checked(root, root / relative(self.config.api.state_directory))
         state.mkdir(parents=True, exist_ok=True)
         self.db = checked(root, state / "journal.sqlite")
         self._stage_lock = Lock()
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY, job_id TEXT UNIQUE, created_at REAL,
-                action TEXT, state TEXT, result TEXT)"""
+                action TEXT, state TEXT, result TEXT, channel TEXT NOT NULL DEFAULT 'local')"""
             )
+            if "channel" not in {row[1] for row in db.execute("PRAGMA table_info(audit)")}:
+                db.execute("ALTER TABLE audit ADD COLUMN channel TEXT NOT NULL DEFAULT 'local'")
 
+            columns = {row[1] for row in db.execute("PRAGMA table_info(stage_keys)")}
+            migrate = columns and "channel" not in columns
+            if migrate:
+                db.execute("ALTER TABLE stage_keys RENAME TO local_stage_keys")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS stage_keys(
-                key_sha256 TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
-                job_id TEXT UNIQUE NOT NULL, result TEXT)"""
+                channel TEXT NOT NULL DEFAULT 'local', key_sha256 TEXT NOT NULL,
+                request_sha256 TEXT NOT NULL, job_id TEXT UNIQUE NOT NULL, result TEXT,
+                PRIMARY KEY(channel,key_sha256))"""
             )
+            if migrate:
+                db.execute(
+                    """INSERT INTO stage_keys(channel,key_sha256,request_sha256,job_id,result)
+                       SELECT 'local',key_sha256,request_sha256,job_id,result FROM local_stage_keys"""
+                )
+                db.execute("DROP TABLE local_stage_keys")
 
-        mode = self.config.api.local.mode
-        self.auto_run = mode == "auto_run"
-        self.approvals = (
-            RunApprovals(self.db) if mode in ("approval_required", "auto_run") else None
-        )
+        self.approvals = None
+        if any(
+            mode in ("approval_required", "auto_run")
+            for mode in (self.config.api.local.mode, relay.mode)
+        ):
+            self.approvals = RunApprovals(self.db, self._resolve_review)
+
+    def channel_mode(self, channel: str) -> str:
+        if channel == "local":
+            return self.config.api.local.mode
+        if channel == "relay":
+            return self.config.api.relay.mode
+        raise ValueError("Unknown API channel")
+
+    def _resolve_review(self, job_id):
+        with self._review_lock:
+            if self._pending_reviews.pop(job_id, None) is not None:
+                self.runtime.messages.put(RuntimeMessage("approval_resolved", job_id))
 
     async def snapshot(self, status):
         runtime = self.runtime
@@ -118,8 +166,21 @@ class ControlApiService:
             active_alarm_count=len(runtime.events.active_events()),
         )
 
-    def runtime_snapshot(self, status):
-        return self.runtime_result(self.snapshot(status))
+    def runtime_snapshot(self, status, channel="local"):
+        self.channel_mode(channel)
+        result = self.runtime_result(self.snapshot(status))
+        if channel == "local":
+            return result
+        resources = self.config.resource_payload("measurement")
+        if status:
+            return sanitize_status(
+                result, resources=resources, project_root=self.config.project_root
+            )
+        modules, specs = result
+        caps = self._relay_capabilities(
+            dict(modules=modules, measurement_resources=list(resources.values()))
+        )
+        return caps["modules"], specs
 
     def runtime_result(self, operation):
         try:
@@ -129,8 +190,16 @@ class ControlApiService:
             raise ApiError("RUNTIME_UNAVAILABLE", "Runtime is not available", 503) from exc
         return future.result(timeout=3)
 
-    def capabilities(self):
+    def _relay_capabilities(self, caps):
+        return sanitize_capabilities(
+            caps,
+            project_root=self.config.project_root,
+            upload_raw_module_settings=self.config.api.relay.upload_raw_module_settings,
+        )
+
+    def capabilities(self, channel="local"):
         cfg = self.config
+        mode = self.channel_mode(channel)
         modules, specs = self.runtime_snapshot(False)
         panels = []
         for p in cfg.panels:
@@ -176,7 +245,35 @@ class ControlApiService:
                         ) from exc
             else:
                 m["saved_settings"] = {}
-        return {**static, "static_config_sha256": sha, "modules": modules}, specs
+        caps = {**static, "mode": mode, "static_config_sha256": sha, "modules": modules}
+        return (self._relay_capabilities(caps) if channel == "relay" else caps), specs
+
+    def _redactions(self):
+        return dict(
+            project_root=self.config.project_root,
+            addresses=tuple(r.address for r in self.config.instrument_resources),
+        )
+
+    def events(self, active_only, limit, channel="local"):
+        self.channel_mode(channel)
+        events = self.runtime.events
+        rows = events.active_events()[:limit] if active_only else events.recent_events(limit)
+        data = [asdict(e) for e in rows]
+        if channel == "relay":
+            data = sanitize_events(data, **self._redactions())
+        return {"events": data}
+
+    def runs_listing(self, limit, cursor=None, channel="local"):
+        self.channel_mode(channel)
+        listing = self.runs.listing(limit, cursor)
+        if channel == "relay":
+            listing["runs"] = [sanitize_run_info(row) for row in listing["runs"]]
+        return listing
+
+    def run_info(self, key, channel="local"):
+        self.channel_mode(channel)
+        info = self.runs.info(key)
+        return sanitize_run_info(info) if channel == "relay" else info
 
     @staticmethod
     def _key_hash(job):
@@ -188,10 +285,10 @@ class ControlApiService:
         return digest(key)
 
     @staticmethod
-    def _lookup(db, key_hash, request_hash):
+    def _lookup(db, channel, key_hash, request_hash):
         row = db.execute(
-            "SELECT request_sha256,job_id,result FROM stage_keys WHERE key_sha256=?",
-            (key_hash,),
+            "SELECT request_sha256,job_id,result FROM stage_keys WHERE channel=? AND key_sha256=?",
+            (channel, key_hash),
         ).fetchone()
         if row:
             if row[0] != request_hash:
@@ -213,8 +310,9 @@ class ControlApiService:
                 )
             return previous
 
-    async def control(self, job, received):
-        if self.approvals is None:
+    async def control(self, job, received, *, channel="local"):
+        mode = self.channel_mode(channel)
+        if mode not in ("approval_required", "auto_run"):
             raise ApiError("WRITE_FORBIDDEN", "Control disabled in this mode", 403)
         action = job.get("action")
         target = job.get("run_instance_id")
@@ -230,7 +328,7 @@ class ControlApiService:
         ):
             raise ApiError("INVALID_JOB", "Invalid control request")
         key_hash = self._key_hash(job)
-        if action == "resume" and not self.auto_run:
+        if action == "resume" and mode != "auto_run":
             raise ApiError(
                 "WRITE_FORBIDDEN",
                 "Pause keeps module outputs active. Resume requires the local GUI or auto_run mode.",
@@ -245,7 +343,7 @@ class ControlApiService:
                 db.execute("BEGIN IMMEDIATE")
                 if time.monotonic() >= received + ttl:
                     raise ApiError("CONTROL_EXPIRED", "Control request expired", 409)
-                previous = self._lookup(db, key_hash, request_hash)
+                previous = self._lookup(db, channel, key_hash, request_hash)
                 if previous is not None:
                     return previous
                 if target != runtime.run_instance_id or (
@@ -277,7 +375,8 @@ class ControlApiService:
                     )
                 job_id = uuid4().hex
                 db.execute(
-                    "INSERT INTO stage_keys VALUES(?,?,?,NULL)", (key_hash, request_hash, job_id)
+                    "INSERT INTO stage_keys(channel,key_sha256,request_sha256,job_id) VALUES(?,?,?,?)",
+                    (channel, key_hash, request_hash, job_id),
                 )
                 result = dict(
                     job_id=job_id, action=action, state="result_unknown", run_instance_id=target
@@ -294,23 +393,24 @@ class ControlApiService:
                 return RunApprovals.record(db, job_id, "completed", result)
 
     def _key_request(
-        self, key_hash, request_hash, job_id=None, review=None, result=None, owner=None
+        self, channel, key_hash, request_hash, job_id=None, review=None, result=None, owner=None
     ):
         # A committed reservation without a result must never create a second bundle.
         with closing(sqlite3.connect(self.db, timeout=0.1 if owner else 5)) as db, db:
             if job_id is not None:
                 db.execute("BEGIN IMMEDIATE")
-            previous = self._lookup(db, key_hash, request_hash)
-            if previous is not None:
+            previous = self._lookup(db, channel, key_hash, request_hash)
+            if previous is not None or job_id is None:
                 return previous
-            if job_id is not None:
-                db.execute(
-                    "INSERT INTO stage_keys(key_sha256,request_sha256,job_id) VALUES(?,?,?)",
-                    (key_hash, request_hash, job_id),
-                )
-
-                if review is not None:
-                    self.approvals.admit(db, review, result, owner)
+            db.execute(
+                "INSERT INTO stage_keys(channel,key_sha256,request_sha256,job_id) VALUES(?,?,?,?)",
+                (channel, key_hash, request_hash, job_id),
+            )
+            if review is None:
+                return
+            expired = self.approvals.admit(db, review, result, owner)
+        if expired:
+            self._resolve_review(expired)
 
     def check_gui_edits(self, module_id):
         dirty = self.runtime.gui_dirty_modules
@@ -352,7 +452,13 @@ class ControlApiService:
         admitted = False
         try:
             previous = self._key_request(
-                key_hash, request_hash, review.job_id, review, result, runtime.run_instance_id
+                review.channel,
+                key_hash,
+                request_hash,
+                review.job_id,
+                review,
+                result,
+                runtime.run_instance_id,
             )
             if previous is not None:
                 return previous
@@ -361,88 +467,133 @@ class ControlApiService:
             if not admitted:
                 runtime._on_progress(RunProgress(RunState.IDLE))
                 runtime._end_sequence()
+        self._start_background(review)
+
+    def _start_background(self, review):
         task = asyncio.create_task(self._execute(review))
-        runtime._sequence_task = task
+        self.runtime._sequence_task = task
         task.add_done_callback(self._auto_done)
 
     @staticmethod
     def _auto_done(task):
         if not task.cancelled() and (error := task.exception()) is not None:
-            logging.error("Unexpected auto_run failure", exc_info=error)
+            logging.error("Unexpected background API job failure", exc_info=error)
 
-    def submit(self, job, *, module_id=None, module_action=None):
+    def submit(self, job, *, module_id=None, module_action=None, channel="local"):
+        mode = self.channel_mode(channel)
+        auto = mode == "auto_run"
         if module_id is not None:
             job = dict(job, module_id=module_id, action=module_action)
         received = time.time()
         action = job.get("action")
         job_id = uuid4().hex
-        running = (action == "run" or module_id is not None) and self.approvals is not None
+        running = action == "run" or module_id is not None
         keyed = running or (action == "stage" and "idempotency_key" in job)
         reserved = False
         try:
-            if not running and action not in ("preflight", "stage"):
+            if (
+                mode == "off"
+                or (running and mode == "preflight_only")
+                or (not running and action not in ("preflight", "stage"))
+            ):
                 raise ApiError("WRITE_FORBIDDEN", "Action disabled in this mode", 403)
             if keyed:
-                if running and not self.auto_run and not self.runtime.approval_ui:
+                remote = channel == "relay" and self.approval_secret is not None
+                if running and not auto and not (self.runtime.approval_ui or remote):
                     raise ApiError("APPROVAL_UI_REQUIRED", "Local operator UI required", 403)
                 key_hash, request_hash = self._key_hash(job), digest(job)
                 with self._stage_lock:
-                    previous = self._key_request(key_hash, request_hash)
-                    if previous is None and running and self.auto_run:
+                    previous = self._key_request(channel, key_hash, request_hash)
+                    if previous is None and running and auto:
                         # Don't plan against partially applied settings from a busy station.
                         self.runtime_result(self._check_auto_available(module_id))
                 if previous is not None:
-                    return self._current(previous)
+                    return self._report(self._current(previous), channel)
 
             caps, specs = self.capabilities()
             plan = Preflight(self.runtime.engine, caps, specs)
-            result = plan.validate(job)
+            result = plan.validate(job, channel=channel)
             result["job_id"] = job_id
             review = None
             if running:
                 api = self.config.api
-                ttl = api.job_ttl_seconds if self.auto_run else api.approval_ttl_seconds
-                review = Review.create(job, result, plan, received, ttl)
-                if self.auto_run:
+                ttl = api.job_ttl_seconds if auto else api.approval_ttl_seconds
+                review = Review.create(job, result, plan, received, ttl, channel=channel, auto=auto)
+                if auto:
                     with self._stage_lock:
                         # An identical submission may have won while this worker validated.
-                        previous = self._key_request(key_hash, request_hash)
+                        previous = self._key_request(channel, key_hash, request_hash)
                         if previous is None:
                             previous = self.runtime_result(
                                 self._admit_auto(key_hash, request_hash, review, result)
                             )
-                    return self._current(previous) if previous is not None else result
+                    return self._report(
+                        self._current(previous) if previous is not None else result, channel
+                    )
             with self._stage_lock if keyed else nullcontext():
                 if keyed:
-                    previous = self._key_request(key_hash, request_hash, job_id, review, result)
+                    previous = self._key_request(
+                        channel, key_hash, request_hash, job_id, review, result
+                    )
                     if previous is not None:
-                        return self._current(previous)
+                        return self._report(self._current(previous), channel)
                     if running:
-                        self.runtime.messages.put(RuntimeMessage("approval_request", review))
-                        return result
+                        with self._review_lock:
+                            self._pending_reviews[job_id] = review
+                            if self.runtime.approval_ui:
+                                self.runtime.messages.put(
+                                    RuntimeMessage("approval_request", review)
+                                )
+                        # Headless stations may have neither a dialog timer nor a polling client.
+                        # Drop the private review on expiry. SQLite expires on lookup/admission.
+                        loop = self.runtime._loop
+                        if loop is not None and loop.is_running():
+                            try:
+                                loop.call_soon_threadsafe(
+                                    loop.call_later,
+                                    review.expires_at - time.time(),
+                                    self._resolve_review,
+                                    job_id,
+                                )
+                            except RuntimeError:
+                                logging.debug("Runtime closed before review expiry scheduling", exc_info=True)
+                        return self._report(result, channel)
                     reserved = True
                 if action == "stage":
                     plan.stage(job, result)
-                self.record(job_id, action, result)
-            return result
-        except OSError:
+                self.record(job_id, action, result, channel)
+            return self._report(result, channel)
+        except OSError as exc:
             state = "result_unknown" if reserved else "failed"
-            self.record(job_id, action, dict(state=state, code="STORAGE_ERROR"))
+            self.record(job_id, action, dict(state=state, code="STORAGE_ERROR"), channel)
+            if channel == "relay":
+                raise ApiError("STORAGE_ERROR", "Station file operation failed", 500) from exc
             raise
         except (ApiError, ValueError, TypeError, RecursionError, OverflowError) as exc:
             error = exc if isinstance(exc, ApiError) else ApiError("INVALID_JOB", str(exc))
             state = "result_unknown" if reserved else "failed"
-            self.record(job_id, action, dict(state=state, code=error.code))
+            self.record(job_id, action, dict(state=state, code=error.code), channel)
+            if channel == "relay":
+                raise self._relay_error(error) from exc
             if error is exc:
                 raise
             raise error from exc
 
-    def record(self, job_id, action, result):
+    def _relay_error(self, error):
+        clean = sanitize_job_report(
+            {"message": str(error), "details": error.details}, **self._redactions()
+        )
+        return ApiError(error.code, clean["message"], error.status, clean["details"])
+
+    def _report(self, result, channel):
+        return sanitize_job_report(result, **self._redactions()) if channel == "relay" else result
+
+    def record(self, job_id, action, result, channel="local"):
         payload = json.dumps(result, allow_nan=False)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute(
-                "INSERT INTO audit(job_id,created_at,action,state,result) VALUES(?,?,?,?,?)",
-                (job_id, time.time(), str(action)[:32], result["state"], payload),
+                "INSERT INTO audit(job_id,created_at,action,state,result,channel) VALUES(?,?,?,?,?,?)",
+                (job_id, time.time(), str(action)[:32], result["state"], payload, channel),
             )
             if result["state"] == "staged":
                 db.execute("UPDATE stage_keys SET result=? WHERE job_id=?", (payload, job_id))
@@ -455,13 +606,14 @@ class ControlApiService:
                 "records": [
                     dict(row)
                     for row in db.execute(
-                        "SELECT job_id,created_at,action,state FROM audit ORDER BY id DESC LIMIT ?",
+                        "SELECT job_id,channel,created_at,action,state FROM audit ORDER BY id DESC LIMIT ?",
                         (limit,),
                     )
                 ]
             }
 
-    def job(self, key):
+    def job(self, key, channel="local"):
+        self.channel_mode(channel)
         with closing(sqlite3.connect(self.db)) as db:
             row = db.execute("SELECT result FROM stage_keys WHERE job_id=?", (key,)).fetchone()
             if not row:
@@ -471,11 +623,13 @@ class ControlApiService:
             if row[0] is None:
                 return {"job_id": key, "state": "result_unknown"}
             result = json.loads(row[0])
-        return self._current(result)
+        return self._report(self._current(result), channel)
 
     def _current(self, result):
         if result["state"] == "awaiting_approval" and time.time() >= result["expires_at"]:
-            return RunApprovals.expire(self.db, result["job_id"])
+            expired = RunApprovals.expire(self.db, result["job_id"])
+            self._resolve_review(result["job_id"])
+            return expired
         if result["state"] in ("preparing", "starting"):
             status = self.runtime_snapshot(True)
             if result["run_instance_id"] == status["run_instance_id"]:
@@ -488,7 +642,7 @@ class ControlApiService:
         review.check_time()
         try:
             plan = Preflight(self.runtime.engine, *self.capabilities())
-            current = plan.validate(json.loads(review.request))
+            current = plan.validate(json.loads(review.request), channel=review.channel)
         except (OSError, ValueError, ApiError) as exc:
             raise ApiError("APPROVAL_STALE", f"Revalidation failed: {exc}", 409) from exc
         if current["approval_fingerprint"] != review.fingerprint:
@@ -496,18 +650,107 @@ class ControlApiService:
 
         return plan
 
+    async def remote_decide(self, payload: dict) -> dict:
+        if self.channel_mode("relay") not in ("approval_required", "auto_run"):
+            raise ApiError("WRITE_FORBIDDEN", "Relay approvals disabled in this mode", 403)
+        if self.approval_secret is None:
+            raise ApiError("REMOTE_APPROVAL_DISABLED", "No relay approval secret", 403)
+        if not isinstance(payload, dict) or payload.keys() != {
+            "station_id",
+            "job_id",
+            "decision",
+            "approval_fingerprint",
+            "nonce",
+            "expires_at",
+            "signature",
+        }:
+            raise ApiError("INVALID_JOB", "Invalid approval fields")
+        fields = payload.copy()
+        signature = fields.pop("signature")
+        job_id = fields["job_id"]
+        fingerprint = fields["approval_fingerprint"]
+        nonce = fields["nonce"]
+        expires = fields["expires_at"]
+        if (
+            fields["station_id"] != self.config.api.relay.station_id
+            or fields["decision"] not in ("approve", "reject")
+            or not isinstance(job_id, str)
+            or not job_id
+            or not isinstance(fingerprint, str)
+            or not fingerprint
+            or not isinstance(nonce, str)
+            or not re.fullmatch(r"[!-~]{16,128}", nonce)
+            or type(expires) not in (int, float)
+            or (type(expires) is float and not math.isfinite(expires))
+            or not isinstance(signature, str)
+            or not re.fullmatch(r"[a-fA-F0-9]{64}", signature)
+        ):
+            raise ApiError("INVALID_JOB", "Invalid approval values")
+        if time.time() >= expires:
+            raise ApiError("APPROVAL_EXPIRED", "Approval signature expired", 409)
+        try:
+            expected = sign_remote_approval(self.approval_secret, **fields)
+        except UnicodeEncodeError as exc:
+            raise ApiError("INVALID_JOB", "Invalid approval text") from exc
+        if not hmac.compare_digest(expected, signature):
+            raise ApiError("INVALID_APPROVAL_SIGNATURE", "Invalid approval signature", 403)
+        with self._review_lock:
+            review = self._pending_reviews.get(job_id)
+        if review is None or review.channel != "relay":
+            raise ApiError("APPROVAL_INVALID", "No pending relay approval", 409)
+        if review.fingerprint != fingerprint:
+            raise ApiError("APPROVAL_FINGERPRINT_MISMATCH", "Approval fingerprint differs", 409)
+        if expires > review.expires_at:
+            raise ApiError("APPROVAL_EXPIRED", "Signature outlives approval", 409)
+        approve = fields["decision"] == "approve"
+        try:
+            if approve:
+                await self._check_auto_available(review.module_id)
+                review.check_time()
+            await asyncio.to_thread(self.approvals.consume_nonce, nonce, job_id, expires)
+            if not approve:
+                return self._report(await self.decide(review, False), "relay")
+
+            # Recheck after the nonce write, then hand off the lease without yielding.
+            await self._check_auto_available(review.module_id)
+            runtime = self.runtime
+            runtime._begin_sequence(RuntimePhase.PREPARING, job_id)
+            admitted = False
+            try:
+                result = self.approvals.change(
+                    review, "approved", prepare_owner=runtime.run_instance_id
+                )
+                self._resolve_review(job_id)
+                if result["state"] == "preparing":
+                    self._start_background(review)
+                    admitted = True
+            finally:
+                if not admitted:
+                    runtime._on_progress(RunProgress(RunState.IDLE))
+                    runtime._end_sequence()
+        except InstrumentError as exc:
+            raise self._relay_error(ApiError(exc.code, str(exc), 409)) from exc
+        except ApiError as exc:
+            raise self._relay_error(exc) from exc
+        return self._report(result, "relay")
+
     async def decide(self, review, approve):
         if not approve and time.time() >= review.expires_at:
-            return await asyncio.to_thread(RunApprovals.expire, self.db, review.job_id)
-        change = self.approvals.change
-        decision = await asyncio.to_thread(change, review, "approved" if approve else "rejected")
+            decision = await asyncio.to_thread(RunApprovals.expire, self.db, review.job_id)
+            self._resolve_review(review.job_id)
+            return decision
+        decision = await asyncio.to_thread(
+            self.approvals.change, review, "approved" if approve else "rejected"
+        )
+        self._resolve_review(review.job_id)
         if decision["state"] != "approved":
             return decision
-        return await self._execute(review)
+        return await self._execute(review, background=False)
 
-    async def _execute(self, review):
+    async def _execute(self, review, *, background=True):
         runtime = self.runtime
-        acquired = self.auto_run
+        # Both auto-run and remote approval acquire the lease before scheduling the task.
+        acquired = background
         before = runtime.logger.paths
         terminal = "interrupted"
         details = {}
@@ -515,7 +758,7 @@ class ControlApiService:
             if not acquired:
                 runtime._begin_sequence(RuntimePhase.PREPARING, review.job_id)
                 acquired = True
-            state = await runtime._run_approved(review, details)
+            state = await runtime._run_approved(review, details, already_preparing=background)
             if state is RunState.STOPPED and runtime.progress.state is not RunState.STOPPED:
                 runtime._on_progress(RunProgress(state, message="Preparation stopped"))
             elif review.action != "run":
@@ -526,11 +769,11 @@ class ControlApiService:
             terminal = "expired" if exc.code == "APPROVAL_EXPIRED" else "failed"
             details["code"] = exc.code
             details["message"] = str(exc)[:512]
-            if not self.auto_run:
+            if not background:
                 raise
             runtime._on_progress(RunProgress(RunState.FAULTED, message=str(exc)))
         finally:
-            if self.auto_run and terminal == "interrupted":
+            if background and terminal == "interrupted":
                 runtime._on_progress(RunProgress(RunState.FAULTED, message="API job interrupted"))
             if terminal == "stopped":
                 details["failed_step"] = None

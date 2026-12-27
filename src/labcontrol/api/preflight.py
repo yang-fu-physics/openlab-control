@@ -78,7 +78,8 @@ class Preflight:
         if self.points > 100000 or self.steps > 200000 or time.monotonic() > self.deadline:
             raise ApiError("SEQUENCE_BUDGET_EXCEEDED", "Preflight work limit exceeded")
 
-    def validate(self, job):
+    def validate(self, job, *, channel="local"):
+        self.channel = channel
         if "ttl_seconds" in job and (
             type(job["ttl_seconds"]) is not int or job["ttl_seconds"] <= 0
         ):
@@ -191,7 +192,12 @@ class Preflight:
         result = parse_sequence(text, instrument_commands=self.engine.instrument_sequence_commands)
         for issue in result.issues:
             if issue.level == "error" or issue.line_number == 0:
-                raise ApiError("SEQUENCE_PARSE_ERROR", f"Line {issue.line_number}: {issue.message}")
+                message = (
+                    "Invalid subsequence command"
+                    if source is not None and self.channel == "relay"
+                    else issue.message
+                )
+                raise ApiError("SEQUENCE_PARSE_ERROR", f"Line {issue.line_number}: {message}")
         key = source.relative_to(self.root).as_posix() if source else "<root>"
         self.hashes[key] = hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()
         target = "subsequences/" + digest(key)[:16] + ".seq" if source else "sequence.seq"

@@ -1,7 +1,8 @@
-"""Single-use local operator approvals. Only digests and job reports go to SQLite."""
+"""Single-use approvals. Only digests and job reports go to SQLite."""
 
 from __future__ import annotations
 
+import hmac
 import json
 import secrets
 import sqlite3
@@ -11,6 +12,25 @@ from dataclasses import dataclass
 
 from .planning import ApiError, digest
 from .policy import checked
+
+
+def sign_remote_approval(
+    secret: bytes,
+    *,
+    station_id: str,
+    job_id: str,
+    decision: str,
+    approval_fingerprint: str,
+    nonce: str,
+    expires_at: int | float,
+) -> str:
+    data = json.dumps(
+        [station_id, job_id, decision, approval_fingerprint, nonce, expires_at],
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.digest(secret, data, "sha256").hex()
 
 
 @dataclass(frozen=True)
@@ -26,9 +46,11 @@ class Review:
     action: str
     module_id: str | None
     overwrite_modules: frozenset[str]
+    channel: str
+    auto: bool
 
     @classmethod
-    def create(cls, job, result, plan, received, default_ttl=900):
+    def create(cls, job, result, plan, received, default_ttl=900, *, channel="local", auto=False):
         deadline = received + min(job.get("ttl_seconds", default_ttl), 900)
         execution = result["ordered_execution_plan"]
         overwrite = set(execution["to_disable"])
@@ -79,6 +101,8 @@ class Review:
             job["action"],
             module_id,
             frozenset(overwrite),
+            channel,
+            auto,
         )
 
     @property
@@ -86,6 +110,8 @@ class Review:
         return digest(
             [
                 self.job_id,
+                self.channel,
+                self.auto,
                 self.fingerprint,
                 self.nonce,
                 self.expires_at,
@@ -105,8 +131,9 @@ class Review:
 class RunApprovals:
     """One outstanding request per station. Terminal reports stay in the shared key registry."""
 
-    def __init__(self, path):
+    def __init__(self, path, on_resolved=None):
         self.path = path
+        self.on_resolved = on_resolved
         # A second process must not recover the live operator's pending or dispatched job.
         lock = checked(path.parent, path.with_name("approval-owner.sqlite"))
         self.owner = sqlite3.connect(lock, timeout=0)
@@ -121,6 +148,11 @@ class RunApprovals:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
+                """CREATE TABLE IF NOT EXISTS approval_nonces(
+                nonce_sha256 TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+                used_at REAL NOT NULL, expires_at REAL NOT NULL)"""
+            )
+            db.execute(
                 """CREATE TABLE IF NOT EXISTS active_run(
                 station INTEGER PRIMARY KEY CHECK(station=1),
                 job_id TEXT NOT NULL, state TEXT NOT NULL, binding TEXT NOT NULL)"""
@@ -133,6 +165,23 @@ class RunApprovals:
             if row:
                 state = "result_unknown" if row[1] == "dispatched" else "cancelled_on_restart"
                 self._save(db, row[0], state)
+        if row and self.on_resolved:
+            self.on_resolved(row[0])
+
+    def consume_nonce(self, nonce, job_id, expires_at):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            if now >= expires_at:
+                raise ApiError("APPROVAL_EXPIRED", "Approval request expired", 409)
+            db.execute("DELETE FROM approval_nonces WHERE expires_at < ?", (now - 86400,))
+            try:
+                db.execute(
+                    "INSERT INTO approval_nonces VALUES(?,?,?,?)",
+                    (digest(nonce), job_id, now, expires_at),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ApiError("NONCE_REPLAYED", "Approval nonce already used", 409) from exc
 
     @staticmethod
     def _save(db, job_id, state, result=None, **changes):
@@ -161,9 +210,9 @@ class RunApprovals:
         data = json.dumps(result, allow_nan=False)
         db.execute("UPDATE stage_keys SET result=? WHERE job_id=?", (data, job_id))
         db.execute(
-            """INSERT OR REPLACE INTO audit(job_id,created_at,action,state,result)
-                      VALUES(?,?,?,?,?)""",
-            (job_id, time.time(), result.get("action", "run"), state, data),
+            """INSERT OR REPLACE INTO audit(job_id,created_at,action,state,result,channel)
+               SELECT job_id,?,?,?,?,channel FROM stage_keys WHERE job_id=?""",
+            (time.time(), result.get("action", "run"), state, data, job_id),
         )
         db.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id)-5000 FROM audit)")
         return result
@@ -192,9 +241,10 @@ class RunApprovals:
             (review.job_id, state, review.binding),
         )
         self._save(db, review.job_id, state, result)
+        return row[0] if row else None
 
-    def change(self, review, state, **changes):
-        with closing(sqlite3.connect(self.path)) as db, db:
+    def change(self, review, state, *, prepare_owner=None, **changes):
+        with closing(sqlite3.connect(self.path, timeout=0.1 if prepare_owner else 5)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT state FROM active_run WHERE job_id=? AND binding=?",
@@ -214,6 +264,10 @@ class RunApprovals:
                 review.check_time()
             if state in ("approved", "rejected") and time.time() >= review.expires_at:
                 state = "expired"
+            if state == "approved" and prepare_owner is not None:
+                # A remote decision already holds the lease. Commit both transitions together.
+                state = "preparing"
+                changes["run_instance_id"] = prepare_owner
             if state == "interrupted":
                 state = "result_unknown" if row[0] == "dispatched" else "failed"
             return self._save(db, review.job_id, state, **changes)

@@ -26,6 +26,7 @@ from .alarm_reporting import AlarmReporter, validate_alarm_token
 from .config import AppConfig, AlarmReportingConfig, validate_alarm_reporting
 from .datafile import DatRunLogger
 from .api.server import OpenLabLocalAPI
+from .api.service import ControlApiService
 from .api.approvals import Review
 from .api.planning import ApiError
 from .api.preflight import module_digest
@@ -70,6 +71,7 @@ class RuntimeService:
         self.logger: DatRunLogger | None = None
         self.engine: SequenceEngine | None = None
         self.local_api: OpenLabLocalAPI | None = None
+        self.api_service: ControlApiService | None = None
         self.approval_ui = False
         self.gui_dirty_modules: frozenset[str] = frozenset()
         self.progress = RunProgress(RunState.IDLE)
@@ -128,7 +130,8 @@ class RuntimeService:
                 self.events,
                 self.instrument_descriptors,
             )
-            journal = RunFileJournal() if self.config.api.local.mode != "off" else None
+            api = self.config.api
+            journal = RunFileJournal() if api.local.mode != "off" or api.relay.mode != "off" else None
             self.logger = DatRunLogger(self.config, self.events, journal)
             self.modules = MeasurementModuleService(
                 self.module_descriptors,
@@ -155,13 +158,14 @@ class RuntimeService:
                 RuntimeMessage("snapshots", initial_snapshots)
             )
             self._poll_task = loop.create_task(self._poll_loop())
-            if journal:
-                self.local_api = OpenLabLocalAPI(self)
+            if journal is not None:
+                self.api_service = ControlApiService(self)
+                if api.local.mode != "off":
+                    self.local_api = OpenLabLocalAPI(self, self.api_service)
         except Exception as exc:
             self.messages.put(RuntimeMessage("startup_error", str(exc)))
         finally:
             self._ready.set()
-        api = self.local_api
         try:
             loop.run_forever()
         finally:
@@ -173,8 +177,8 @@ class RuntimeService:
             if pending:
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.close()
-            if api is not None and api.service.approvals is not None:
-                api.service.approvals.owner.close()
+            if self.api_service is not None and self.api_service.approvals is not None:
+                self.api_service.approvals.owner.close()
 
     async def _poll_loop(self) -> None:
         assert self.instruments is not None
@@ -511,12 +515,14 @@ class RuntimeService:
         finally:
             self._end_sequence()
 
-    async def _run_approved(self, approval: Review, details: dict) -> RunState:
-        service = self.local_api.service
+    async def _run_approved(
+        self, approval: Review, details: dict, *, already_preparing: bool
+    ) -> RunState:
+        service = self.api_service or self.local_api.service
         change = service.approvals.change
         details.update(completed_steps=[], mutated_modules=[], failed_step={"action": "recheck"})
         self._check_preparation()
-        if not service.auto_run:
+        if not already_preparing:
             await asyncio.to_thread(change, approval, "preparing", run_instance_id=self.run_instance_id)
         verified = await asyncio.to_thread(service.recheck, approval)
         if self.phase is RuntimePhase.STOPPING:
@@ -527,7 +533,7 @@ class RuntimeService:
             raise ApiError("APPROVAL_STALE", "Module state changed before dispatch", 409)
         self._check_preparation()
         approval.check_time()
-        if service.auto_run:
+        if already_preparing:
             service.check_gui_edits(approval.module_id)
         execution = verified.plan
         steps = [

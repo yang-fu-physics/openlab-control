@@ -2813,12 +2813,13 @@ class MainWindow(QMainWindow):
         return dirty
 
     def _review_api_run(self, review) -> None:
-        service = self.runtime.local_api.service
+        service = self.runtime.api_service or self.runtime.local_api.service
         dialog = QDialog(self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setObjectName("apiRunReview")
+        dialog.setProperty("apiJobId", review.job_id)
         action = f"{review.action} {review.module_id}" if review.module_id else "run"
-        dialog.setWindowTitle(f"OpenLab · Review local API {action}")
+        dialog.setWindowTitle(f"OpenLab · Review {review.channel} API {action}")
         dialog.resize(810, 560)
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel(
@@ -2890,6 +2891,11 @@ class MainWindow(QMainWindow):
                 self._handle_event(message.payload)
             elif message.kind == "approval_request":
                 self._review_api_run(message.payload)
+            elif message.kind == "approval_resolved":
+                for dialog in self.findChildren(QDialog, "apiRunReview"):
+                    if dialog.isVisible() and dialog.property("apiJobId") == message.payload:
+                        dialog.finished.disconnect()
+                        dialog.close()
             elif message.kind == "approval_result":
                 error = message.payload.exception()
                 if error is not None:
@@ -4672,8 +4678,9 @@ class MainWindow(QMainWindow):
         for viewer in tuple(self.data_browser_windows):
             viewer.close()
         for dialog in self.findChildren(QDialog, "apiRunReview"):
-            dialog.finished.disconnect()
-            dialog.close()
+            if dialog.isVisible():
+                dialog.finished.disconnect()
+                dialog.close()
         self.timer.stop()
         try:
             self.runtime.shutdown()

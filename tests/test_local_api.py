@@ -1742,7 +1742,7 @@ class AutoRunTests(ApiFixture):
         )
         with closing(sqlite3.connect(service.db)) as db, db:
             db.execute(
-                "INSERT INTO stage_keys VALUES(?,?,?,NULL)",
+                "INSERT INTO stage_keys(key_sha256,request_sha256,job_id) VALUES(?,?,?)",
                 (digest("lost"), digest(["control", resume]), "lost"),
             )
             RunApprovals.record(
