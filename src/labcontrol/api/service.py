@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -12,6 +13,9 @@ from dataclasses import asdict
 from threading import Lock
 from uuid import uuid4
 
+from ..models import RuntimeMessage
+from ..instruments.base import InstrumentError
+from .approvals import Review, RunApprovals
 from .planning import ApiError, digest
 from .files import open_read
 from .policy import checked, relative
@@ -42,6 +46,10 @@ class ControlApiService:
                 key_sha256 TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
                 job_id TEXT UNIQUE NOT NULL, result TEXT)"""
             )
+
+        self.approvals = (
+            RunApprovals(self.db) if self.config.api.local.mode == "approval_required" else None
+        )
 
     async def snapshot(self, status):
         runtime = self.runtime
@@ -164,7 +172,7 @@ class ControlApiService:
                 m["saved_settings"] = {}
         return {**static, "static_config_sha256": sha, "modules": modules}, specs
 
-    def _stage_request(self, key_hash, request_hash, job_id=None):
+    def _key_request(self, key_hash, request_hash, job_id=None, review=None, result=None):
         # A committed reservation without a result must never create a second bundle.
         with closing(sqlite3.connect(self.db)) as db, db:
             if job_id is not None:
@@ -176,7 +184,7 @@ class ControlApiService:
             if row:
                 if row[0] != request_hash:
                     raise ApiError(
-                        "IDEMPOTENCY_KEY_CONFLICT", "Key already used for another draft", 409
+                        "IDEMPOTENCY_KEY_CONFLICT", "Key already used for another job", 409
                     )
                 if row[2] is None:
                     raise ApiError(
@@ -185,43 +193,61 @@ class ControlApiService:
                         409,
                         {"job_id": row[1]},
                     )
-                return json.loads(row[2])
+                previous = json.loads(row[2])
+                if previous["state"] == "result_unknown":
+                    raise ApiError(
+                        "COMMAND_RESULT_UNKNOWN",
+                        "Verify the instrument state locally",
+                        409,
+                        {"job_id": row[1]},
+                    )
+                return previous
             if job_id is not None:
                 db.execute(
                     "INSERT INTO stage_keys(key_sha256,request_sha256,job_id) VALUES(?,?,?)",
                     (key_hash, request_hash, job_id),
                 )
 
+                if review is not None:
+                    self.approvals.admit(db, review, result)
+
     def submit(self, job):
+        received = time.time()
         action = job.get("action")
         job_id = uuid4().hex
-        keyed = action == "stage" and "idempotency_key" in job
+        running = action == "run" and self.approvals is not None
+        keyed = running or (action == "stage" and "idempotency_key" in job)
         reserved = False
         try:
-            if action not in ("preflight", "stage"):
-                raise ApiError("WRITE_FORBIDDEN", "Only preflight and stage are enabled", 403)
+            if not running and action not in ("preflight", "stage"):
+                raise ApiError("WRITE_FORBIDDEN", "Action disabled in this mode", 403)
             if keyed:
-                key = job["idempotency_key"]
+                if running and not self.runtime.approval_ui:
+                    raise ApiError("APPROVAL_UI_REQUIRED", "Local operator UI required", 403)
+                key = job.get("idempotency_key")
                 if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,256}", key):
                     raise ApiError(
                         "INVALID_IDEMPOTENCY_KEY", "Expected 1..256 printable ASCII characters", 400
                     )
                 key_hash, request_hash = digest(key), digest(job)
                 with self._stage_lock:
-                    previous = self._stage_request(key_hash, request_hash)
+                    previous = self._key_request(key_hash, request_hash)
                 if previous is not None:
-                    return previous
+                    return self._current(previous)
 
             caps, specs = self.capabilities()
             plan = Preflight(self.runtime.engine, caps, specs)
             result = plan.validate(job)
             result["job_id"] = job_id
-            # Validation can run concurrently. Only publication of keyed drafts is serialized.
+            review = Review.create(job, result, plan, received) if running else None
             with self._stage_lock if keyed else nullcontext():
                 if keyed:
-                    previous = self._stage_request(key_hash, request_hash, job_id)
+                    previous = self._key_request(key_hash, request_hash, job_id, review, result)
                     if previous is not None:
-                        return previous
+                        return self._current(previous)
+                    if running:
+                        self.runtime.messages.put(RuntimeMessage("approval_request", review))
+                        return result
                     reserved = True
                 if action == "stage":
                     plan.stage(job, result)
@@ -272,4 +298,52 @@ class ControlApiService:
                 raise ApiError("JOB_NOT_FOUND", key, 404)
             if row[0] is None:
                 return {"job_id": key, "state": "result_unknown"}
-            return json.loads(row[0])
+            result = json.loads(row[0])
+        return self._current(result)
+
+    def _current(self, result):
+        if result["state"] == "awaiting_approval" and time.time() >= result["expires_at"]:
+            return RunApprovals.expire(self.db, result["job_id"])
+        if result["state"] in ("preparing", "starting"):
+            status = self.runtime_snapshot(True)
+            if result["run_instance_id"] == status["run_instance_id"]:
+                result.update(
+                    state=status["phase"], run_id=status["run_id"], progress=status["progress"]
+                )
+        return result
+
+    def recheck(self, review):
+        review.check_time()
+        try:
+            plan = Preflight(self.runtime.engine, *self.capabilities())
+            current = plan.validate(json.loads(review.request))
+        except (OSError, ValueError, ApiError) as exc:
+            raise ApiError("APPROVAL_STALE", f"Revalidation failed: {exc}", 409) from exc
+        if current["approval_fingerprint"] != review.fingerprint:
+            raise ApiError("APPROVAL_STALE", "Sequence or station changed. Submit again.", 409)
+
+        return plan
+
+    async def decide(self, review, approve):
+        if not approve and time.time() >= review.expires_at:
+            return await asyncio.to_thread(RunApprovals.expire, self.db, review.job_id)
+        change = self.approvals.change
+        decision = await asyncio.to_thread(change, review, "approved" if approve else "rejected")
+        if decision["state"] != "approved":
+            return decision
+        before = self.runtime.logger.paths
+        terminal = "interrupted"
+        details = {}
+        try:
+            state = await self.runtime._run_sequence(review, {}, ())
+            terminal = state.value
+        except (ApiError, InstrumentError) as exc:
+            terminal = "expired" if exc.code == "APPROVAL_EXPIRED" else "failed"
+            details["code"] = exc.code
+            raise
+        finally:
+            after = self.runtime.logger.paths
+            if after is not before:
+                details["run_id"] = after.directory.name
+            result = await asyncio.to_thread(change, review, terminal, **details)
+        return result

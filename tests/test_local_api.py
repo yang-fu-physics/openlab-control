@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
+from threading import Event
 import os
 import shutil
 import sqlite3
@@ -20,11 +22,12 @@ from tests.configuration_fixtures import write_simulated_configuration
 from labcontrol.config import load_config, ConfigurationError
 from labcontrol.runtime import RuntimeService
 from labcontrol.instruments.base import InstrumentError
-from labcontrol.models import RunState, Severity
+from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
 from labcontrol.api.planning import ApiError, plan_modules
+from labcontrol.api.approvals import Review, RunApprovals
 from labcontrol.api.service import ControlApiService
 from labcontrol.api.server import OpenLabLocalAPI
 from labcontrol.api.journal import Entry
@@ -49,7 +52,9 @@ HALL = {
 }
 
 
-class LocalApiTests(unittest.TestCase):
+class ApiFixture(unittest.TestCase):
+    mode = "preflight_only"
+
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
@@ -60,12 +65,11 @@ class LocalApiTests(unittest.TestCase):
             ROOT / "modules" / "tutorial_resistance", cls.root / "modules" / "tutorial_resistance"
         )
         with config.open("a") as f:
-            f.write(
-                '\n[api.local]\nmode="preflight_only"\nport=0\ntoken_env="OPENLAB_TEST_TOKEN"\n'
-            )
+            f.write(f'\n[api.local]\nmode="{cls.mode}"\nport=0\ntoken_env="OPENLAB_TEST_TOKEN"\n')
         with patch.dict(os.environ, OPENLAB_TEST_TOKEN=TOKEN):
             cls.runtime = RuntimeService(load_config(config))
             cls.addClassCleanup(cls.runtime.shutdown)
+            cls.runtime.approval_ui = True
             cls.runtime.start()
         if cls.runtime.local_api is None:
             raise RuntimeError(
@@ -95,6 +99,8 @@ class LocalApiTests(unittest.TestCase):
         finally:
             conn.close()
 
+
+class LocalApiTests(ApiFixture):
     def test_auth_and_permissions(self):
         for headers, status in [
             ({"Authorization": "Bearer " + "é" * 32}, 401),
@@ -651,7 +657,268 @@ class LocalApiTests(unittest.TestCase):
         self.assertEqual(self.request(url + "data/summary?file=a.dat")["committed_rows"], 1)
 
 
+class ApprovalTests(ApiFixture):
+    mode = "approval_required"
+    job = {"action": "run", "sequence_text": "T Measure\nT End Sequence\n"}
+
+    def review(self):
+        requests = [
+            m.payload for m in self.runtime.drain_messages() if m.kind == "approval_request"
+        ]
+        self.assertEqual(len(requests), 1)
+        return requests[0]
+
+    def decide(self, review, approve=True):
+        return self.runtime._submit(self.runtime.local_api.service.decide(review, approve)).result(
+            12
+        )
+
+    def test_one_local_decision_per_key(self):
+        self.request("jobs", self.job, 400)
+        with patch.object(self.runtime, "approval_ui", False):
+            self.request("jobs", self.job, 403, {"Idempotency-Key": "no-ui"})
+        self.request("jobs", dict(HALL, action="run", idempotency_key="setup"), 409)
+        with ThreadPoolExecutor(3) as pool:
+            reports = list(
+                pool.map(
+                    lambda _: self.request("jobs", self.job, 202, {"Idempotency-Key": "reject"}),
+                    range(3),
+                )
+            )
+        self.assertEqual(len({r["job_id"] for r in reports}), 1)
+        self.assertIsNone(reports[0]["run_instance_id"])
+        self.assertEqual(reports[0]["state"], "awaiting_approval")
+        review = self.review()
+        url = "jobs/" + review.job_id
+        for path in (url + "/approve", url + "/reject", "control"):
+            self.request(path, {}, 403)
+        for key in ("busy", "reject"):
+            self.request("jobs", dict(self.job, idempotency_key=key, name="other"), 409)
+        with self.assertRaises(ApiError):
+            self.decide(replace(review, nonce="wrong"))
+        self.assertEqual(self.decide(review, False)["state"], "rejected")
+        with self.assertRaises(ApiError):
+            self.decide(review)
+        self.assertEqual(self.request(url)["state"], "rejected")
+        self.assertEqual(
+            self.request("jobs", self.job, 200, {"Idempotency-Key": "reject"}), self.request(url)
+        )
+
+    def test_concurrent_approval_is_consumed_once(self):
+        job = dict(self.job, idempotency_key="double-click")
+        self.request("jobs", job, 202)
+        review = self.review()
+        with ThreadPoolExecutor(2) as pool, patch.object(
+            self.runtime.engine, "run_plan", return_value=RunState.COMPLETED
+        ) as execute:
+            futures = [pool.submit(self.decide, review) for _ in range(2)]
+            errors = [future.exception() for future in futures]
+        self.assertEqual(errors.count(None), 1)
+        self.assertEqual([e.code for e in errors if e is not None], ["APPROVAL_INVALID"])
+        execute.assert_awaited_once()
+
+    def test_expiry(self):
+        job = dict(self.job, idempotency_key="timeout", ttl_seconds=60)
+        report = self.request("jobs", job, 202)
+        review = self.review()
+        with patch("labcontrol.api.approvals.time.time", return_value=report["expires_at"]):
+            self.assertEqual(self.decide(review)["state"], "expired")
+        self.assertEqual(self.request("jobs", job)["state"], "expired")
+        report = self.request("jobs", dict(job, idempotency_key="expired-poll"), 202)
+        review = self.review()
+        with patch("labcontrol.api.approvals.time.time", return_value=report["expires_at"]):
+            self.assertEqual(self.request("jobs/" + review.job_id)["state"], "expired")
+            self.assertEqual(self.decide(review, False)["state"], "expired")
+
+    def test_subsequence_change_invalidates_review(self):
+        child = self.root / "sequences/stale.seq"
+        child.parent.mkdir(exist_ok=True)
+        child.write_text(self.job["sequence_text"])
+        job = dict(
+            self.job,
+            idempotency_key="drift",
+            sequence_text="T Call Sequence sequences/stale.seq\nT End Sequence\n",
+        )
+        self.request("jobs", job, 202)
+        review = self.review()
+        child.write_text("T End Sequence\n")
+        with patch.object(self.runtime.engine, "run_plan") as execute, self.assertRaises(ApiError):
+            self.decide(review)
+        execute.assert_not_called()
+        self.assertEqual(self.request("jobs", job)["code"], "APPROVAL_STALE")
+
+    def test_approved_nested_measurement_and_replay(self):
+        mid = "tutorial_resistance"
+        self.runtime.enable_module(mid).result(10)
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        self.runtime.apply_module_settings(mid, HALL["modules"][mid]).result(5)
+        child = self.root / "sequences/approved.seq"
+        child.parent.mkdir(exist_ok=True)
+        child.write_text(self.job["sequence_text"])
+        job = dict(
+            self.job,
+            idempotency_key="once",
+            sequence_text="T Set Datafile create approved.dat\nT Call Sequence sequences/approved.seq\nT End Sequence\n",
+        )
+        report = self.request("jobs", job, 202)
+        review = self.review()
+        original = self.runtime.engine.prepare_plan
+
+        async def prepare(*args, **kwargs):
+            child.unlink()
+            return await original(*args, **kwargs)
+
+        with patch.object(self.runtime.engine, "prepare_plan", prepare):
+            result = self.decide(review)
+        self.assertEqual(result["state"], "completed")
+        self.assertTrue(result["run_instance_id"])
+        self.assertEqual(self.request("jobs/" + report["job_id"]), result)
+        self.assertEqual(self.request("jobs", job), result)
+        summary = self.request("runs/" + result["run_id"] + "/data/summary?file=approved.dat")
+        self.assertEqual(summary["committed_rows"], 4)
+        self.assertNotIn(review.nonce, json.dumps(result))
+
+    def test_stop_during_recheck(self):
+        service = self.runtime.local_api.service
+        self.request("jobs", dict(self.job, idempotency_key="stop"), 202)
+        review = self.review()
+        entered, release = Event(), Event()
+
+        def wait_for_stop(_):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        with patch.object(service, "recheck", wait_for_stop), patch.object(
+            self.runtime.engine, "run_plan"
+        ) as execute:
+            future = self.runtime._submit(service.decide(review, True))
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.request("jobs/" + review.job_id)["state"], "preparing")
+                self.runtime.stop_sequence()
+            finally:
+                release.set()
+            self.assertEqual(future.result(5)["state"], "stopped")
+            execute.assert_not_called()
+
+    def test_final_checks_block_dispatch(self):
+        approvals = self.runtime.local_api.service.approvals
+
+        def expire_before_dispatch():
+            if self.runtime.phase is RuntimePhase.STARTING:
+                raise ApiError("APPROVAL_EXPIRED", "Run request expired", 409)
+
+        def fail_final_preparation():
+            if self.runtime.phase is RuntimePhase.STARTING:
+                raise InstrumentError("Preparation failed", "PREPARATION_ERROR")
+
+        for code, failure in (
+            ("APPROVAL_EXPIRED", patch.object(Review, "check_time", side_effect=expire_before_dispatch)),
+            ("APPROVAL_STALE", patch("labcontrol.runtime.module_digest", return_value="changed")),
+            ("PREPARATION_ERROR", patch.object(self.runtime, "_check_preparation", fail_final_preparation)),
+        ):
+            with self.subTest(code=code):
+                job = dict(self.job, idempotency_key=f"final-{code}")
+                self.request("jobs", job, 202)
+                review = self.review()
+                with (
+                    failure,
+                    patch.object(approvals, "change", wraps=approvals.change) as change,
+                    patch.object(self.runtime.engine, "run_plan") as execute,
+                    self.assertRaises((ApiError, InstrumentError)) as error,
+                ):
+                    self.decide(review)
+                self.assertEqual(error.exception.code, code)
+                self.assertNotIn("dispatched", [call.args[1] for call in change.call_args_list])
+                execute.assert_not_called()
+                self.assertEqual(self.request("jobs", job)["code"], code)
+
+    def test_stop_during_dispatch_commit(self):
+        approvals = self.runtime.local_api.service.approvals
+        self.request("jobs", dict(self.job, idempotency_key="stop-dispatch"), 202)
+        review = self.review()
+        change = approvals.change
+
+        def stop_on_dispatch(review, state, **kw):
+            if state == "dispatched":
+                self.runtime.stop_sequence()
+            return change(review, state, **kw)
+
+        with patch.object(approvals, "change", stop_on_dispatch), patch.object(
+            self.runtime.engine, "run_plan"
+        ) as execute:
+            self.assertEqual(self.decide(review)["state"], "stopped")
+            execute.assert_not_called()
+
+    def test_restart_recovery_never_replays(self):
+        service = self.runtime.local_api.service
+        for dispatched in (False, True):
+            job = dict(self.job, idempotency_key=f"restart-{dispatched}")
+            self.request("jobs", job, 202)
+            review = self.review()
+            with self.assertRaises(sqlite3.OperationalError):
+                RunApprovals(service.db)
+            if dispatched:
+                service.approvals.change(review, "approved")
+                service.approvals.change(review, "preparing", run_instance_id="pending")
+                service.approvals.change(review, "dispatched")
+            service.approvals.recover()
+            result = self.request("jobs/" + review.job_id)
+            if dispatched:
+                self.assertEqual(result["state"], "result_unknown")
+                self.assertEqual(
+                    self.request("jobs", job, 409)["error"]["code"], "COMMAND_RESULT_UNKNOWN"
+                )
+            else:
+                self.assertEqual(result["state"], "cancelled_on_restart")
+                self.assertEqual(self.request("jobs", job), result)
+            with self.assertRaises(ApiError):
+                self.decide(review)
+
+    def test_module_change_invalidates_review(self):
+        job = dict(self.job, idempotency_key="module-change")
+        self.request("jobs", job, 202)
+        review = self.review()
+        mid = "tutorial_resistance"
+        self.runtime.enable_module(mid).result(10)
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        self.runtime.apply_module_settings(mid, HALL["modules"][mid]).result(5)
+        with self.assertRaises(ApiError) as error:
+            self.decide(review)
+        self.assertEqual(error.exception.code, "APPROVAL_STALE")
+        self.assertIsNone(self.request("jobs", job)["run_id"])
+
+    def test_dispatch_commit_failure_blocks_run(self):
+        service = self.runtime.local_api.service
+        job = dict(self.job, idempotency_key="db-failure")
+        self.request("jobs", job, 202)
+        review = self.review()
+        change = service.approvals.change
+
+        def fail_dispatch(review, state, **kw):
+            if state == "dispatched":
+                raise sqlite3.OperationalError("cannot commit")
+            return change(review, state, **kw)
+
+        with patch.object(service.approvals, "change", fail_dispatch), patch.object(
+            self.runtime.engine, "run_plan"
+        ) as execute, self.assertRaises(sqlite3.OperationalError):
+            self.decide(review)
+        execute.assert_not_called()
+        self.assertEqual(self.request("jobs", job)["state"], "failed")
+
+
 class ApiPolicyTests(unittest.TestCase):
+    def test_review_preserves_non_ascii_module_settings(self):
+        plan = Mock(
+            sources={},
+            modules={"demo": {"settings_confirmation": "confirmed"}},
+            settings={"demo": {"label": "样品温度"}},
+        )
+        result = dict(job_id="preview", approval_fingerprint="fp", initial_state_digest="state", total_steps=1)
+        review = Review.create(ApprovalTests.job, result, plan, received=0)
+        self.assertIn("样品温度", dict(review.previews)["Active modules"])
+
     def test_overload_disconnect_still_closes_socket(self):
         from threading import Lock
 

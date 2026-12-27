@@ -74,8 +74,8 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
         raise ValueError("api and api.local must be tables")
     values = dict(raw)
     local = LocalConfig(**values.pop("local", {}))
-    if local.mode not in ("off", "preflight_only"):
-        raise ValueError("api.local.mode must be off or preflight_only in this build")
+    if local.mode not in ("off", "preflight_only", "approval_required"):
+        raise ValueError("Expected off, preflight_only or approval_required for api.local.mode")
     if (
         local.host not in ("127.0.0.1", "::1")
         or type(local.port) is not int

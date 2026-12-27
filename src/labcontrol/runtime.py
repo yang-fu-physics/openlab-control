@@ -26,6 +26,9 @@ from .alarm_reporting import AlarmReporter, validate_alarm_token
 from .config import AppConfig, AlarmReportingConfig, validate_alarm_reporting
 from .datafile import DatRunLogger
 from .api.server import OpenLabLocalAPI
+from .api.approvals import Review
+from .api.planning import ApiError
+from .api.preflight import module_digest
 from .api.journal import RunFileJournal
 from .system_log import SystemLogRecorder
 from .events import EventManager
@@ -66,6 +69,7 @@ class RuntimeService:
         self.logger: DatRunLogger | None = None
         self.engine: SequenceEngine | None = None
         self.local_api: OpenLabLocalAPI | None = None
+        self.approval_ui = False
         self.progress = RunProgress(RunState.IDLE)
         self.run_instance_id: str | None = None
         self.phase = RuntimePhase.IDLE
@@ -154,6 +158,7 @@ class RuntimeService:
             self.messages.put(RuntimeMessage("startup_error", str(exc)))
         finally:
             self._ready.set()
+        api = self.local_api
         try:
             loop.run_forever()
         finally:
@@ -165,6 +170,8 @@ class RuntimeService:
             if pending:
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.close()
+            if api is not None and api.service.approvals is not None:
+                api.service.approvals.owner.close()
 
     async def _poll_loop(self) -> None:
         assert self.instruments is not None
@@ -451,11 +458,12 @@ class RuntimeService:
 
     async def _run_sequence(
         self,
-        document: SequenceDocument,
+        document: SequenceDocument | Review,
         module_settings: dict[str, dict[str, object]],
         apply_modules: tuple[str, ...],
     ) -> RunState:
         self._require_idle()
+        approval = document if isinstance(document, Review) else None
         if self._in_flight_manual_ops:
             raise InstrumentError("A manual operation is still in progress", "RUNTIME_BUSY")
         owner = str(uuid4())
@@ -466,8 +474,22 @@ class RuntimeService:
         self.progress = RunProgress(RunState.IDLE)
         try:
             self.logger.begin_run_events()
-            self._set_phase(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
-            plan = await self.engine.prepare_plan(document)
+            if approval is not None:
+                service = self.local_api.service
+                self._set_phase(RuntimePhase.PREPARING)
+                self._check_preparation()
+                await asyncio.to_thread(
+                    service.approvals.change, approval, "preparing", run_instance_id=owner
+                )
+                verified = await asyncio.to_thread(service.recheck, approval)
+                if self.phase is RuntimePhase.STOPPING:
+                    self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
+                    return RunState.STOPPED
+                module_settings = verified.settings
+                plan = await self.engine.prepare_plan(verified.document, frozen_calls=verified.calls)
+            else:
+                self._set_phase(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
+                plan = await self.engine.prepare_plan(document)
             if plan is None:
                 return self.engine.state
             for module_id in apply_modules:
@@ -476,6 +498,8 @@ class RuntimeService:
                 await self._finish_write(
                     self._apply_for_run, module_id, module_settings[module_id]
                 )
+            if approval is not None and self.phase is RuntimePhase.PREPARING:
+                self._check_preparation()
             if self.phase is RuntimePhase.PREPARING:
                 self._set_phase(RuntimePhase.STARTING)
             # Drain queued Stop requests before handing the lease to the engine.
@@ -483,8 +507,18 @@ class RuntimeService:
             if self.phase is RuntimePhase.STOPPING:
                 self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
                 return RunState.STOPPED
-            if apply_modules or self._preparation_error:
+            if approval is not None:
+                approval.check_time()
+                modules, _ = await service.snapshot(False)
+                if module_digest(modules) != approval.initial_state_digest:
+                    raise ApiError("APPROVAL_STALE", "Module state changed before dispatch", 409)
+            if apply_modules or approval is not None or self._preparation_error:
                 self._check_preparation()
+            if approval is not None:
+                await asyncio.to_thread(service.approvals.change, approval, "dispatched")
+                if self.phase is RuntimePhase.STOPPING:
+                    self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
+                    return RunState.STOPPED
             return await self.engine.run_plan(plan, module_settings)
         finally:
             self._sequence_task = None

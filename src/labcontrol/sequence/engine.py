@@ -170,7 +170,9 @@ class SequenceEngine:
             return self.state
         return await self.run_plan(plan, module_settings)
 
-    async def prepare_plan(self, document: SequenceDocument) -> PrevalidatedSequencePlan | None:
+    async def prepare_plan(
+        self, document: SequenceDocument, *, frozen_calls: Mapping[str, SequenceDocument] | None = None,
+    ) -> PrevalidatedSequencePlan | None:
         """Validate the leased snapshot before any Apply or execution."""
         if self._planning_stop is not None or self.state in (
             RunState.RUNNING, RunState.PAUSED, RunState.STOPPING,
@@ -203,7 +205,7 @@ class SequenceEngine:
         self._planning_stop = Event()
         try:
             try:
-                plan = await asyncio.to_thread(self._build_plan, document, self._planning_stop)
+                plan = await asyncio.to_thread(self._build_plan, document, self._planning_stop, frozen_calls)
                 self._check_control()
                 return plan
             finally:
@@ -1039,7 +1041,10 @@ class SequenceEngine:
                 set_guard(None)
         await self._checkpoint()
 
-    def _build_plan(self, document: SequenceDocument, stop: Event) -> PrevalidatedSequencePlan:
+    def _build_plan(
+        self, document: SequenceDocument, stop: Event,
+        frozen_calls: Mapping[str, SequenceDocument] | None = None,
+    ) -> PrevalidatedSequencePlan:
         """Expand each source once, before opening a run or moving any target."""
         sources: dict[Path, tuple[SequenceDocument, int]] = {}
         subsequences = {}
@@ -1123,6 +1128,12 @@ class SequenceEngine:
                         module_points[command.id] = tuple(values)
                         iterations = len(values)
                 elif kind is CommandType.CALL_SEQUENCE:
+                    if frozen_calls is not None:
+                        # API validation already resolved every edge. Never reopen a reviewed path.
+                        sub = frozen_calls[command.id]
+                        subsequences[command.id] = sub
+                        total += visit(sub.commands, base, stack)
+                        continue
                     source = (base / str(command.params.get("path", ""))).resolve()
                     if source in stack:
                         raise InstrumentError(

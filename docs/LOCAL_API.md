@@ -1,6 +1,6 @@
 # OpenLab Control 本机 API 试用说明
 
-默认关闭本机 API。启用 `preflight_only` 后，可在同一台电脑上验证 SEQ、保存草稿、读取运行状态和实验数据。API 不会执行 SEQ、调用模块的写方法或批准作业。主程序启动仍会按本机仪表配置正常连接和轮询。
+默认关闭本机 API。启用 `preflight_only` 后，可在同一台电脑上验证 SEQ、保存草稿、读取运行状态和实验数据。该模式不会执行 SEQ。另选 `approval_required` 时，本机操作员可以在 GUI 审核并启动一次运行，可能改变仪表输出。主程序启动仍会按本机仪表配置正常连接和轮询。
 
 ## 先用模拟环境验收
 
@@ -58,10 +58,21 @@ $job.idempotency_key = [guid]::NewGuid().ToString()
 Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Headers $headers -Body ($job | ConvertTo-Json)
 ```
 
-- 仅 `stage` 支持去重。键为 1 至 256 个不含空格的可打印 ASCII 字符，也可用 `Idempotency-Key` 请求头传入。两处同时提供时必须一致。省略键时每次都会创建新草稿。
+- 保存草稿时可选用幂等键。键为 1 至 256 个不含空格的可打印 ASCII 字符，也可用 `Idempotency-Key` 请求头传入。两处同时提供时必须一致。省略键时每次都会创建新草稿。
 - 同一键和相同请求会返回已保存的结果，即使原子序列文件已变化，也不会重新打包。换用同一键提交不同内容会得到 HTTP 409 和 `IDEMPOTENCY_KEY_CONFLICT`。需要重新保存时使用新键。
 - 如果在登记键之后未能记录最终结果，重试会返回 HTTP 409 和 `STAGE_RESULT_UNKNOWN`。先按返回的 `job_id` 查询作业并核对草稿目录，避免重复生成。键摘要和对应结果保存在 SQLite 中，重启后仍有效，独立于最近 5,000 条审计记录的保留上限。
 - 设置文件在登记键前校验格式和大小，校验失败可修改后沿用原键。保存时出现磁盘错误会返回 `500 STORAGE_ERROR`。已登记但无法确认发布结果的作业查询状态为 `result_unknown`。
+
+## 提交给本机操作员审核
+
+先在模拟环境使用。将 `[api.local]` 的 `mode` 改成 `"approval_required"`，重启 GUI，重新读取会话凭据。每个状态目录只能有一个审批实例。先在 GUI 启用所需模块并完成 Apply。涉及启停模块、改设置或需要人工恢复的作业将被拒绝。
+
+将已预检的原始 JSON 的 `action` 改为 `"run"`，为本次运行分配新的 `Idempotency-Key` 请求头或 `idempotency_key` 字段，向 `POST /jobs` 提交。审批有效期 `ttl_seconds` 从提交算起，默认及上限均为 900 秒。批准后仍须在有效期内启动，运行中不会因审批过期而停止。
+
+1. 响应 `202 awaiting_approval` 带有 `job_id` 和 Unix 秒数 `expires_at`。等待审批时不占用控制权，`run_instance_id` 为空。一次只接收一个尚未结束的运行请求。
+2. 在本机对话框检查主 SEQ、所有子文件、模块设置和指纹。勾选确认后点击 **Approve and Run** 才能启动。关闭或点击 **Reject** 拒绝该请求。控制繁忙或启用模块存在未应用的编辑时会拒绝批准。HTTP 无权审批或控制仪表。
+3. 通过 `GET /jobs/{job_id}` 查询状态。准备时取得控制权和 `run_instance_id`，重新核对配置、模块及子文件，再执行审核过的内存快照。派发记录提交失败不会启动。使用主窗口的 Stop 停止。运行目录创建后可按 `run_id` 查询数据。
+4. 网络超时只重发完全相同的请求和键。重启审批实例后，派发前中断的作业为 `cancelled_on_restart`，已派发且缺少终态的作业为 `result_unknown`。后者重试返回 `409 COMMAND_RESULT_UNKNOWN`，须在现场核查仪表状态和数据，禁止换键自动重试。
 
 ## 查询和数据读取
 
@@ -69,7 +80,7 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 | --- | --- |
 | GET /status、GET /capabilities | 仪表、模块、采样状态和静态配置摘要 |
 | GET /events?active_only=false&limit=100 | 进程内最近 500 条事件或变更，默认只列活动告警 |
-| POST /jobs、GET /jobs/{job_id} | JSON 预检与草稿，查询已记录的结果 |
+| POST /jobs、GET /jobs/{job_id} | 预检、草稿、提交本机审批及查询作业 |
 | GET /audit?limit=100 | SQLite WAL 保存最近 5,000 条作业记录，含预检失败 |
 | GET /runs?limit=50、GET /runs/{run_id} | 运行目录与可下载文件，后续页传入 cursor |
 | GET /runs/{run_id}/data/summary?file=sample.dat&tail=20 | DAT 表头、列名、已提交行数与最多 200 行末尾记录 |
@@ -87,5 +98,5 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 - 可选的 `[api]` 字段包括 `sequence_directories`、`inbox_directory`、`state_directory`、`max_body_bytes` 和固定为 false 的 `allow_external_seq_paths`。默认目录依次为 sequences 与 examples、sequences/inbox、.openlab_api。请求上限 1 MiB，最多 16 个子文件、8 层调用、10 万扫描点、20 万步。预检在 HTTP 工作线程检查 5 秒预算，无法强制中断单次阻塞的文件操作。
 - 只在可信本机目录试用。Windows 对下载及子序列读取核对最终句柄，对会话凭据使用创建时私有 DACL。草稿和 SQLite 目录依赖本机文件系统权限，尚未完成所有并发路径替换攻击场景的验证。
-- 未实现自动运行、本地审批、硬件写入幂等和恢复、Relay 或 MCP。不要直接复制 RFC 中包含这些选项的完整 TOML。关闭时设为 `mode = "off"` 后重启。
+- 未实现自动运行、通过 API 变更模块或暂停和恢复、远程审批、Relay 或 MCP。不要直接复制 RFC 中包含这些选项的完整 TOML。关闭时设为 `mode = "off"` 后重启。
 - 配套 [OpenLab Skill](../skills/openlab-local/SKILL.md) 随源码提供，不会安装到用户全局目录。

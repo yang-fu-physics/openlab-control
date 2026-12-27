@@ -21,12 +21,17 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
+    QCheckBox,
+    QDialog,
+    QPushButton,
+    QPlainTextEdit,
     QDockWidget,
     QGroupBox,
     QMessageBox,
     QSizePolicy,
 )
 
+from labcontrol.api.approvals import RunApprovals  # noqa: E402
 from labcontrol.app import configure_qt_appearance  # noqa: E402
 from labcontrol.config import load_config  # noqa: E402
 from labcontrol.models import (  # noqa: E402
@@ -75,6 +80,77 @@ class MainWindowLayoutTests(unittest.TestCase):
         cls.application = QApplication.instance() or QApplication([])
         cls.config = load_simulated_config()
         configure_qt_appearance(cls.application, cls.config.ui_scale)
+
+    def _open_api_review(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        path = write_simulated_configuration(Path(tmp))
+        with path.open("a") as f:
+            f.write('\n[api.local]\nmode="approval_required"\nport=0\ntoken_env="OPENLAB_GUI_TOKEN"\n')
+        with patch.dict(os.environ, OPENLAB_GUI_TOKEN="T" * 48):
+            window = MainWindow(load_config(path))
+        self.addCleanup(self.application.processEvents)
+        text = "T Remark <b>operator review</b>\nT End Sequence\n"
+        job = {"action": "run", "sequence_text": text, "idempotency_key": "gui"}
+        report = window.runtime.local_api.service.submit(job)
+        window._drain_runtime_messages()
+        dialog, = [d for d in window.findChildren(QDialog, "apiRunReview") if d.isVisible()]
+        self.assertIn(text, [v.toPlainText() for v in dialog.findChildren(QPlainTextEdit)])
+        return window, dialog, report
+
+    def test_local_api_needs_explicit_operator_confirmation(self):
+        window, dialog, report = self._open_api_review()
+        self.addCleanup(window.close)
+        approve, = [b for b in dialog.findChildren(QPushButton) if b.text() == "Approve and Run"]
+        self.assertFalse(approve.isEnabled())
+        self.assertIsNone(window._pending_run)
+        dialog.findChild(QCheckBox).click()
+        approve.click()
+        pending = window._pending_run
+        self.assertEqual(window.current_run_state, RunState.RUNNING)
+        self.assertFalse(window.modules_action.isEnabled())
+        self.assertFalse(window.run_button.isEnabled())
+        self.assertFalse(window.pause_button.isEnabled())
+        self.assertTrue(window.stop_button.isEnabled())
+        pending.result(10)
+        window._drain_runtime_messages()
+        self.assertEqual(window.runtime.local_api.service.job(report["job_id"])["state"], "completed")
+
+    def test_gui_run_waits_for_pending_result_even_after_terminal_progress(self):
+        window = MainWindow(self.config)
+        self.addCleanup(window.close)
+        window._pending_run = Future()
+        window.current_run_state = RunState.COMPLETED
+        with patch.object(window, "_module_command_document_issues", side_effect=AssertionError):
+            window._run_sequence()
+
+    def test_expired_api_approval_restores_idle_controls(self):
+        window, dialog, report = self._open_api_review()
+        self.addCleanup(window.close)
+        dialog.findChild(QCheckBox).click()
+        with patch("labcontrol.api.approvals.time.time", return_value=report["expires_at"]):
+            dialog.accept()
+            self.assertEqual(window._pending_run.result(10)["state"], "expired")
+        window._check_pending_run()
+        self.assertIsNone(window._pending_run)
+        self.assertEqual(window.current_run_state, RunState.IDLE)
+        self.assertTrue(window.modules_action.isEnabled())
+        self.assertTrue(window.run_button.isEnabled())
+        self.assertFalse(window.pause_button.isEnabled())
+        self.assertFalse(window.stop_button.isEnabled())
+        self.assertEqual(window.run_status_label.property("runState"), "idle")
+        self.assertIn("expired", window.statusBar().currentMessage())
+        self.assertIn("not started", window.log_view.toPlainText())
+
+    def test_close_leaves_open_api_review_for_restart_recovery(self):
+        window, dialog, report = self._open_api_review()
+        service = window.runtime.local_api.service
+        with patch.object(service, "decide", wraps=service.decide) as decide:
+            self.assertTrue(window.close())
+        decide.assert_not_called()
+        self.assertEqual(service.job(report["job_id"])["state"], "awaiting_approval")
+        approvals = RunApprovals(service.db)
+        self.addCleanup(approvals.owner.close)
+        self.assertEqual(service.job(report["job_id"])["state"], "cancelled_on_restart")
 
     def test_manual_set_closes_only_its_dialog_after_success(self):
         window = MainWindow(self.config)

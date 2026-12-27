@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 import json
+import time
 from pathlib import Path
 
 import qtawesome as qta
@@ -32,7 +33,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
+    QDialog,
     QDockWidget,
+    QTabWidget,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -68,6 +72,7 @@ from ..models import (
     EventNotice,
     RunProgress,
     RunState,
+    RuntimeMessage,
     RuntimePhase,
     Severity,
 )
@@ -381,7 +386,7 @@ class MainWindow(QMainWindow):
             str,
             QTreeWidgetItem,
         ] = {}
-        self._pending_run: Future[RunState] | None = None
+        self._pending_run: Future[RunState | dict] | None = None
         # Enable/Disable 是提交到后台 event loop 的 Future。必须保留并收取异常，
         # 否则在后台尚未来得及发布最终 module_state 前失败时，复选框会永久停在
         # Initializing/Disabling，用户也看不到可重试的状态。
@@ -430,6 +435,7 @@ class MainWindow(QMainWindow):
         self._load_default_sequence()
         self._last_active_subwindow = self.mdi.activeSubWindow() or self.sequence_window
         self._initializing_ui = False
+        self.runtime.approval_ui = True
         self.runtime.start()
         self._restore_last_enabled_modules()
         self.timer = QTimer(self)
@@ -2662,7 +2668,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._fit_mdi_windows)
 
     def _run_sequence(self) -> None:
-        if self.current_run_state not in self.TERMINAL_STATES:
+        if self.current_run_state not in self.TERMINAL_STATES or self._pending_run is not None:
             return
         module_command_issues = self._module_command_document_issues(
             self.document,
@@ -2758,11 +2764,15 @@ class MainWindow(QMainWindow):
         *,
         apply_modules: tuple[str, ...] = (),
     ) -> None:
-        self._close_after_stop = False
-        self.run_directory = None
-        self._pending_run = self.runtime.run_sequence(
+        future = self.runtime.run_sequence(
             self.document, module_settings, apply_modules=apply_modules
         )
+        self._track_pending_run(future)
+
+    def _track_pending_run(self, future: Future[RunState | dict]) -> None:
+        self._close_after_stop = False
+        self.run_directory = None
+        self._pending_run = future
         self._set_runtime_editable(False)
         self.current_run_state = RunState.RUNNING
         self._set_run_status_badge("Starting Sequence", "starting")
@@ -2793,12 +2803,78 @@ class MainWindow(QMainWindow):
             self.instrument_setup_dialog.set_runtime_editable(editable)
         self.status_panel.set_actions_enabled(editable)
 
+    def _review_api_run(self, review) -> None:
+        service = self.runtime.local_api.service
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setObjectName("apiRunReview")
+        dialog.setWindowTitle("OpenLab · Review local API run")
+        dialog.resize(810, 560)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(
+            f"Job {review.job_id}  ·  {review.steps} steps  ·  "
+            f"Expires {datetime.fromtimestamp(review.expires_at):%H:%M:%S}\n"
+            f"Fingerprint {review.fingerprint}"
+        ))
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+        for name, text in review.previews:
+            view = QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setPlainText(text)
+            tabs.addTab(view, name.replace("&", "&&"))
+
+        confirm = QCheckBox("I reviewed the sequence and module settings. This can move instruments.")
+        layout.addWidget(confirm)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        reject = QPushButton("Reject")
+        approve = QPushButton("Approve and Run")
+        approve.setEnabled(False)
+        approve.setAutoDefault(False)
+        reject.setDefault(True)
+        buttons.addWidget(reject)
+        buttons.addWidget(approve)
+        confirm.toggled.connect(approve.setEnabled)
+        reject.clicked.connect(dialog.reject)
+        approve.clicked.connect(dialog.accept)
+
+        def finish(code):
+            accepted = code == QDialog.DialogCode.Accepted and confirm.isChecked()
+            if accepted and (
+                self._pending_run is not None or self._pending_module_operations
+                or self._pending_manual_operations or self.runtime.phase is not RuntimePhase.IDLE
+                or any(w.has_unapplied_edits() for key, w in self.module_windows.items()
+                       if key in self.enabled_modules)
+            ):
+                accepted = False
+                self.statusBar().showMessage("API run rejected. Resolve busy controls or unapplied edits.")
+            future = self.runtime._submit(service.decide(review, accepted))
+            if accepted:
+                self._track_pending_run(future)
+            else:
+                future.add_done_callback(
+                    lambda f: self.runtime.messages.put(RuntimeMessage("approval_result", f))
+                )
+
+        dialog.finished.connect(finish)
+        timer = QTimer(dialog)
+        timer.timeout.connect(lambda: dialog.reject() if time.time() >= review.expires_at else None)
+        timer.start(500)
+        dialog.show()
+
     def _drain_runtime_messages(self) -> None:
         for message in self.runtime.drain_messages():
             if message.kind == "snapshots":
                 self._handle_snapshots(message.payload)
             elif message.kind == "event":
                 self._handle_event(message.payload)
+            elif message.kind == "approval_request":
+                self._review_api_run(message.payload)
+            elif message.kind == "approval_result":
+                error = message.payload.exception()
+                if error is not None:
+                    self._append_log("ERROR", "api", "REVIEW_FAILED", str(error))
             elif message.kind == "runtime_phase":
                 phase = message.payload
                 idle = phase is RuntimePhase.IDLE
@@ -2811,7 +2887,7 @@ class MainWindow(QMainWindow):
                         self.current_run_state = RunState.RUNNING
                     self.run_button.setEnabled(False)
                 if phase is RuntimePhase.PREPARING:
-                    self._set_run_status_badge("Applying Module Settings", "applying")
+                    self._set_run_status_badge("Preparing Run", "applying")
                 self.pause_button.setEnabled(phase in (RuntimePhase.RUNNING, RuntimePhase.PAUSED))
                 self.stop_button.setEnabled(not idle and phase is not RuntimePhase.STOPPING)
             elif message.kind == "progress":
@@ -2965,6 +3041,12 @@ class MainWindow(QMainWindow):
             self._append_log("ERROR", "sequence", "RUN_FAILED", str(error))
             self._handle_progress(RunProgress(RunState.FAULTED, message=str(error)))
         else:
+            result = future.result()
+            if isinstance(result, dict) and result.get("state") == "expired":
+                message = "The approved API run had already expired and was not started."
+                self._append_log("WARNING", "api", "APPROVAL_EXPIRED", message)
+                self._handle_progress(RunProgress(RunState.IDLE, message=message))
+                return
             self._apply_deferred_sequence_module_settings()
             self._update_run_availability()
 
@@ -4536,6 +4618,9 @@ class MainWindow(QMainWindow):
             window.close()
         for viewer in tuple(self.data_browser_windows):
             viewer.close()
+        for dialog in self.findChildren(QDialog, "apiRunReview"):
+            dialog.finished.disconnect()
+            dialog.close()
         self.timer.stop()
         try:
             self.runtime.shutdown()
