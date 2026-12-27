@@ -35,6 +35,7 @@ from .events import EventManager
 from .models import EventNotice, RunProgress, RunState, RuntimeMessage, RuntimePhase, Severity
 from .measurement.manifest import ModuleDescriptor, discover_modules
 from .measurement.service import MeasurementModuleService
+from .measurement.settings import save_settings
 from .instruments.manifest import SystemInstrumentDescriptor, discover_system_instruments
 from .instrument_manager import InstrumentManager
 from .instruments.base import InstrumentError
@@ -72,6 +73,7 @@ class RuntimeService:
         self.approval_ui = False
         self.progress = RunProgress(RunState.IDLE)
         self.run_instance_id: str | None = None
+        self.job_id: str | None = None
         self.phase = RuntimePhase.IDLE
         self._in_flight_manual_ops = 0
         self._closing = False
@@ -461,6 +463,8 @@ class RuntimeService:
         document: SequenceDocument | Review,
         module_settings: dict[str, dict[str, object]],
         apply_modules: tuple[str, ...],
+        *,
+        details: dict | None = None,
     ) -> RunState:
         self._require_idle()
         approval = document if isinstance(document, Review) else None
@@ -469,27 +473,23 @@ class RuntimeService:
         owner = str(uuid4())
         self.instruments.acquire_control_lease(owner)
         self.run_instance_id = owner
+        self.job_id = approval.job_id if approval else None
         self._sequence_task = asyncio.current_task()
         self._preparation_error = ""
         self.progress = RunProgress(RunState.IDLE)
         try:
             self.logger.begin_run_events()
             if approval is not None:
-                service = self.local_api.service
                 self._set_phase(RuntimePhase.PREPARING)
-                self._check_preparation()
-                await asyncio.to_thread(
-                    service.approvals.change, approval, "preparing", run_instance_id=owner
-                )
-                verified = await asyncio.to_thread(service.recheck, approval)
-                if self.phase is RuntimePhase.STOPPING:
-                    self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
-                    return RunState.STOPPED
-                module_settings = verified.settings
-                plan = await self.engine.prepare_plan(verified.document, frozen_calls=verified.calls)
-            else:
-                self._set_phase(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
-                plan = await self.engine.prepare_plan(document)
+                state = await self._run_approved(approval, details)
+                if state is RunState.STOPPED and self.progress.state is not RunState.STOPPED:
+                    self._on_progress(RunProgress(state, message="Preparation stopped"))
+                elif approval.action != "run":
+                    message = f"Completed {approval.action} for {approval.module_id}"
+                    self._on_progress(RunProgress(state, message=message))
+                return state
+            self._set_phase(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
+            plan = await self.engine.prepare_plan(document)
             if plan is None:
                 return self.engine.state
             for module_id in apply_modules:
@@ -498,8 +498,6 @@ class RuntimeService:
                 await self._finish_write(
                     self._apply_for_run, module_id, module_settings[module_id]
                 )
-            if approval is not None and self.phase is RuntimePhase.PREPARING:
-                self._check_preparation()
             if self.phase is RuntimePhase.PREPARING:
                 self._set_phase(RuntimePhase.STARTING)
             # Drain queued Stop requests before handing the lease to the engine.
@@ -507,28 +505,134 @@ class RuntimeService:
             if self.phase is RuntimePhase.STOPPING:
                 self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
                 return RunState.STOPPED
-            if approval is not None:
-                approval.check_time()
-                modules, _ = await service.snapshot(False)
-                if module_digest(modules) != approval.initial_state_digest:
-                    raise ApiError("APPROVAL_STALE", "Module state changed before dispatch", 409)
-            if apply_modules or approval is not None or self._preparation_error:
+            if apply_modules or self._preparation_error:
                 self._check_preparation()
-            if approval is not None:
-                await asyncio.to_thread(service.approvals.change, approval, "dispatched")
-                if self.phase is RuntimePhase.STOPPING:
-                    self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
-                    return RunState.STOPPED
             return await self.engine.run_plan(plan, module_settings)
         finally:
             self._sequence_task = None
             self.run_instance_id = None
+            self.job_id = None
             self.instruments.release_control_lease(owner)
             self._set_phase(RuntimePhase.IDLE)
 
+    async def _run_approved(self, approval: Review, details: dict) -> RunState:
+        service = self.local_api.service
+        change = service.approvals.change
+        details.update(completed_steps=[], mutated_modules=[], failed_step={"action": "recheck"})
+        self._check_preparation()
+        await asyncio.to_thread(change, approval, "preparing", run_instance_id=self.run_instance_id)
+        verified = await asyncio.to_thread(service.recheck, approval)
+        if self.phase is RuntimePhase.STOPPING:
+            return RunState.STOPPED
+        modules, specs = await service.snapshot(False)
+        expected = module_digest(modules)
+        if expected != approval.initial_state_digest:
+            raise ApiError("APPROVAL_STALE", "Module state changed before dispatch", 409)
+        self._check_preparation()
+        approval.check_time()
+        execution = verified.plan
+        steps = [
+            *(dict(action="disable", module_id=k) for k in execution["to_disable"]),
+            *(dict(action="enable", module_id=k) for k in execution["to_enable"]),
+            *execution["ordered_apply_steps"],
+        ]
+        if steps:
+            details["failed_step"] = {"action": "dispatch"}
+            await asyncio.to_thread(change, approval, "dispatched")
+            for step in steps:
+                if self.phase is RuntimePhase.STOPPING:
+                    return RunState.STOPPED
+                details["failed_step"] = step
+                await self._finish_write(self._approved_step, approval, verified, step, details)
+            if self.phase is RuntimePhase.STOPPING:
+                return RunState.STOPPED
+        if approval.action != "run":
+            details["failed_step"] = None
+            return RunState.COMPLETED
+
+        details["failed_step"] = {"action": "secondary_preflight"}
+        if steps:
+            self._check_preparation()
+            approval.check_time()
+            modules, specs = await service.snapshot(False)
+            expected = module_digest(modules)
+        try:
+            await asyncio.to_thread(verified.verify_modules, modules, specs)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ApiError("INVALID_MODULE_COMMAND", str(exc)) from exc
+        if self.phase is RuntimePhase.STOPPING:
+            return RunState.STOPPED
+        plan = await self.engine.prepare_plan(verified.document, frozen_calls=verified.calls)
+        if plan is None and (
+            self.engine.state is RunState.FAULTED or self.phase is not RuntimePhase.STOPPING
+        ):
+            raise ApiError("SECONDARY_PREFLIGHT_FAILED", self.progress.message, 409)
+        if self.phase is RuntimePhase.STOPPING:
+            return RunState.STOPPED
+        if verified.generated_limits:
+            await asyncio.to_thread(verified.verify_generated_points, plan)
+            if self.phase is RuntimePhase.STOPPING:
+                return RunState.STOPPED
+        details.update(total_steps=verified.steps, scan_points=verified.points, deferred_checks=[])
+        self._check_preparation()
+        self._set_phase(RuntimePhase.STARTING)
+        await asyncio.sleep(0)
+        if self.phase is RuntimePhase.STOPPING:
+            return RunState.STOPPED
+        approval.check_time()
+        modules, _ = await service.snapshot(False)
+        if module_digest(modules) != expected:
+            raise ApiError("APPROVAL_STALE", "Module state changed during preflight", 409)
+        self._check_preparation()
+        if not steps:
+            details["failed_step"] = {"action": "dispatch"}
+            await asyncio.to_thread(change, approval, "dispatched")
+            if self.phase is RuntimePhase.STOPPING:
+                return RunState.STOPPED
+        details["failed_step"] = None
+        return await self.engine.run_plan(plan, verified.settings)
+
+    async def _approved_step(self, approval, verified, step, details):
+        # Recheck after scheduling the shielded write. Stop lets an in-flight apply persist.
+        if self.phase is RuntimePhase.STOPPING:
+            return
+        self._check_preparation()
+        approval.check_time()
+        key, action = step["module_id"], step["action"]
+        record = self.modules.records[key]
+        if action == "disable":
+            await self.modules.disable(key)
+        elif action == "enable":
+            await self.modules.enable(key)
+        else:
+            values = verified.settings[key]
+            if record.configurable is False:
+                if action == "conditional_apply_if_configurable":
+                    return
+                if values:
+                    raise ApiError("MODULE_NOT_CONFIGURABLE", key)
+            await self.modules.apply_settings(key, values)
+        if key not in details["mutated_modules"]:
+            details["mutated_modules"].append(key)
+        if action in ("required_apply", "conditional_apply_if_configurable"):
+            directory = self.config.resolve_project_path(self.config.modules.data_directory)
+            try:
+                await asyncio.to_thread(save_settings, directory / key / "settings.toml", values)
+            except OSError as exc:
+                self.messages.put(RuntimeMessage("api_settings_applied", (key, values, False)))
+                details.update(hardware_applied=True, disk_persisted=False)
+                code = "MODULE_SETTINGS_SAVE_FAILED"
+                self.events.report(Severity.ERROR, f"module:{key}", code, str(exc), key)
+                raise ApiError(code, str(exc), 500) from exc
+            self.messages.put(RuntimeMessage("api_settings_applied", (key, values, True)))
+        details["completed_steps"].append(step)
+
     def pause_sequence(self) -> None:
         if self._loop is not None and self.engine is not None:
-            self._loop.call_soon_threadsafe(self.engine.pause)
+            self._loop.call_soon_threadsafe(self._pause_sequence)
+
+    def _pause_sequence(self) -> None:
+        self.engine.pause()
 
     def resume_sequence(self) -> None:
         if self._loop is not None and self.engine is not None:

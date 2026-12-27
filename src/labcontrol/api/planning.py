@@ -26,6 +26,71 @@ def digest(value):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def validate_settings(key, values):
+    if not isinstance(values, dict):
+        raise ApiError("INVALID_MODULE_SETTINGS_PERSISTENCE", key)
+    try:
+        tomllib.loads(render_settings(values))
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ApiError("INVALID_MODULE_SETTINGS_PERSISTENCE", str(exc)) from exc
+
+
+def setting_addresses(key, values, resources):
+    addresses = set()
+    for name, resource in values.items():
+        if not (
+            name == "resource" or name.startswith("resource_") or name.endswith("_resource")
+        ):
+            continue
+        if name == "resource_switcher" and values.get("switcher_type") == "none":
+            continue
+        if not isinstance(resource, str) or resource.strip() not in resources:
+            raise ApiError("UNKNOWN_MEASUREMENT_RESOURCE", f"{key}.{name}")
+        addresses.add(resources[resource.strip()]["address"].strip().upper())
+    return addresses
+
+
+def plan_module_write(job, modules, resources):
+    key, action = job["module_id"], job["action"]
+    if key not in modules:
+        raise ApiError("MODULE_UNAVAILABLE", key)
+    module = modules[key]
+    if module["failure_retained_resources"] or module["settings_state"] == "unknown":
+        raise ApiError("MANUAL_RECOVERY_REQUIRED", key, 409)
+    if "module_version" in job and job["module_version"] != module["version"]:
+        raise ApiError("MODULE_VERSION_MISMATCH", key)
+    enabled = {k for k, m in modules.items() if m["enabled"]}
+    settings = {}
+    steps = []
+    if action == "settings":
+        values = job.get("settings")
+        validate_settings(key, values)
+        if module["configurable"] is False:
+            raise ApiError("MODULE_NOT_CONFIGURABLE", key)
+        addresses = setting_addresses(key, values, resources)
+        for other, record in modules.items():
+            if other != key:
+                conflict = addresses.intersection(
+                    record["active_resources"] + record["failure_retained_resources"]
+                )
+                if conflict:
+                    raise ApiError("VISA_RESOURCE_CONFLICT", min(conflict), 409)
+        if not module["enabled"]:
+            raise ApiError("MODULE_DISABLED", key, 409)
+        settings[key] = values
+        steps.append(dict(module_id=key, action="required_apply", settings_sha256=digest(values)))
+    elif action == "enable":
+        enabled.add(key)
+    else:
+        enabled.discard(key)
+    return dict(
+        to_disable=[key] if action == "disable" else [],
+        to_enable=[key] if action == "enable" else [],
+        ordered_apply_steps=steps,
+        final_enabled=sorted(enabled),
+    ), settings
+
+
 def plan_modules(job, modules, resources):
     supplied = job.get("modules")
     sync = job.get("sync_disable_unspecified", False)
@@ -65,12 +130,7 @@ def plan_modules(job, modules, resources):
         if base is None:
             base = m["last_applied_request"]
         values = targets.get(key, base if base is not None else m["saved_settings"])
-        if not isinstance(values, dict):
-            raise ApiError("INVALID_MODULE_SETTINGS_PERSISTENCE", key)
-        try:
-            tomllib.loads(render_settings(values))
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise ApiError("INVALID_MODULE_SETTINGS_PERSISTENCE", str(exc)) from exc
+        validate_settings(key, values)
         settings[key] = values
         if key not in targets:
             if m["settings_state"] == "unapplied":
@@ -89,16 +149,7 @@ def plan_modules(job, modules, resources):
         addresses = set()
         if key not in actions:
             addresses.update(m["active_resources"])
-        for name, resource in values.items():
-            if not (
-                name == "resource" or name.startswith("resource_") or name.endswith("_resource")
-            ):
-                continue
-            if name == "resource_switcher" and values.get("switcher_type") == "none":
-                continue
-            if not isinstance(resource, str) or resource.strip() not in resources:
-                raise ApiError("UNKNOWN_MEASUREMENT_RESOURCE", f"{key}.{name}")
-            addresses.add(resources[resource.strip()]["address"].strip().upper())
+        addresses.update(setting_addresses(key, values, resources))
         for address in sorted(addresses):
             if address in owners:
                 raise ApiError("VISA_RESOURCE_CONFLICT", address, 409)

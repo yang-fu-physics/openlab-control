@@ -359,6 +359,7 @@ class MainWindow(QMainWindow):
         # 启动自动恢复上次启用模块期间的跟踪集合，避免逐个恢复完成时覆盖尚未就绪的模块列表。
         self._session_restore_pending: set[str] = set()
         self._session_restore_unapplied: set[str] = set()
+        self._api_applied_modules: set[str] = set()
         # 模块已有进行中的 Enable/Disable Future 时，记录最新确认的目标启停态，待当前操作结束后收敛。
         self._queued_module_enabled: dict[str, bool] = {}
         self._last_sequence_directory = self.config.project_root
@@ -2725,10 +2726,7 @@ class MainWindow(QMainWindow):
                 f"The SEQ was not started.\n\n{exc}",
             )
             return
-        dirty = tuple(
-            key for key, window in self.module_windows.items()
-            if key in self.enabled_modules and window.has_unapplied_edits()
-        )
+        dirty = self._gui_dirty_modules()
         if dirty:
             message = QMessageBox(self)
             message.setIcon(QMessageBox.Icon.Warning)
@@ -2803,16 +2801,23 @@ class MainWindow(QMainWindow):
             self.instrument_setup_dialog.set_runtime_editable(editable)
         self.status_panel.set_actions_enabled(editable)
 
+    def _gui_dirty_modules(self) -> tuple[str, ...]:
+        return tuple(
+            key for key, window in self.module_windows.items()
+            if key in self.enabled_modules and window.has_unapplied_edits()
+        )
+
     def _review_api_run(self, review) -> None:
         service = self.runtime.local_api.service
         dialog = QDialog(self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setObjectName("apiRunReview")
-        dialog.setWindowTitle("OpenLab · Review local API run")
+        action = f"{review.action} {review.module_id}" if review.module_id else "run"
+        dialog.setWindowTitle(f"OpenLab · Review local API {action}")
         dialog.resize(810, 560)
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel(
-            f"Job {review.job_id}  ·  {review.steps} steps  ·  "
+            f"Job {review.job_id}  ·  {action}  ·  {review.steps} SEQ steps  ·  "
             f"Expires {datetime.fromtimestamp(review.expires_at):%H:%M:%S}\n"
             f"Fingerprint {review.fingerprint}"
         ))
@@ -2824,7 +2829,17 @@ class MainWindow(QMainWindow):
             view.setPlainText(text)
             tabs.addTab(view, name.replace("&", "&&"))
 
-        confirm = QCheckBox("I reviewed the sequence and module settings. This can move instruments.")
+        gui_dirty_modules = set(self._gui_dirty_modules())
+        warned = gui_dirty_modules & review.overwrite_modules
+        if warned:
+            warning = QLabel(
+                "Approving will overwrite unapplied GUI edits in these modules: "
+                + ", ".join(sorted(warned))
+            )
+            warning.setTextFormat(Qt.TextFormat.PlainText)
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+        confirm = QCheckBox("I reviewed the actions and settings. This can change instrument outputs.")
         layout.addWidget(confirm)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
@@ -2844,11 +2859,10 @@ class MainWindow(QMainWindow):
             if accepted and (
                 self._pending_run is not None or self._pending_module_operations
                 or self._pending_manual_operations or self.runtime.phase is not RuntimePhase.IDLE
-                or any(w.has_unapplied_edits() for key, w in self.module_windows.items()
-                       if key in self.enabled_modules)
+                or set(self._gui_dirty_modules()) - warned
             ):
                 accepted = False
-                self.statusBar().showMessage("API run rejected. Resolve busy controls or unapplied edits.")
+                self.statusBar().showMessage("API request rejected. Resolve busy controls or unapplied edits.")
             future = self.runtime._submit(service.decide(review, accepted))
             if accepted:
                 self._track_pending_run(future)
@@ -2899,6 +2913,26 @@ class MainWindow(QMainWindow):
                     self.system_log_dialog.set_state(message.payload)
             elif message.kind == "module_state":
                 self._handle_module_state(message.payload)
+            elif message.kind == "api_settings_applied":
+                key, values, persisted = message.payload
+                self._api_applied_modules.add(key)
+                window = self.module_windows.get(key)
+                if window is None:
+                    continue
+                notice = "" if persisted else " but not saved"
+                try:
+                    window.load_settings(values)
+                except Exception as exc:
+                    self._append_log(
+                        "WARNING",
+                        "api",
+                        "MODULE_SETTINGS_DISPLAY",
+                        f"Could not display applied settings for {key!r}: {exc}",
+                    )
+                    notice += ". Could not update the displayed settings."
+                window.mark_applied()
+                if notice:
+                    window.message_label.setText("Settings applied to hardware" + notice)
             elif message.kind == "module_result":
                 self.module_monitor_group.update_result(
                     message.payload
@@ -3639,6 +3673,7 @@ class MainWindow(QMainWindow):
             window,
             f"module/{module_id}",
         )
+        window.set_sequence_running(self._pending_run is not None)
         self.module_windows[module_id] = window
         return window
 
@@ -3663,6 +3698,7 @@ class MainWindow(QMainWindow):
             self._session_restore_pending.discard(module_id)
         else:
             self.enabled_modules.discard(module_id)
+            self._api_applied_modules.discard(module_id)
         pending_disable = (
             self._queued_module_enabled.get(module_id) is False
             or (
@@ -3819,6 +3855,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(window, "Module Settings Save Failed", str(exc))
             return
+        self._api_applied_modules.discard(module_id)
         self._remember_sequence_module_settings(
             module_id,
             settings,
@@ -4594,6 +4631,12 @@ class MainWindow(QMainWindow):
             if module_id not in self.module_windows:
                 continue
             try:
+                # Frontends can round values or fill defaults. Keep the exact API file.
+                if (
+                    module_id in self._api_applied_modules
+                    and not self.module_windows[module_id].has_unapplied_edits()
+                ):
+                    continue
                 self._save_module_window(module_id, remember_in_sequence=False)
             except Exception as exc:
                 QMessageBox.warning(

@@ -21,6 +21,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from tests.configuration_fixtures import write_simulated_configuration
 from labcontrol.config import load_config, ConfigurationError
 from labcontrol.runtime import RuntimeService
+from labcontrol.measurement.service import ModuleRuntimeRecord
+from labcontrol.module_commands import ModulePointLimitSpec, resolve_module_scan_points
 from labcontrol.instruments.base import InstrumentError
 from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
@@ -101,6 +103,7 @@ class ApiFixture(unittest.TestCase):
 
 
 class LocalApiTests(ApiFixture):
+
     def test_auth_and_permissions(self):
         for headers, status in [
             ({"Authorization": "Bearer " + "é" * 32}, 401),
@@ -109,7 +112,14 @@ class LocalApiTests(ApiFixture):
             ({"Sec-Fetch-Site": "cross-site"}, 403),
         ]:
             self.request("status", headers=headers, status=status)
-        for path in ["control", "jobs", "jobs/abc/approve", "modules/tutorial_resistance/enable"]:
+        for path in (
+            "control",
+            "jobs",
+            "jobs/abc/approve",
+            "modules/tutorial_resistance/enable",
+            "modules/tutorial_resistance/disable",
+            "modules/tutorial_resistance/settings",
+        ):
             self.request(path, {"action": "run"}, 403)
         self.assertTrue(self.request("status")["online"])
         self.request("events?active_only=false")
@@ -673,11 +683,512 @@ class ApprovalTests(ApiFixture):
             12
         )
 
+    def test_control_bound_to_active_run_and_replay(self):
+        runtime = self.runtime
+        entered, release = Event(), Future()
+
+        async def wait_for_control(*args):
+            entered.set()
+            await asyncio.wait_for(asyncio.wrap_future(release), 8)
+
+        self.request("jobs", dict(self.job, idempotency_key="controlled-run"), 202)
+        review = self.review()
+        with (
+            patch.object(runtime.engine, "_execute_commands", side_effect=wait_for_control),
+            patch.object(
+                runtime.modules, "end_sequence", wraps=runtime.modules.end_sequence
+            ) as end,
+            patch.object(runtime.instruments, "set_target") as set_target,
+            patch.object(runtime.instruments, "hold_instrument") as hold,
+            patch.object(runtime.instruments, "hold_all") as hold_all,
+            patch.object(runtime, "_pause_sequence", wraps=runtime._pause_sequence) as pause,
+        ):
+            future = runtime._submit(runtime.local_api.service.decide(review, True))
+            try:
+                self.assertTrue(entered.wait(5))
+                status = self.request("status")
+                self.assertEqual(status["job_id"], review.job_id)
+                body = dict(
+                    action="pause",
+                    run_instance_id=status["run_instance_id"],
+                    job_id=review.job_id,
+                    ttl_seconds=5,
+                    idempotency_key="pause",
+                )
+                for change in (dict(run_instance_id="other"), dict(job_id="other")):
+                    error = self.request("control", {**body, **change}, 409)
+                    self.assertEqual(error["error"]["code"], "RUN_TARGET_MISMATCH")
+                error = self.request("control", dict(body, action="resume"), 403)
+                self.assertEqual(error["error"]["code"], "WRITE_FORBIDDEN")
+                self.assertIn("GUI", error["error"]["message"])
+                with ThreadPoolExecutor(2) as pool:
+                    results = list(pool.map(lambda _: self.request("control", body), range(2)))
+                self.assertEqual(results[0], results[1])
+                self.assertEqual(results[0]["phase"], "paused")
+                pause.assert_called_once()
+                end.assert_not_awaited()
+                self.assertEqual(self.request("jobs/" + results[0]["job_id"]), results[0])
+                for change, code in (
+                    (dict(action="stop"), "IDEMPOTENCY_KEY_CONFLICT"),
+                    (dict(idempotency_key="again"), "INVALID_CONTROL_STATE"),
+                ):
+                    self.assertEqual(
+                        self.request("control", {**body, **change}, 409)["error"]["code"], code
+                    )
+                stop = dict(action="stop", run_instance_id=body["run_instance_id"], ttl_seconds=1)
+                headers = {"Idempotency-Key": "stop-control"}
+                stopped = self.request("control", stop, headers=headers)
+                self.assertEqual(stopped["phase"], "stopping")
+                self.assertEqual(
+                    self.request("control", dict(stop, idempotency_key="again"), 409)["error"][
+                        "code"
+                    ],
+                    "INVALID_CONTROL_STATE",
+                )
+            finally:
+                release.set_result(None)
+            self.assertEqual(future.result(5)["state"], "stopped")
+            self.assertEqual(self.request("control", stop, headers=headers), stopped)
+            end.assert_awaited_once_with("stopped")
+            for operation in (set_target, hold, hold_all):
+                operation.assert_not_awaited()
+
+    def test_control_rejected_during_sequence_cleanup(self):
+        runtime = self.runtime
+        entered, release = Event(), Future()
+        end_sequence = runtime.modules.end_sequence
+
+        async def wait_for_control(reason):
+            entered.set()
+            await asyncio.wait_for(asyncio.wrap_future(release), 8)
+            return await end_sequence(reason)
+
+        self.request("jobs", dict(self.job, idempotency_key="cleanup"), 202)
+        review = self.review()
+        with patch.object(runtime.modules, "end_sequence", wait_for_control):
+            future = runtime._submit(runtime.local_api.service.decide(review, True))
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertIs(runtime.phase, RuntimePhase.RUNNING)
+                self.assertIs(runtime.engine.state, RunState.COMPLETED)
+                for action in ("pause", "stop"):
+                    body = dict(
+                        action=action,
+                        run_instance_id=runtime.run_instance_id,
+                        ttl_seconds=5,
+                        idempotency_key=f"cleanup-{action}",
+                    )
+                    error = self.request("control", body, 409)
+                    self.assertEqual(error["error"]["code"], "INVALID_CONTROL_STATE")
+            finally:
+                release.set_result(None)
+            self.assertEqual(future.result(5)["state"], "completed")
+
+    def test_control_input_and_ttl(self):
+        body = dict(action="pause", run_instance_id="test", ttl_seconds=1, idempotency_key="ttl")
+        for change in (
+            dict(ttl_seconds=True),
+            dict(ttl_seconds=901),
+            dict(ttl_seconds=0),
+            dict(action="start"),
+            dict(extra=1),
+            dict(run_instance_id=""),
+            dict(job_id=None),
+        ):
+            self.request("control", {**body, **change}, 422)
+        for key in ("", "a b", "a" * 257, "\n"):
+            self.request("control", dict(body, idempotency_key=key), 400)
+        self.request("control", body, 400, {"Idempotency-Key": "other"})
+        with patch.object(self.runtime, "_submit", side_effect=RuntimeError("loop closed")):
+            error = self.request("control", body, 503)
+            self.assertEqual(error["error"]["code"], "RUNTIME_UNAVAILABLE")
+        with patch("labcontrol.api.server.time", monotonic=lambda: -100):
+            error = self.request("control", body, 409)
+        self.assertEqual(error["error"]["code"], "CONTROL_EXPIRED")
+
+    def test_standalone_module_writes(self):
+        mid = "tutorial_resistance"
+        path = f"modules/{mid}/"
+        runtime = self.runtime
+        self.addCleanup(lambda: runtime.disable_module(mid).result(5))
+        for action in ("enable", "settings", "disable"):
+            job = dict(module_version="0.1.1", ttl_seconds=60)
+            if action == "settings":
+                job["settings"] = HALL["modules"][mid]
+            headers = {"Idempotency-Key": "module-" + action}
+            with patch.object(runtime, "approval_ui", False):
+                self.request(path + action, job, 403, headers)
+            first = self.request(path + action, job, 202, headers)
+            self.assertEqual(self.request(path + action, job, 202, headers), first)
+            review = self.review()
+            preview = json.loads(dict(review.previews)["Execution plan"])
+            self.assertEqual((preview["action"], preview["module_id"]), (action, mid))
+            self.assertEqual(self.request("status")["phase"], "idle")
+            self.request("jobs", self.job, 409, headers)
+            result = self.decide(review)
+            self.assertEqual(result["state"], "completed")
+            self.assertIsNone(result["run_id"])
+            self.assertEqual(self.request("jobs/" + review.job_id), result)
+            self.assertEqual(self.request(path + action, job, headers=headers), result)
+            self.assertEqual(self.request("audit")["records"][0]["action"], action)
+            with self.assertRaises(ApiError):
+                self.decide(review)
+            record = runtime.modules.records[mid]
+            self.assertEqual(record.enabled, action != "disable")
+            if action == "enable":
+                self.assertEqual(record.settings_state, "unapplied")
+            if action == "settings":
+                self.assertEqual(record.last_applied_request, job["settings"])
+                self.assertEqual(
+                    self.request("capabilities")["modules"][0]["saved_settings"], job["settings"]
+                )
+
+    def test_module_guardrails(self):
+        mid = "tutorial_resistance"
+        path = f"modules/{mid}/"
+        job = dict(idempotency_key="invalid-module")
+        self.request(path + "enable", {}, 400)
+        for route, args, code in (
+            ("modules/missing/enable", {}, "MODULE_UNAVAILABLE"),
+            (path + "disable", dict(module_version="0"), "MODULE_VERSION_MISMATCH"),
+            (path + "enable", dict(settings={}), "INVALID_JOB"),
+            (
+                path + "settings",
+                dict(settings={"bad": None}),
+                "INVALID_MODULE_SETTINGS_PERSISTENCE",
+            ),
+            (
+                path + "settings",
+                dict(settings={"resource": "missing"}),
+                "UNKNOWN_MEASUREMENT_RESOURCE",
+            ),
+        ):
+            self.assertEqual(self.request(route, {**job, **args}, 422)["error"]["code"], code)
+        record = self.runtime.modules.records[mid]
+        with patch.multiple(
+            record, enabled=True, configurable=False, settings_state="not_configurable"
+        ):
+            for settings in ({"param": 1}, {}):
+                result = self.request(path + "settings", dict(job, settings=settings), 422)
+                self.assertEqual(result["error"]["code"], "MODULE_NOT_CONFIGURABLE")
+            report = self.request("jobs", dict(self.job, action="preflight", modules={mid: {}}))
+            self.assertEqual(report["ordered_execution_plan"]["ordered_apply_steps"], [])
+        for failure in (dict(settings_state="unknown"), dict(resource_addresses=frozenset({"X"}))):
+            with patch.multiple(record, **failure):
+                for route in ("enable", "disable", "settings"):
+                    error = self.request(path + route, job, 409)
+                    self.assertEqual(error["error"]["code"], "MANUAL_RECOVERY_REQUIRED")
+                error = self.request("jobs", {**self.job, **job, "modules": {mid: {}}}, 409)
+                self.assertEqual(error["error"]["code"], "MANUAL_RECOVERY_REQUIRED")
+
+    def test_module_restart_recovery(self):
+        service = self.runtime.local_api.service
+        path = "modules/tutorial_resistance/enable"
+        for dispatched in (False, True):
+            job = {"idempotency_key": f"module-recover-{dispatched}"}
+            self.request(path, job, 202)
+            review = self.review()
+            service.approvals.change(review, "approved")
+            service.approvals.change(review, "preparing", run_instance_id="active")
+            if dispatched:
+                service.approvals.change(review, "dispatched")
+            service.approvals.recover()
+            expected = "result_unknown" if dispatched else "cancelled_on_restart"
+            self.assertEqual(self.request("jobs/" + review.job_id)["state"], expected)
+            self.request(path, job, 409 if dispatched else 200)
+            with self.assertRaises(ApiError):
+                self.decide(review)
+
+    def test_approved_module_lease_and_stop(self):
+        runtime = self.runtime
+        service = runtime.local_api.service
+        entered, release = Event(), Future()
+
+        async def enable(key):
+            self.assertEqual(service.audit(1)["records"][0]["state"], "dispatched")
+            entered.set()
+            await asyncio.wait_for(asyncio.wrap_future(release), 5)
+
+        self.request("modules/tutorial_resistance/enable", {"idempotency_key": "blocked"}, 202)
+        review = self.review()
+        with patch.object(runtime.modules, "enable", side_effect=enable):
+            pending = runtime._submit(service.decide(review, True))
+            try:
+                self.assertTrue(entered.wait(5))
+                status = self.request("status")
+                self.assertEqual(status["phase"], "preparing")
+                self.assertEqual(runtime.instruments._control_owner, status["run_instance_id"])
+                for future in (
+                    runtime.run_sequence(SequenceDocument()),
+                    runtime.hold_instrument("field", control="main"),
+                    runtime.disable_module("tutorial_resistance"),
+                ):
+                    with self.assertRaises(InstrumentError) as exc:
+                        future.result(2)
+                    self.assertEqual(exc.exception.code, "RUNTIME_BUSY")
+                body = dict(
+                    run_instance_id=status["run_instance_id"],
+                    ttl_seconds=30,
+                    action="stop",
+                    idempotency_key="stop-module",
+                )
+                self.assertEqual(self.request("control", body)["phase"], "stopping")
+            finally:
+                release.set_result(None)
+            self.assertEqual(pending.result(5)["state"], "stopped")
+        self.assertIsNone(runtime.instruments._control_owner)
+
+    def test_ordered_module_writes_and_fail_stop(self):
+        runtime = self.runtime
+        template = runtime.module_descriptors[0]
+        resources = {key: {"address": key} for key in "XYZ"}
+        records = {
+            key: ModuleRuntimeRecord(
+                replace(template, id=key),
+                enabled=True,
+                state="enabled",
+                configurable=True,
+                settings_state="applied",
+                resource_addresses=frozenset({address}),
+                last_applied_request={"resource": address},
+            )
+            for key, address in (("a", "X"), ("b", "Y"), ("old", "Z"))
+        }
+        records["meter"] = ModuleRuntimeRecord(replace(template, id="meter"))
+        calls = []
+
+        async def disable(key):
+            calls.append(("disable", key))
+            self.assertEqual(runtime.phase, RuntimePhase.PREPARING)
+            self.assertEqual(
+                runtime.local_api.service.audit(1)["records"][0]["state"], "dispatched"
+            )
+            records[key].enabled = False
+            records[key].resource_addresses = frozenset()
+            records[key].reset_settings("disabled")
+
+        async def enable(key):
+            calls.append(("enable", key))
+            records[key].enabled = True
+            records[key].configurable = False
+            records[key].reset_settings("not_configurable")
+
+        async def apply(key, settings):
+            calls.append(("apply", key))
+            if fail:
+                records[key].reset_settings("unknown")
+                raise InstrumentError("configure failed", "CONFIGURE_FAILED")
+            records[key].resource_addresses = runtime.modules._check_resource_addresses(
+                records[key], settings
+            )
+            records[key].reset_settings("applied")
+
+        with (
+            patch.dict(runtime.modules.records, records, clear=True),
+            patch.object(type(runtime.config), "resource_payload", return_value=resources),
+            patch.object(runtime.modules, "disable", side_effect=disable),
+            patch.object(runtime.modules, "enable", side_effect=enable),
+            patch.object(runtime.modules, "apply_settings", side_effect=apply),
+            patch.object(runtime.engine, "run_plan", return_value=RunState.COMPLETED) as run,
+        ):
+            error = self.request(
+                "modules/a/settings",
+                dict(idempotency_key="conflict", settings={"resource": "Y"}),
+                409,
+            )
+            self.assertEqual(error["error"]["code"], "VISA_RESOURCE_CONFLICT")
+            job = dict(
+                self.job,
+                idempotency_key="ordered",
+                sync_disable_unspecified=True,
+                modules={"a": {"resource": "Y"}, "b": {"resource": "Z"}, "meter": {}},
+            )
+            fail = False
+            self.request("jobs", job, 202)
+            result = self.decide(self.review())
+            self.assertEqual(result["state"], "completed")
+            self.assertEqual(
+                calls, [("disable", "old"), ("enable", "meter"), ("apply", "b"), ("apply", "a")]
+            )
+            self.assertEqual(result["mutated_modules"], ["old", "meter", "b", "a"])
+            run.assert_awaited_once()
+            fail = True
+            job.update(
+                idempotency_key="failed-step",
+                modules={"a": {"resource": "X"}, "b": {"resource": "Y"}},
+            )
+            self.request("jobs", job, 202)
+            review = self.review()
+            with self.assertRaises(InstrumentError):
+                self.decide(review)
+            result = self.request("jobs/" + review.job_id)
+            self.assertEqual(result["state"], "failed")
+            self.assertEqual(result["code"], "CONFIGURE_FAILED")
+            self.assertEqual(result["completed_steps"], [dict(action="disable", module_id="meter")])
+            self.assertEqual(result["failed_step"]["module_id"], "a")
+            self.assertEqual(result["mutated_modules"], ["meter"])
+            self.assertEqual(result["unknown_state_modules"], ["a"])
+            self.assertEqual(calls[4:], [("disable", "meter"), ("apply", "a")])
+            run.assert_awaited_once()
+
+    def test_deferred_frozen_scan_is_expanded_once(self):
+        mid = "tutorial_resistance"
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        child = self.root / "sequences/scan.seq"
+        child.parent.mkdir(exist_ok=True)
+        child.write_text(
+            'T Module Scan "tutorial_resistance" "scan_current" '
+            '{"points":["1 mA","2 mA"],"settle_seconds":0}\n'
+            "T     Measure\nT End Scan\nT End Sequence\n"
+        )
+        job = dict(
+            self.job,
+            modules=HALL["modules"],
+            idempotency_key="scan",
+            sequence_text="T Call Sequence sequences/scan.seq\nT End Sequence\n",
+        )
+        report = self.request("jobs", job, 202)
+        self.assertIn(f"scan:{mid}.scan_current", report["deferred_checks"])
+        apply = self.runtime.modules.apply_settings
+
+        async def change_file(*args):
+            child.unlink()
+            await apply(*args)
+
+        with (
+            patch.object(self.runtime.modules, "apply_settings", side_effect=change_file),
+            patch(
+                "labcontrol.sequence.engine.resolve_module_scan_points",
+                wraps=resolve_module_scan_points,
+            ) as expand,
+        ):
+            result = self.decide(self.review())
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["deferred_checks"], [])
+        self.assertEqual(result["scan_points"], 2)
+        expand.assert_called_once()
+
+    def test_bad_deferred_commands_and_software_limits_block_first_move(self):
+        mid = "tutorial_resistance"
+        runtime = self.runtime
+        record = runtime.modules.records[mid]
+        apply = runtime.modules.apply_settings
+
+        async def configure(*args):
+            await apply(*args)
+            record.sequence_commands = tuple(
+                replace(
+                    spec,
+                    point_unit="A",
+                    scan_modes=("Linear", "List") if spec.kind == "scan" else (),
+                    point_limits=ModulePointLimitSpec(
+                        field="current", setting="cap", symmetric=True
+                    ),
+                )
+                for spec in record.sequence_commands
+            )
+            if confirmed:
+                record.confirmed_settings = {"cap": "1 mA"}
+                record.settings_confirmation = "declared_effective"
+
+        command = 'T Module Command "tutorial_resistance" "set_current" '
+        scan = 'T Module Scan "tutorial_resistance" "scan_current" '
+        for n, (line, confirmed, code) in enumerate(
+            (
+                (command + "{}", False, "INVALID_MODULE_COMMAND"),
+                (
+                    scan + '{"points":[],"settle_seconds":0}\nT End Scan',
+                    True,
+                    "INVALID_MODULE_COMMAND",
+                ),
+                (
+                    command + '{"current":"2 mA","settle_seconds":0}',
+                    False,
+                    "SOFTWARE_LIMIT_UNCONFIRMED",
+                ),
+                (
+                    scan + '{"point_mode":"List","points":["2 mA"],"settle_seconds":0}\nT End Scan',
+                    True,
+                    "SOFTWARE_LIMIT_EXCEEDED",
+                ),
+                (
+                    scan + '{"point_mode":"Linear","start":"0 A","stop":"1 mA",'
+                    '"steps":3,"settle_seconds":0}\nT End Scan',
+                    True,
+                    "SOFTWARE_LIMIT_EXCEEDED",
+                ),
+            )
+        ):
+            with (
+                self.subTest(line=line),
+                patch.object(runtime.modules, "apply_settings", side_effect=configure),
+                patch.object(runtime.engine, "run_plan") as run,
+                patch.object(runtime.instruments, "set_target") as move,
+                patch("labcontrol.sequence.engine.resolve_module_scan_points",
+                      return_value=["0 A", "2 mA", "1 mA"]),
+            ):
+                job = dict(
+                    self.job,
+                    modules=HALL["modules"],
+                    idempotency_key=f"deferred-{n}",
+                    sequence_text=f"T Set Temperature 5 K at 5 K/min\n{line}\nT End Sequence\n",
+                )
+                self.request("jobs", job, 202)
+                review = self.review()
+                try:
+                    with self.assertRaises(ApiError) as error:
+                        self.decide(review)
+                    self.assertEqual(error.exception.code, code)
+                    result = self.request("jobs/" + review.job_id)
+                    self.assertEqual(result["state"], "failed")
+                    self.assertEqual(result["failed_step"]["action"], "secondary_preflight")
+                    self.assertEqual(result["mutated_modules"], [mid])
+                    self.assertEqual(len(result["completed_steps"]), 2)
+                    move.assert_not_awaited()
+                    run.assert_not_awaited()
+                finally:
+                    runtime.disable_module(mid).result(5)
+
+    def test_disk_error_after_apply_is_terminal(self):
+        mid = "tutorial_resistance"
+        runtime = self.runtime
+        for standalone in (False, True):
+            if standalone:
+                runtime.enable_module(mid).result(10)
+                path, job = f"modules/{mid}/settings", dict(settings=HALL["modules"][mid])
+            else:
+                path, job = "jobs", dict(self.job, modules=HALL["modules"])
+            job["idempotency_key"] = f"save-error-{standalone}"
+            self.request(path, job, 202)
+            review = self.review()
+            try:
+                with (
+                    patch("labcontrol.runtime.save_settings", side_effect=OSError("disk full")),
+                    patch.object(runtime.engine, "run_plan") as run,
+                    self.assertRaises(ApiError),
+                ):
+                    self.decide(review)
+                run.assert_not_awaited()
+                result = self.request(path, job)
+                self.assertEqual(result["code"], "MODULE_SETTINGS_SAVE_FAILED")
+                self.assertEqual(result["state"], "failed")
+                self.assertTrue(result["hardware_applied"])
+                self.assertFalse(result["disk_persisted"])
+                self.assertEqual(result["mutated_modules"], [mid])
+                self.assertEqual(result["failed_step"]["module_id"], mid)
+                self.assertTrue(
+                    any(
+                        e.code == result["code"] and e.severity is Severity.ERROR
+                        for e in runtime.events.recent_events(100)
+                    )
+                )
+            finally:
+                runtime.disable_module(mid).result(5)
+
     def test_one_local_decision_per_key(self):
         self.request("jobs", self.job, 400)
         with patch.object(self.runtime, "approval_ui", False):
             self.request("jobs", self.job, 403, {"Idempotency-Key": "no-ui"})
-        self.request("jobs", dict(HALL, action="run", idempotency_key="setup"), 409)
         with ThreadPoolExecutor(3) as pool:
             reports = list(
                 pool.map(
@@ -690,7 +1201,7 @@ class ApprovalTests(ApiFixture):
         self.assertEqual(reports[0]["state"], "awaiting_approval")
         review = self.review()
         url = "jobs/" + review.job_id
-        for path in (url + "/approve", url + "/reject", "control"):
+        for path in (url + "/approve", url + "/reject"):
             self.request(path, {}, 403)
         for key in ("busy", "reject"):
             self.request("jobs", dict(self.job, idempotency_key=key, name="other"), 409)
@@ -801,6 +1312,26 @@ class ApprovalTests(ApiFixture):
             self.assertEqual(future.result(5)["state"], "stopped")
             execute.assert_not_called()
 
+    def test_fatal_error_during_secondary_preflight_fails_job(self):
+        runtime = self.runtime
+        build_plan = runtime.engine._build_plan
+
+        def fail_during_planning(document, stop, frozen_calls):
+            runtime.inject_event(Severity.ERROR, "PLAN_FAULT", "Planning failed")
+            self.assertTrue(stop.wait(5))
+            return build_plan(document, stop, frozen_calls)
+
+        self.request("jobs", dict(self.job, idempotency_key="plan-fault"), 202)
+        review = self.review()
+        self.addCleanup(runtime.resolve_event, "simulation", "PLAN_FAULT", "manual")
+        with patch.object(runtime.engine, "_build_plan", fail_during_planning):
+            with self.assertRaises(ApiError):
+                self.decide(review)
+        result = self.request("jobs/" + review.job_id)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["code"], "SECONDARY_PREFLIGHT_FAILED")
+        self.assertEqual(result["failed_step"], {"action": "secondary_preflight"})
+
     def test_final_checks_block_dispatch(self):
         approvals = self.runtime.local_api.service.approvals
 
@@ -909,13 +1440,21 @@ class ApprovalTests(ApiFixture):
 
 
 class ApiPolicyTests(unittest.TestCase):
+
     def test_review_preserves_non_ascii_module_settings(self):
         plan = Mock(
             sources={},
             modules={"demo": {"settings_confirmation": "confirmed"}},
             settings={"demo": {"label": "样品温度"}},
         )
-        result = dict(job_id="preview", approval_fingerprint="fp", initial_state_digest="state", total_steps=1)
+        result = dict(
+            job_id="preview",
+            approval_fingerprint="fp",
+            initial_state_digest="state",
+            total_steps=1,
+            ordered_execution_plan={"to_disable": [], "ordered_apply_steps": []},
+            deferred_checks=[],
+        )
         review = Review.create(ApprovalTests.job, result, plan, received=0)
         self.assertIn("样品温度", dict(review.previews)["Active modules"])
 
