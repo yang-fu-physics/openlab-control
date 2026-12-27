@@ -144,6 +144,8 @@ class RelayServiceTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = write_simulated_configuration(self.root)
         self.enterContext(patch.dict(os.environ, TEST_LOCAL=TOKEN, TEST_APPROVAL=SECRET))
+        # Exercise the service without contacting the placeholder relay endpoint.
+        self.enterContext(patch("labcontrol.runtime.OpenLabRelayClient"))
 
     def config(self, local="off", relay="approval_required", secret=True):
         with self.path.open("a", encoding="utf8") as f:

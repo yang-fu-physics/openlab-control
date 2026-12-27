@@ -26,6 +26,7 @@ from .alarm_reporting import AlarmReporter, validate_alarm_token
 from .config import AppConfig, AlarmReportingConfig, validate_alarm_reporting
 from .datafile import DatRunLogger
 from .api.server import OpenLabLocalAPI
+from .api.relay_client import OpenLabRelayClient
 from .api.service import ControlApiService
 from .api.approvals import Review
 from .api.planning import ApiError
@@ -71,6 +72,7 @@ class RuntimeService:
         self.logger: DatRunLogger | None = None
         self.engine: SequenceEngine | None = None
         self.local_api: OpenLabLocalAPI | None = None
+        self.relay_client: OpenLabRelayClient | None = None
         self.api_service: ControlApiService | None = None
         self.approval_ui = False
         self.gui_dirty_modules: frozenset[str] = frozenset()
@@ -158,14 +160,15 @@ class RuntimeService:
                 RuntimeMessage("snapshots", initial_snapshots)
             )
             self._poll_task = loop.create_task(self._poll_loop())
-            if journal is not None:
-                self.api_service = ControlApiService(self)
-                if api.local.mode != "off":
-                    self.local_api = OpenLabLocalAPI(self, self.api_service)
         except Exception as exc:
             self.messages.put(RuntimeMessage("startup_error", str(exc)))
-        finally:
             self._ready.set()
+        else:
+            # Workers can submit a snapshot as soon as they start.
+            if journal is not None:
+                loop.create_task(self._start_apis())
+            else:
+                loop.call_soon(self._ready.set)
         try:
             loop.run_forever()
         finally:
@@ -179,6 +182,27 @@ class RuntimeService:
             loop.close()
             if self.api_service is not None and self.api_service.approvals is not None:
                 self.api_service.approvals.owner.close()
+
+    async def _start_apis(self) -> None:
+        try:
+            self.api_service = ControlApiService(self)
+            if self.config.api.local.mode != "off":
+                self.local_api = OpenLabLocalAPI(self, self.api_service)
+            if self.config.api.relay.mode != "off":
+                self.relay_client = OpenLabRelayClient(self.api_service)
+                self.relay_client.start()
+        except Exception as exc:
+            self.messages.put(RuntimeMessage("startup_error", str(exc)))
+            for server in (self.relay_client, self.local_api):
+                if server is not None:
+                    try:
+                        # A partially started worker may be waiting for a snapshot.
+                        await asyncio.to_thread(server.close)
+                    except OSError as error:
+                        self.messages.put(RuntimeMessage("startup_error", str(error)))
+            self.relay_client = self.local_api = None
+        finally:
+            self._ready.set()
 
     async def _poll_loop(self) -> None:
         assert self.instruments is not None
@@ -996,6 +1020,12 @@ class RuntimeService:
         )
 
         cleanup_errors: list[str] = []
+        if self.relay_client is not None:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.relay_client.close, 0.5), 0.6)
+            except Exception as exc:
+                cleanup_errors.append(f"relay_client.close: {type(exc).__name__}: {exc}")
+            self.relay_client = None
         if self.local_api is not None:
             try:
                 await asyncio.wait_for(asyncio.to_thread(self.local_api.close), 0.5)
