@@ -26,6 +26,8 @@ class ApiConfig:
     state_directory: str = ".openlab_api"
     max_body_bytes: int = 1048576
     allow_external_seq_paths: bool = False
+    job_ttl_seconds: int = 300
+    approval_ttl_seconds: int = 900
 
 
 def token_bytes(value: str) -> bytes:
@@ -74,8 +76,10 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
         raise ValueError("api and api.local must be tables")
     values = dict(raw)
     local = LocalConfig(**values.pop("local", {}))
-    if local.mode not in ("off", "preflight_only", "approval_required"):
-        raise ValueError("Expected off, preflight_only or approval_required for api.local.mode")
+    if local.mode not in ("off", "preflight_only", "approval_required", "auto_run"):
+        raise ValueError(
+            "Expected off, preflight_only, approval_required or auto_run for api.local.mode"
+        )
     if (
         local.host not in ("127.0.0.1", "::1")
         or type(local.port) is not int
@@ -93,6 +97,10 @@ def parse_config(raw: dict, root: Path, runs: str, module_data: str) -> ApiConfi
             raise ValueError("sequence_directories must be an array")
         values["sequence_directories"] = tuple(values["sequence_directories"])
     api = ApiConfig(local=local, **values)
+    for field in ("job_ttl_seconds", "approval_ttl_seconds"):
+        ttl = getattr(api, field)
+        if type(ttl) is not int or not 1 <= ttl <= 900:
+            raise ValueError(f"api.{field} must be an integer from 1 to 900")
     if type(api.max_body_bytes) is not int or not 1 <= api.max_body_bytes <= 1048576:
         raise ValueError("Invalid max_body_bytes")
     if api.allow_external_seq_paths is not False:

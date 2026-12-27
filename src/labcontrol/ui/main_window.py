@@ -2726,7 +2726,7 @@ class MainWindow(QMainWindow):
                 f"The SEQ was not started.\n\n{exc}",
             )
             return
-        dirty = self._gui_dirty_modules()
+        dirty = self._sync_gui_dirty_modules()
         if dirty:
             message = QMessageBox(self)
             message.setIcon(QMessageBox.Icon.Warning)
@@ -2807,6 +2807,11 @@ class MainWindow(QMainWindow):
             if key in self.enabled_modules and window.has_unapplied_edits()
         )
 
+    def _sync_gui_dirty_modules(self) -> tuple[str, ...]:
+        dirty = self._gui_dirty_modules()
+        self.runtime.gui_dirty_modules = frozenset(dirty)
+        return dirty
+
     def _review_api_run(self, review) -> None:
         service = self.runtime.local_api.service
         dialog = QDialog(self)
@@ -2829,7 +2834,7 @@ class MainWindow(QMainWindow):
             view.setPlainText(text)
             tabs.addTab(view, name.replace("&", "&&"))
 
-        gui_dirty_modules = set(self._gui_dirty_modules())
+        gui_dirty_modules = set(self._sync_gui_dirty_modules())
         warned = gui_dirty_modules & review.overwrite_modules
         if warned:
             warning = QLabel(
@@ -2859,7 +2864,7 @@ class MainWindow(QMainWindow):
             if accepted and (
                 self._pending_run is not None or self._pending_module_operations
                 or self._pending_manual_operations or self.runtime.phase is not RuntimePhase.IDLE
-                or set(self._gui_dirty_modules()) - warned
+                or set(self._sync_gui_dirty_modules()) - warned
             ):
                 accepted = False
                 self.statusBar().showMessage("API request rejected. Resolve busy controls or unapplied edits.")
@@ -2950,6 +2955,7 @@ class MainWindow(QMainWindow):
         self._check_pending_run()
         self._check_pending_module_operations()
         self._check_pending_manual_operations()
+        self._sync_gui_dirty_modules()
         if (
             self.current_run_state in self.TERMINAL_STATES
             and self._pending_run is None
@@ -3673,7 +3679,9 @@ class MainWindow(QMainWindow):
             window,
             f"module/{module_id}",
         )
-        window.set_sequence_running(self._pending_run is not None)
+        window.set_sequence_running(
+            self._pending_run is not None or self.current_run_state not in self.TERMINAL_STATES
+        )
         self.module_windows[module_id] = window
         return window
 
@@ -3825,6 +3833,7 @@ class MainWindow(QMainWindow):
         )
         if message:
             self.statusBar().showMessage(message, 4000)
+        self._sync_gui_dirty_modules()
 
     def _show_module_window(self, module_id: str) -> None:
         if module_id not in self.enabled_modules:
@@ -3835,6 +3844,7 @@ class MainWindow(QMainWindow):
             window.show_in_front()
 
     def _apply_module_settings(self, module_id: str) -> None:
+        self._sync_gui_dirty_modules()
         if self.current_run_state not in self.TERMINAL_STATES:
             return
         window = self.module_windows.get(module_id)

@@ -28,8 +28,8 @@ class Review:
     overwrite_modules: frozenset[str]
 
     @classmethod
-    def create(cls, job, result, plan, received):
-        deadline = received + min(job.get("ttl_seconds", 900), 900)
+    def create(cls, job, result, plan, received, default_ttl=900):
+        deadline = received + min(job.get("ttl_seconds", default_ttl), 900)
         execution = result["ordered_execution_plan"]
         overwrite = set(execution["to_disable"])
         overwrite.update(step["module_id"] for step in execution["ordered_apply_steps"])
@@ -127,7 +127,7 @@ class RunApprovals:
             )
             db.execute(
                 "UPDATE audit SET state='result_unknown' "
-                "WHERE state='dispatched' AND action IN ('pause','stop')"
+                "WHERE state='dispatched' AND action IN ('pause','resume','stop')"
             )
             row = db.execute("SELECT job_id,state FROM active_run").fetchone()
             if row:
@@ -168,7 +168,7 @@ class RunApprovals:
         db.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id)-5000 FROM audit)")
         return result
 
-    def admit(self, db, review, result):
+    def admit(self, db, review, result, owner=None):
         review.check_time()
         row = db.execute(
             """SELECT a.job_id,a.state,k.result FROM active_run a
@@ -177,19 +177,21 @@ class RunApprovals:
         if row:
             if row[1] == "awaiting_approval" and json.loads(row[2])["expires_at"] <= time.time():
                 self._save(db, row[0], "expired")
+            elif owner is not None:
+                raise ApiError("RUNTIME_BUSY", "Another job is active", 409)
             else:
                 raise ApiError("APPROVAL_BUSY", "Another approval request is outstanding", 409)
+        state = "preparing" if owner is not None else "awaiting_approval"
         result.update(
-            state="awaiting_approval",
-            run_instance_id=None,
+            run_instance_id=owner,
             run_id=None,
             expires_at=review.expires_at,
         )
         db.execute(
-            "INSERT INTO active_run VALUES(1,?,'awaiting_approval',?)",
-            (review.job_id, review.binding),
+            "INSERT INTO active_run VALUES(1,?,?,?)",
+            (review.job_id, state, review.binding),
         )
-        self._save(db, review.job_id, "awaiting_approval", result)
+        self._save(db, review.job_id, state, result)
 
     def change(self, review, state, **changes):
         with closing(sqlite3.connect(self.path)) as db, db:

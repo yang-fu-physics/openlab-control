@@ -191,7 +191,15 @@ class Handler(BaseHTTPRequestHandler):
                     result = service.submit(job, module_id=key, module_action=action)
                 case _:
                     raise ApiError("WRITE_FORBIDDEN", "Unsupported write route", 403)
-            if result["state"] == "awaiting_approval":
+            if result["state"] in (
+                "awaiting_approval",
+                "approved",
+                "preparing",
+                "starting",
+                "running",
+                "paused",
+                "stopping",
+            ):
                 self.reply(202, result)
                 return None
             return result

@@ -71,6 +71,7 @@ class RuntimeService:
         self.engine: SequenceEngine | None = None
         self.local_api: OpenLabLocalAPI | None = None
         self.approval_ui = False
+        self.gui_dirty_modules: frozenset[str] = frozenset()
         self.progress = RunProgress(RunState.IDLE)
         self.run_instance_id: str | None = None
         self.job_id: str | None = None
@@ -458,37 +459,36 @@ class RuntimeService:
             self._check_preparation()
             await self.modules.apply_settings(module_id, settings)
 
-    async def _run_sequence(
-        self,
-        document: SequenceDocument | Review,
-        module_settings: dict[str, dict[str, object]],
-        apply_modules: tuple[str, ...],
-        *,
-        details: dict | None = None,
-    ) -> RunState:
+    def _begin_sequence(self, phase: RuntimePhase, job_id: str | None = None) -> None:
         self._require_idle()
-        approval = document if isinstance(document, Review) else None
         if self._in_flight_manual_ops:
             raise InstrumentError("A manual operation is still in progress", "RUNTIME_BUSY")
         owner = str(uuid4())
         self.instruments.acquire_control_lease(owner)
         self.run_instance_id = owner
-        self.job_id = approval.job_id if approval else None
+        self.job_id = job_id
         self._sequence_task = asyncio.current_task()
         self._preparation_error = ""
         self.progress = RunProgress(RunState.IDLE)
+        self.logger.begin_run_events()
+        self._set_phase(phase)
+
+    def _end_sequence(self) -> None:
+        self.instruments.release_control_lease(self.run_instance_id)
+        self._sequence_task = None
+        self.run_instance_id = None
+        self.job_id = None
+        self._preparation_error = ""
+        self._set_phase(RuntimePhase.IDLE)
+
+    async def _run_sequence(
+        self,
+        document: SequenceDocument,
+        module_settings: dict[str, dict[str, object]],
+        apply_modules: tuple[str, ...],
+    ) -> RunState:
+        self._begin_sequence(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
         try:
-            self.logger.begin_run_events()
-            if approval is not None:
-                self._set_phase(RuntimePhase.PREPARING)
-                state = await self._run_approved(approval, details)
-                if state is RunState.STOPPED and self.progress.state is not RunState.STOPPED:
-                    self._on_progress(RunProgress(state, message="Preparation stopped"))
-                elif approval.action != "run":
-                    message = f"Completed {approval.action} for {approval.module_id}"
-                    self._on_progress(RunProgress(state, message=message))
-                return state
-            self._set_phase(RuntimePhase.PREPARING if apply_modules else RuntimePhase.STARTING)
             plan = await self.engine.prepare_plan(document)
             if plan is None:
                 return self.engine.state
@@ -509,18 +509,15 @@ class RuntimeService:
                 self._check_preparation()
             return await self.engine.run_plan(plan, module_settings)
         finally:
-            self._sequence_task = None
-            self.run_instance_id = None
-            self.job_id = None
-            self.instruments.release_control_lease(owner)
-            self._set_phase(RuntimePhase.IDLE)
+            self._end_sequence()
 
     async def _run_approved(self, approval: Review, details: dict) -> RunState:
         service = self.local_api.service
         change = service.approvals.change
         details.update(completed_steps=[], mutated_modules=[], failed_step={"action": "recheck"})
         self._check_preparation()
-        await asyncio.to_thread(change, approval, "preparing", run_instance_id=self.run_instance_id)
+        if not service.auto_run:
+            await asyncio.to_thread(change, approval, "preparing", run_instance_id=self.run_instance_id)
         verified = await asyncio.to_thread(service.recheck, approval)
         if self.phase is RuntimePhase.STOPPING:
             return RunState.STOPPED
@@ -530,6 +527,8 @@ class RuntimeService:
             raise ApiError("APPROVAL_STALE", "Module state changed before dispatch", 409)
         self._check_preparation()
         approval.check_time()
+        if service.auto_run:
+            service.check_gui_edits(approval.module_id)
         execution = verified.plan
         steps = [
             *(dict(action="disable", module_id=k) for k in execution["to_disable"]),
@@ -636,7 +635,10 @@ class RuntimeService:
 
     def resume_sequence(self) -> None:
         if self._loop is not None and self.engine is not None:
-            self._loop.call_soon_threadsafe(self.engine.resume)
+            self._loop.call_soon_threadsafe(self._resume_sequence)
+
+    def _resume_sequence(self) -> None:
+        self.engine.resume()
 
     def stop_sequence(self) -> None:
         if self._loop is not None and self.engine is not None:

@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import Future
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 from labcontrol.measurement.settings import load_settings  # noqa: E402
 from labcontrol.api.approvals import RunApprovals  # noqa: E402
+from labcontrol.api.planning import ApiError  # noqa: E402
 from labcontrol.app import configure_qt_appearance  # noqa: E402
 from labcontrol.config import load_config  # noqa: E402
 from labcontrol.models import (  # noqa: E402
@@ -83,19 +85,24 @@ class MainWindowLayoutTests(unittest.TestCase):
         cls.config = load_simulated_config()
         configure_qt_appearance(cls.application, cls.config.ui_scale)
 
-    def _open_api_review(self, *, dirty=False, apply=False):
+    def _api_window(self, mode, *, with_module=True):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         path = write_simulated_configuration(Path(tmp))
         mid = "tutorial_resistance"
-        if dirty or apply:
+        if with_module:
             shutil.copytree(ROOT / "modules" / mid, Path(tmp) / "modules" / mid)
         with path.open("a") as f:
             f.write(
-                '\n[api.local]\nmode="approval_required"\nport=0\ntoken_env="OPENLAB_GUI_TOKEN"\n'
+                f'\n[api.local]\nmode="{mode}"\nport=0\ntoken_env="OPENLAB_GUI_TOKEN"\n'
             )
         with patch.dict(os.environ, OPENLAB_GUI_TOKEN="T" * 48):
             window = MainWindow(load_config(path))
         self.addCleanup(self.application.processEvents)
+        return window
+
+    def _open_api_review(self, *, dirty=False, apply=False):
+        window = self._api_window("approval_required", with_module=dirty or apply)
+        mid = "tutorial_resistance"
         text = "T Remark <b>operator review</b>\nT End Sequence\n"
         job = {"action": "run", "sequence_text": text, "idempotency_key": "gui"}
         if dirty:
@@ -111,6 +118,111 @@ class MainWindowLayoutTests(unittest.TestCase):
         (dialog,) = [d for d in window.findChildren(QDialog, "apiRunReview") if d.isVisible()]
         self.assertIn(text, [v.toPlainText() for v in dialog.findChildren(QPlainTextEdit)])
         return window, dialog, report
+
+    def _finish_auto_job(self, window, report):
+        deadline = time.monotonic() + 12
+        while window.runtime.phase is not RuntimePhase.IDLE:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        window._drain_runtime_messages()
+        self.assertTrue(window.modules_action.isEnabled())
+        self.assertFalse(window.stop_button.isEnabled())
+        self.assertFalse(window.findChildren(QDialog, "apiRunReview"))
+        return window.runtime.local_api.service.job(report["job_id"])
+
+    def test_auto_run_locks_new_window_and_preserves_api_settings(self):
+        window = self._api_window("auto_run")
+        self.addCleanup(window.close)
+        runtime = window.runtime
+        service = runtime.local_api.service
+        mid = "tutorial_resistance"
+        job = dict(
+            action="run",
+            idempotency_key="new-window",
+            sequence_text="T Measure\nT End Sequence\n",
+            modules={mid: {"delay_seconds": 0.25}},
+        )
+        entered, release = Event(), Future()
+        apply = runtime.modules.apply_settings
+
+        async def wait_before_apply(*args):
+            entered.set()
+            await asyncio.wait_for(asyncio.wrap_future(release), 8)
+            await apply(*args)
+
+        with patch.object(runtime.modules, "apply_settings", side_effect=wait_before_apply):
+            report = service.submit(job)
+            try:
+                self.assertTrue(entered.wait(5))
+                window._drain_runtime_messages()
+                self.assertIsNone(window._pending_run)
+                self.assertEqual(window.run_status_label.text(), "Preparing Run")
+                module = window.module_windows[mid]
+                self.assertFalse(module.settings_page.isEnabled())
+                self.assertFalse(module.apply_button.isEnabled())
+            finally:
+                release.set_result(None)
+            result = self._finish_auto_job(window, report)
+        self.assertEqual(result["state"], "completed", result)
+        self.assertEqual(window.run_status_label.text(), "Sequence Completed")
+        self.assertTrue(module.settings_page.isEnabled())
+        self.assertTrue(module.apply_button.isEnabled())
+        self.assertFalse(runtime.gui_dirty_modules)
+        path = window._module_settings_path(mid)
+        self.assertEqual(load_settings(path), job["modules"][mid])
+        saved = path.read_bytes()
+        self.assertTrue(window.close())
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_auto_run_retries_after_gui_apply(self):
+        window = self._api_window("auto_run")
+        self.addCleanup(window.close)
+        runtime = window.runtime
+        service = runtime.local_api.service
+        mid = "tutorial_resistance"
+        runtime.enable_module(mid).result(10)
+        runtime.apply_module_settings(mid, {"delay_seconds": 0.1}).result(5)
+        window._drain_runtime_messages()
+        module = window.module_windows[mid]
+        module.load_settings(dict(module.settings(), delay_seconds=0.375), mark_unapplied=True)
+        window._drain_runtime_messages()
+        job = dict(
+            action="run", idempotency_key="edits", sequence_text="T Measure\nT End Sequence\n"
+        )
+        with self.assertRaises(ApiError) as exc:
+            service.submit(job)
+        self.assertEqual((exc.exception.status, exc.exception.code), (409, "GUI_UNAPPLIED_EDITS"))
+        self.assertEqual(exc.exception.details, {"modules": [mid]})
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            window._apply_module_settings(mid)
+        deadline = time.monotonic() + 5
+        while runtime.gui_dirty_modules:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+            window._drain_runtime_messages()
+        report = service.submit(job)
+        self.assertEqual(self._finish_auto_job(window, report)["state"], "completed")
+
+    def test_auto_run_secondary_preflight_fault_restores_controls(self):
+        window = self._api_window("auto_run")
+        self.addCleanup(window.close)
+        mid = "tutorial_resistance"
+        job = dict(
+            action="run",
+            idempotency_key="bad-command",
+            modules={mid: {"delay_seconds": 0.1}},
+            sequence_text='T Module Command "tutorial_resistance" "missing" {}\nT End Sequence\n',
+        )
+        with patch.object(window.runtime.engine, "run_plan") as execute:
+            report = window.runtime.local_api.service.submit(job)
+            result = self._finish_auto_job(window, report)
+            execute.assert_not_awaited()
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["failed_step"]["action"], "secondary_preflight")
+        self.assertEqual(window.current_run_state, RunState.FAULTED)
+        self.assertEqual(window.run_status_label.text(), "Sequence Faulted")
+        self.assertEqual(window.run_detail_label.text(), result["message"])
+        self.assertTrue(window.module_windows[mid].settings_page.isEnabled())
 
     def test_api_approval_overwrites_only_reviewed_edits_and_preserves_file(self):
         mid = "tutorial_resistance"
