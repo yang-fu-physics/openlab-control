@@ -73,6 +73,15 @@ class _StalePollAborted(Exception):
     """内部控制流：排队轮询醒来时连接代次或状态已变化，静默放弃以免复活故障仪表。"""
 
 
+_TARGET_UNSET = object()
+
+
+def _targets_equal(left: float | None, right: float | None) -> bool:
+    if left is None or right is None:
+        return left is right
+    return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-9)
+
+
 class _PriorityOperationGate:
     """按优先级串行化单台仪表的操作，并在同优先级内保持先来先执行。
 
@@ -203,6 +212,10 @@ class InstrumentManager:
         self._pending_hold_commands: dict[tuple[str, str], dict[str, float]] = {}
         self._expected_targets: dict[tuple[str, str], float | None] = {}
         self._expected_rates: dict[tuple[str, str], float | None] = {}
+        self._target_loss_counts: dict[tuple[str, str], int] = {}
+        self._target_write_versions: dict[tuple[str, str], int] = {}
+        self._target_change_versions: dict[tuple[str, str], int] = {}
+        self._last_observed_targets: dict[tuple[str, str], float | None] = {}
         self._metric_schemas: dict[
             str,
             tuple[tuple[str, str, str, int | None], ...],
@@ -1510,6 +1523,30 @@ class InstrumentManager:
             still_unconfirmed = control_key in self._pending_hold_readbacks
             for state in states:
                 state.hold_unconfirmed = still_unconfirmed
+            if (
+                snapshot.connected
+                and snapshot.activity is not InstrumentActivity.FAULT
+                and snapshot.stability is not StabilityState.STALE
+                and not still_unconfirmed
+                and lead.activity is not InstrumentActivity.FAULT
+                and lead.stability is not StabilityState.STALE
+                and not lead.target_pending_readback
+                and not lead.target_write_in_progress
+            ):
+                if lead.target is None:
+                    self._target_loss_counts[control_key] = (
+                        self._target_loss_counts.get(control_key, 0) + 1
+                    )
+                previous_observed = self._last_observed_targets.get(
+                    control_key, _TARGET_UNSET
+                )
+                if previous_observed is not _TARGET_UNSET and not _targets_equal(
+                    previous_observed, lead.target
+                ):
+                    self._target_change_versions[control_key] = (
+                        self._target_change_versions.get(control_key, 0) + 1
+                    )
+                self._last_observed_targets[control_key] = lead.target
 
             for panel, state in zip(panels, states, strict=True):
                 evaluator = self._stability.get(panel.key)
@@ -2301,10 +2338,39 @@ class InstrumentManager:
                 raise
             self._pending_hold_readbacks.discard(control_key)
             self._pending_hold_commands.pop(control_key, None)
+            previous_expected = self._expected_targets.get(
+                control_key, _TARGET_UNSET
+            )
+            previous_observed = self._last_observed_targets.get(
+                control_key, _TARGET_UNSET
+            )
+            snapshot = self.latest.get(instrument_id)
+            config = self.instrument_configs[instrument_id]
+            snapshot_target: float | None = None
+            if snapshot is not None:
+                for panel in self._controller_panels(config):
+                    if panel.control_id == control:
+                        panel_state = snapshot.controls.get(panel.id)
+                        if panel_state is not None:
+                            snapshot_target = panel_state.target
+                            break
             self._expected_targets[control_key] = value
             self._expected_rates[control_key] = rate_per_minute
-            config = self.instrument_configs[instrument_id]
-            snapshot = self.latest.get(instrument_id)
+            if (
+                previous_expected is _TARGET_UNSET
+                or not _targets_equal(previous_expected, value)
+                or (
+                    previous_observed is not _TARGET_UNSET
+                    and not _targets_equal(previous_observed, value)
+                )
+                or (
+                    snapshot_target is not None
+                    and not _targets_equal(snapshot_target, value)
+                )
+            ):
+                self._target_write_versions[control_key] = (
+                    self._target_write_versions.get(control_key, 0) + 1
+                )
             if snapshot is not None:
                 for panel in self._controller_panels(config):
                     if panel.control_id != control:
@@ -2621,6 +2687,9 @@ class InstrumentManager:
         self._expected_rates.pop(key, None)
         self._pending_hold_commands.pop(key, None)
         self._pending_hold_readbacks.add(key)
+        self._target_write_versions[key] = (
+            self._target_write_versions.get(key, 0) + 1
+        )
         instrument_id, control = key
         config = self.instrument_configs.get(instrument_id)
         if config is None:
@@ -2875,6 +2944,35 @@ class InstrumentManager:
             severity = Severity.WARNING if isinstance(exc, InstrumentWarning) else Severity.ERROR
             self.events.report(severity, instrument_id, exc.code, str(exc), exc.context)
             raise
+
+    def target_loss_count(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路在有效已连接完整轮询中发布 target=None 的累计次数。"""
+
+        return self._target_loss_counts.get((instrument_id, control), 0)
+
+    def target_write_version(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路发生目标写入或目标失效的累计版本号。"""
+
+        return self._target_write_versions.get((instrument_id, control), 0)
+
+    def target_change_version(self, instrument_id: str, control: str) -> int:
+        """返回指定控制回路在有效已连接完整轮询中目标发生变化的累计版本号。"""
+
+        return self._target_change_versions.get((instrument_id, control), 0)
+
+    def commanded_target(self, instrument_id: str, control: str) -> float | None:
+        """返回框架当前记录的指定控制回路最新期望/命令目标。"""
+
+        return self._expected_targets.get((instrument_id, control))
+
+    def has_active_event_response(self, instrument_id: str) -> bool:
+        """返回指定仪表是否仍有正在执行或排队的事件响应任务。"""
+
+        return any(
+            event_key in self._latched_event_responses
+            and self._latched_event_responses[event_key][1] == instrument_id
+            for event_key in self._event_response_tasks
+        )
 
     def set_sequence_write_guard(
         self,

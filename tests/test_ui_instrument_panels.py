@@ -1420,6 +1420,117 @@ class InstrumentPanelTests(unittest.TestCase):
         finally:
             grid_panel.close()
 
+    def test_explicit_field_role_supports_lowercase_tesla_without_matching_mass_units(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        self.assertIsNone(field_magnitude_oe(0.02, "t"))
+        self.assertAlmostEqual(
+            field_magnitude_oe(0.02, "t", allow_case_insensitive=True) or 0.0,
+            200.0,
+        )
+
+        config = load_simulated_config()
+        base_field = config.instrument("field")
+        lowercase_t_reading = replace(base_field.reading(base_field.main_reading), unit="t")
+        field_cfg = replace(
+            base_field,
+            unit="t",
+            readings=(lowercase_t_reading,),
+        )
+        non_field_panel_cfg = replace(field_cfg.panel("main"), id="mass", role="none")
+        non_field_cfg = replace(
+            field_cfg,
+            id="mass_scale",
+            display_name="Mass Scale",
+            panels=(non_field_panel_cfg,),
+        )
+        field_panel = ControllerPanel(field_cfg, field_cfg.panel("main"))
+        non_field_panel = ControllerPanel(non_field_cfg, non_field_panel_cfg)
+        readout_panel = ReadoutPanel(lowercase_t_reading, field_cfg.main_reading)
+        try:
+            now = time.monotonic()
+            field_snapshot = InstrumentSnapshot(
+                "field",
+                "Magnetic Field",
+                InstrumentKind.FIELD,
+                now,
+                "t",
+                0.02,
+                0.02,
+                controls={
+                    "main": InstrumentControlState(
+                        current=0.02,
+                        target=0.02,
+                        stability=StabilityState.STABLE,
+                    )
+                },
+            )
+            non_field_snapshot = InstrumentSnapshot(
+                "mass_scale",
+                "Mass Scale",
+                InstrumentKind.FIELD,
+                now,
+                "t",
+                0.02,
+                0.02,
+                controls={
+                    "mass": InstrumentControlState(
+                        current=0.02,
+                        target=0.02,
+                        stability=StabilityState.STABLE,
+                    )
+                },
+            )
+            field_panel.update_snapshot(field_snapshot)
+            non_field_panel.update_snapshot(non_field_snapshot)
+            readout_panel.update_snapshot(field_snapshot)
+            self.assertTrue(field_panel.high_field_active)
+            self.assertFalse(field_panel.field_warning_label.isHidden())
+            self.assertFalse(non_field_panel.high_field_active)
+            self.assertTrue(non_field_panel.field_warning_label.isHidden())
+            self.assertFalse(readout_panel.high_field_active)
+
+            class _FakeAction:
+                def __init__(self) -> None:
+                    self.visible = False
+                    self.text = ""
+                    self.tooltip = ""
+
+                def setVisible(self, value: bool) -> None:
+                    self.visible = value
+
+                def setText(self, value: str) -> None:
+                    self.text = value
+
+                def setToolTip(self, value: str) -> None:
+                    self.tooltip = value
+
+            field_window = SimpleNamespace(
+                config=replace(config, instrument_instances=(field_cfg,)),
+                _high_field_target=None,
+                high_field_action=_FakeAction(),
+            )
+            MainWindow._update_high_field_indicator(field_window, {"field": field_snapshot})
+            self.assertTrue(field_window.high_field_action.visible)
+            self.assertEqual(field_window._high_field_target, ("field", "main"))
+
+            non_field_window = SimpleNamespace(
+                config=replace(config, instrument_instances=(non_field_cfg,)),
+                _high_field_target=None,
+                high_field_action=_FakeAction(),
+            )
+            MainWindow._update_high_field_indicator(
+                non_field_window, {"mass_scale": non_field_snapshot}
+            )
+            self.assertFalse(non_field_window.high_field_action.visible)
+            self.assertIsNone(non_field_window._high_field_target)
+        finally:
+            field_panel.close()
+            non_field_panel.close()
+            readout_panel.close()
+
 
 if __name__ == "__main__":
     unittest.main()

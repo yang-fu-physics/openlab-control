@@ -392,6 +392,7 @@ class MainWindow(QMainWindow):
         self._minimized_module_windows: set[str] = set()
         self._pending_manual_operations: list[tuple[object, str, ManualControlDialog | None]] = []
         self._pending_primary_manual_writes: list[tuple[object, str]] = []
+        self._awaiting_snapshot_after_manual_error: str | None = None
         self.alert_dialogs: dict[str, AlertDialog] = {}
         self.run_directory: Path | None = None
         self.trend_dialog = TrendDialog(self)
@@ -2831,6 +2832,11 @@ class MainWindow(QMainWindow):
         self._check_pending_run()
         self._check_pending_module_operations()
         self._check_pending_manual_operations()
+        if (
+            self.current_run_state in self.TERMINAL_STATES
+            and self._pending_run is None
+        ):
+            self._update_run_availability()
 
     def _check_pending_module_operations(self) -> None:
         """收取 Enable/Disable Future，并为异常路径恢复可操作的终止状态。"""
@@ -2909,6 +2915,12 @@ class MainWindow(QMainWindow):
             if not future.done():
                 remaining.append((future, success_message, dialog))
                 continue
+            if future.cancelled():
+                self.statusBar().showMessage(
+                    "Manual operation was cancelled",
+                    5000,
+                )
+                continue
             exception = future.exception()
             if exception is not None:
                 self.statusBar().showMessage(
@@ -2927,13 +2939,9 @@ class MainWindow(QMainWindow):
                 if dialog is not None:
                     dialog.accept()
         self._pending_manual_operations = remaining
-        pending_writes = [
-            item
-            for item in self._pending_primary_manual_writes
-            if not item[0].done()
-        ]
-        if len(pending_writes) != len(self._pending_primary_manual_writes):
-            self._pending_primary_manual_writes = pending_writes
+        before_count = len(self._pending_primary_manual_writes)
+        pending_writes, _ = MainWindow._prune_primary_manual_writes(self)
+        if len(pending_writes) != before_count:
             self._update_run_availability()
 
     def _check_pending_run(self) -> None:
@@ -2954,6 +2962,7 @@ class MainWindow(QMainWindow):
 
     def _handle_snapshots(self, snapshots: dict[str, InstrumentSnapshot]) -> None:
         self.current_snapshots = snapshots
+        self._awaiting_snapshot_after_manual_error = None
         configured_ids = {
             instrument.id
             for instrument in self.config.instrument_instances
@@ -3034,7 +3043,13 @@ class MainWindow(QMainWindow):
                     )
                     candidates.append((reading, value, None))
             for reading, value, target_key in candidates:
-                magnitude_oe = field_magnitude_oe(value, reading.unit)
+                magnitude_oe = field_magnitude_oe(
+                    value,
+                    reading.unit,
+                    allow_case_insensitive=(
+                        panel.template == "controller" and panel.role == "field"
+                    ),
+                )
                 if magnitude_oe is None or magnitude_oe <= HIGH_FIELD_WARNING_OE or value is None:
                     continue
                 precision = (
@@ -3081,6 +3096,25 @@ class MainWindow(QMainWindow):
                 return f"{panel.display_name} {action}"
         return None
 
+    def _prune_primary_manual_writes(
+        self,
+    ) -> tuple[list[tuple[object, str]], bool]:
+        pending_writes: list[tuple[object, str]] = []
+        failed_completed = False
+        for future, reason in getattr(self, "_pending_primary_manual_writes", ()):
+            if not future.done():
+                pending_writes.append((future, reason))
+                continue
+            if future.cancelled() or future.exception() is not None:
+                failed_completed = True
+        if hasattr(self, "_pending_primary_manual_writes"):
+            self._pending_primary_manual_writes = pending_writes
+        if failed_completed:
+            self._awaiting_snapshot_after_manual_error = (
+                "Waiting for updated instrument status after manual control error"
+            )
+        return pending_writes, failed_completed
+
     def _update_run_availability(self) -> None:
         if (
             self.current_run_state not in self.TERMINAL_STATES
@@ -3088,15 +3122,14 @@ class MainWindow(QMainWindow):
         ):
             self.run_button.setEnabled(False)
             return
-        pending_writes = [
-            item
-            for item in getattr(self, "_pending_primary_manual_writes", ())
-            if not item[0].done()
-        ]
-        if hasattr(self, "_pending_primary_manual_writes"):
-            self._pending_primary_manual_writes = pending_writes
+        pending_writes, _ = MainWindow._prune_primary_manual_writes(self)
+        awaiting_error_snapshot = getattr(
+            self, "_awaiting_snapshot_after_manual_error", None
+        )
         if pending_writes:
             reason: str | None = pending_writes[0][1]
+        elif awaiting_error_snapshot:
+            reason = awaiting_error_snapshot
         else:
             reason = control_block_reason(self.config, self.current_snapshots)
         self.run_button.setEnabled(not reason)
@@ -4435,8 +4468,7 @@ class MainWindow(QMainWindow):
             f"OpenLab Control {__version__}\n\n"
             "Control framework for external temperature and magnetic-field instruments, "
             "with process-isolated measurement modules.\n"
-            "Configured System Instruments and Measurement Modules may communicate with external instruments. "
-            "This application does not control PPMS.\n"
+            "Configured System Instruments and Measurement Modules may communicate with external instruments.\n"
             f"UI scale: {self.ui_scale:.2f}x ({self.ui_scale_mode}).\n"
             f"Text scale: {self.font_scale:.0%}.",
         )

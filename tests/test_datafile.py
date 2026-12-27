@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import shutil
 import sys
@@ -10,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +35,10 @@ from labcontrol.models import (  # noqa: E402
     Severity,
     StabilityState,
 )
+from labcontrol.instrument_manager import InstrumentManager  # noqa: E402
+from labcontrol.instruments.base import InstrumentWarning  # noqa: E402
 from labcontrol.measurement.manifest import ModuleColumn, load_manifest  # noqa: E402
+from labcontrol.measurement.service import MeasurementModuleService  # noqa: E402
 from tests.configuration_fixtures import write_simulated_configuration  # noqa: E402
 
 
@@ -178,6 +182,408 @@ class DatafileTests(unittest.TestCase):
                 records[1]["Simu_StatusCode"],
                 "8",
             )
+
+    def test_compact_temperature_uses_sample_panel_when_field_is_primary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = load_config(write_simulated_configuration(Path(temp)))
+            temperature, field, _ = config.instrument_instances
+            probe = replace(temperature.readings[0], key="probe", decimals=None)
+            combined = replace(
+                field,
+                readings=(*field.readings, probe),
+                auxiliary_readings=("probe",),
+                panels=(
+                    replace(field.panels[0], order=1),
+                    replace(
+                        temperature.panels[0], instrument_id=field.id, order=2,
+                        id="temperature", control_id="temperature", reading="probe",
+                    ),
+                ),
+            )
+            config = replace(
+                config,
+                instrument_instances=(combined,),
+                logging=replace(config.logging, compact_measurement_data=True),
+            )
+            logger = DatRunLogger(config, EventManager())
+            paths = logger.open_run("compact.seq", "T Measure\nT End Sequence\n", ())
+            missing = object()
+            values = (4.1234, None, missing, True, "bad", float("nan"), float("inf"))
+            for value in values:
+                snapshot = InstrumentSnapshot(
+                    field.id, field.display_name, field.kind, time.monotonic(),
+                    field.unit, -1200.0,
+                    metrics={} if value is missing else {
+                        "probe": InstrumentMetric("Probe", value, "K", 3)
+                    },
+                )
+                logger.write_measurement_row({field.id: snapshot}, {}, "Measure")
+            logger.close()
+            data = paths.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
+            rows = list(csv.DictReader(data.splitlines()))
+            self.assertEqual([row["Temp"] for row in rows], ["4.123"] + [""] * (len(values) - 1))
+
+    def test_measure_all_leaves_compact_temp_blank_when_aux_temp_omitted_or_none(
+        self,
+    ) -> None:
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as temp:
+                config = load_config(write_simulated_configuration(Path(temp)))
+                temperature, field, _ = config.instrument_instances
+                probe = replace(temperature.readings[0], key="probe", decimals=None)
+                combined = replace(
+                    field,
+                    readings=(*field.readings, probe),
+                    auxiliary_readings=("probe",),
+                    panels=(
+                        replace(field.panels[0], order=1),
+                        replace(
+                            temperature.panels[0],
+                            instrument_id=field.id,
+                            order=2,
+                            id="temperature",
+                            control_id="temperature",
+                            reading="probe",
+                        ),
+                    ),
+                )
+                config = replace(
+                    config,
+                    instrument_instances=(combined,),
+                    logging=replace(config.logging, compact_measurement_data=True),
+                )
+                events = EventManager()
+                manager = InstrumentManager(config, events, isolate_processes=False)
+                await manager.connect_all()
+                try:
+                    client = manager.instruments[field.id]
+                    client.read_status = AsyncMock(
+                        return_value={
+                            "value": -1200.0,
+                            "auxiliary": {"probe": 5.6789},
+                            "controls": {
+                                field.panels[0].control_id: {
+                                    "target": -1200.0,
+                                    "rate": 100.0,
+                                    "moving": False,
+                                    "ready": True,
+                                },
+                                "temperature": {
+                                    "target": 5.679,
+                                    "rate": 1.0,
+                                    "moving": False,
+                                    "ready": True,
+                                },
+                            },
+                        }
+                    )
+                    await manager.poll_all()
+
+                    modules = MeasurementModuleService((), events, manager)
+                    logger = DatRunLogger(config, events)
+                    paths = logger.open_run(
+                        "compact_measure.seq",
+                        "T Measure\nT End Sequence\n",
+                        (),
+                        instrument_snapshots=manager.snapshots(),
+                    )
+                    try:
+                        client.read_measurement = AsyncMock(
+                            side_effect=[
+                                {"value": -1200.0},
+                                {"value": -1200.0, "auxiliary": {"probe": None}},
+                                {"value": -1200.0, "auxiliary": {"probe": 4.5678}},
+                            ]
+                        )
+                        # 1) 省略温度键：精简 DAT 必须留空，但合并后的非精简消费者仍可读取缓存辅助指标。
+                        await modules.measure_all(logger, "Measure omitted")
+                        merged_omitted = modules._fresh_system_snapshots[field.id]
+                        self.assertEqual(merged_omitted.sampled_metrics, frozenset())
+                        self.assertAlmostEqual(merged_omitted.metrics["probe"].value, 5.6789)
+                        # 2) 显式返回 None：精简 DAT 留空。
+                        modules._fresh_system_completed_at = 0.0
+                        await modules.measure_all(logger, "Measure none")
+                        # 3) 实际返回温度：按面板温度默认精度记录。
+                        modules._fresh_system_completed_at = 0.0
+                        await modules.measure_all(logger, "Measure sampled")
+                        self.assertEqual(client.read_measurement.await_count, 3)
+                    finally:
+                        logger.close()
+
+                    data = paths.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
+                    rows = list(csv.DictReader(data.splitlines()))
+                    self.assertEqual([row["Temp"] for row in rows], ["", "", "4.568"])
+
+                    # 4) 经真实驱动校验边界返回 NaN/Inf 或抛出 InstrumentWarning 时，不得写出缓存旧温度。
+                    logger2 = DatRunLogger(config, events)
+                    paths2 = logger2.open_run(
+                        "compact_measure_fail.seq",
+                        "T Measure\nT End Sequence\n",
+                        (),
+                        instrument_snapshots=manager.snapshots(),
+                    )
+                    try:
+                        original_read_measurement = client.read_measurement
+                        # 恢复真实 InProcessInstrumentClient.read_measurement（走 _reading_payload 校验）。
+                        client.read_measurement = type(client).read_measurement.__get__(client)
+                        backend_calls = iter(
+                            [
+                                {"value": -1200.0, "auxiliary": {"probe": float("nan")}},
+                                {"value": -1200.0, "auxiliary": {"probe": float("inf")}},
+                                InstrumentWarning("temp sensor busy", "TEMP_READ"),
+                            ]
+                        )
+
+                        def failing_backend_measurement():
+                            item = next(backend_calls)
+                            if isinstance(item, Exception):
+                                raise item
+                            return item
+
+                        with patch.object(
+                            client.backend,
+                            "read_measurement",
+                            side_effect=failing_backend_measurement,
+                        ):
+                            for step in ("nan", "inf", "warning"):
+                                modules._fresh_system_completed_at = 0.0
+                                await modules.measure_all(logger2, f"Measure {step}")
+                        client.read_measurement = original_read_measurement
+                    finally:
+                        logger2.close()
+
+                    data2 = paths2.data_file.read_text(encoding="utf-8").split("[Data]\n", 1)[1]
+                    rows2 = list(csv.DictReader(data2.splitlines()))
+                    self.assertEqual([row["Temp"] for row in rows2], ["", "", ""])
+                finally:
+                    await manager.disconnect_all()
+
+        asyncio.run(scenario())
+
+    def test_status_log_preserves_target_and_rate_precision_on_mixed_role_instruments(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = load_config(write_simulated_configuration(Path(temp)))
+            temperature, field, _ = config.instrument_instances
+            field_aux = replace(field.readings[0], key="aux_field", decimals=None)
+            temp_aux = replace(temperature.readings[0], key="aux_temp", decimals=None)
+
+            temp_primary = replace(
+                temperature,
+                id="temp_primary",
+                readings=(*temperature.readings, field_aux),
+                auxiliary_readings=("aux_field",),
+                panels=(
+                    replace(temperature.panels[0], instrument_id="temp_primary", order=1),
+                    replace(
+                        field.panels[0],
+                        instrument_id="temp_primary",
+                        id="field",
+                        control_id="field",
+                        reading="aux_field",
+                        order=2,
+                        rate_decimals=3,
+                    ),
+                ),
+            )
+            field_primary = replace(
+                field,
+                id="field_primary",
+                readings=(*field.readings, temp_aux),
+                auxiliary_readings=("aux_temp",),
+                panels=(
+                    replace(field.panels[0], instrument_id="field_primary", order=1),
+                    replace(
+                        temperature.panels[0],
+                        instrument_id="field_primary",
+                        id="temp",
+                        control_id="temp",
+                        reading="aux_temp",
+                        order=2,
+                        setpoint_decimals=3,
+                        fine_setpoint_below=10.0,
+                    ),
+                ),
+            )
+            config = replace(config, instrument_instances=(temp_primary, field_primary))
+            now = time.monotonic()
+            snapshots = {
+                "temp_primary": InstrumentSnapshot(
+                    "temp_primary",
+                    temp_primary.display_name,
+                    InstrumentKind.TEMPERATURE,
+                    now,
+                    "K",
+                    300.0,
+                    controls={
+                        "main": InstrumentControlState(
+                            current=300.0,
+                            target=300.0,
+                            rate_per_minute=5.0,
+                            activity=InstrumentActivity.HOLDING,
+                        ),
+                        "field": InstrumentControlState(
+                            current=12.3456,
+                            target=100.0,
+                            rate_per_minute=0.001,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                    metrics={"aux_field": InstrumentMetric("Field", 12.3456, "Oe", None)},
+                ),
+                "field_primary": InstrumentSnapshot(
+                    "field_primary",
+                    field_primary.display_name,
+                    InstrumentKind.FIELD,
+                    now,
+                    "Oe",
+                    0.0,
+                    controls={
+                        "main": InstrumentControlState(
+                            current=0.0,
+                            target=0.0,
+                            rate_per_minute=100.0,
+                            activity=InstrumentActivity.HOLDING,
+                        ),
+                        "temp": InstrumentControlState(
+                            current=4.1234,
+                            target=4.1234,
+                            rate_per_minute=1.0,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                    metrics={"aux_temp": InstrumentMetric("Temp", 4.1234, "K", None)},
+                ),
+            }
+            logger = DatRunLogger(config, EventManager())
+            paths = logger.open_run(
+                "mixed_status.seq",
+                "T End Sequence\n",
+                (),
+                instrument_snapshots=snapshots,
+            )
+            logger.write_instrument_status(snapshots, force=True)
+            logger.close()
+
+            status = paths.instrument_status_file.read_text(encoding="utf-8")
+            row = next(csv.DictReader(status.split("[Data]\n", 1)[1].splitlines()))
+            self.assertEqual(row["temp_primary.field.Current(Oe)"], "12.35")
+            self.assertEqual(row["temp_primary.field.Rate(Oe/min)"], "0.001")
+            self.assertEqual(row["field_primary.temp.Current(K)"], "4.123")
+            self.assertEqual(row["field_primary.temp.Target(K)"], "4.1234")
+            temp_primary_undeclared = replace(
+                temp_primary,
+                panels=(
+                    temp_primary.panels[0],
+                    replace(
+                        temp_primary.panels[1],
+                        setpoint_decimals=None,
+                        fine_setpoint_below=None,
+                        rate_decimals=None,
+                    ),
+                ),
+            )
+            field_primary_undeclared = replace(
+                field_primary,
+                panels=(
+                    field_primary.panels[0],
+                    replace(
+                        field_primary.panels[1],
+                        setpoint_decimals=None,
+                        fine_setpoint_below=None,
+                        rate_decimals=None,
+                    ),
+                ),
+            )
+            undeclared_config = replace(
+                config,
+                instrument_instances=(temp_primary_undeclared, field_primary_undeclared),
+            )
+            undeclared_snapshots = {
+                "temp_primary": replace(
+                    snapshots["temp_primary"],
+                    controls={
+                        "main": snapshots["temp_primary"].controls["main"],
+                        "field": InstrumentControlState(
+                            current=12.3456,
+                            target=12.345,
+                            rate_per_minute=0.001,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                ),
+                "field_primary": replace(
+                    snapshots["field_primary"],
+                    controls={
+                        "main": snapshots["field_primary"].controls["main"],
+                        "temp": InstrumentControlState(
+                            current=4.1234,
+                            target=4.1234,
+                            rate_per_minute=0.0005,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                ),
+            }
+            logger_undeclared = DatRunLogger(undeclared_config, EventManager())
+            paths_undeclared = logger_undeclared.open_run(
+                "mixed_status_undeclared.seq",
+                "T End Sequence\n",
+                (),
+                instrument_snapshots=undeclared_snapshots,
+            )
+            logger_undeclared.write_instrument_status(undeclared_snapshots, force=True)
+            logger_undeclared.close()
+
+            status_undeclared = paths_undeclared.instrument_status_file.read_text(encoding="utf-8")
+            row_undeclared = next(
+                csv.DictReader(status_undeclared.split("[Data]\n", 1)[1].splitlines())
+            )
+            self.assertEqual(row_undeclared["temp_primary.field.Current(Oe)"], "12.35")
+            self.assertEqual(row_undeclared["temp_primary.field.Target(Oe)"], "12.345")
+            self.assertEqual(row_undeclared["temp_primary.field.Rate(Oe/min)"], "0.001")
+            self.assertEqual(row_undeclared["field_primary.temp.Current(K)"], "4.123")
+            self.assertEqual(row_undeclared["field_primary.temp.Target(K)"], "4.1234")
+            self.assertEqual(row_undeclared["field_primary.temp.Rate(K/min)"], "0.0005")
+
+            # reading.decimals=0 且未声明控制精度时，极小非零速率及超 12 位小数不得归零或截断。
+            zero_dec_reading = replace(field_aux, decimals=0)
+            tiny_temp_primary = replace(
+                temp_primary_undeclared,
+                readings=(temperature.readings[0], zero_dec_reading),
+            )
+            tiny_config = replace(config, instrument_instances=(tiny_temp_primary,))
+            tiny_snapshots = {
+                "temp_primary": replace(
+                    snapshots["temp_primary"],
+                    controls={
+                        "main": snapshots["temp_primary"].controls["main"],
+                        "field": InstrumentControlState(
+                            current=10.0,
+                            target=1.00000000000025,
+                            rate_per_minute=0.000001,
+                            activity=InstrumentActivity.MOVING,
+                        ),
+                    },
+                )
+            }
+            logger_tiny = DatRunLogger(tiny_config, EventManager())
+            paths_tiny = logger_tiny.open_run(
+                "tiny_rate.seq",
+                "T End Sequence\n",
+                (),
+                instrument_snapshots=tiny_snapshots,
+            )
+            logger_tiny.write_instrument_status(tiny_snapshots, force=True)
+            logger_tiny.close()
+
+            status_tiny = paths_tiny.instrument_status_file.read_text(encoding="utf-8")
+            row_tiny = next(csv.DictReader(status_tiny.split("[Data]\n", 1)[1].splitlines()))
+            self.assertEqual(row_tiny["temp_primary.field.Current(Oe)"], "10")
+            self.assertEqual(float(row_tiny["temp_primary.field.Target(Oe)"]), 1.00000000000025)
+            self.assertEqual(float(row_tiny["temp_primary.field.Rate(Oe/min)"]), 0.000001)
+            self.assertNotEqual(row_tiny["temp_primary.field.Rate(Oe/min)"], "0")
 
     def test_compact_duplicate_module_columns_use_instance_names(
         self,

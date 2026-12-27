@@ -504,6 +504,17 @@ class RuntimeService:
             self._set_phase(RuntimePhase.STOPPING)
         self.engine.request_stop(False, "Stopped by user")
 
+    async def _run_manual_control(self, operation: Any) -> Any:
+        """执行手动控制写入并在结束时立即发布最新快照，供界面同步 Run 可用性。"""
+
+        assert self.instruments is not None
+        try:
+            return await operation
+        finally:
+            self.messages.put(
+                RuntimeMessage("snapshots", self.instruments.snapshots())
+            )
+
     def set_target(
         self,
         instrument_id: str,
@@ -514,14 +525,18 @@ class RuntimeService:
         control: str,
     ) -> Future[Any]:
         assert self.instruments is not None
-        return self._submit_write(
-            self.instruments.set_target,
-            instrument_id,
-            value,
-            rate_per_minute,
-            mode,
-            control=control,
-            origin="manual",
+        return self._submit(
+            self._run_manual_control(
+                self._manual_write(
+                    self.instruments.set_target,
+                    instrument_id,
+                    value,
+                    rate_per_minute,
+                    mode,
+                    control=control,
+                    origin="manual",
+                )
+            )
         )
 
     def hold_instrument(
@@ -531,11 +546,15 @@ class RuntimeService:
         control: str,
     ) -> Future[Any]:
         assert self.instruments is not None
-        return self._submit_write(
-            self.instruments.hold_instrument,
-            instrument_id,
-            control=control,
-            origin="manual",
+        return self._submit(
+            self._run_manual_control(
+                self._manual_write(
+                    self.instruments.hold_instrument,
+                    instrument_id,
+                    control=control,
+                    origin="manual",
+                )
+            )
         )
 
     def instrument_action(

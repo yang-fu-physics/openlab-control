@@ -55,15 +55,34 @@ _FIELD_UNIT_TO_OE: dict[str, float] = {
     "µt": 0.01,
 }
 
+_EXPLICIT_FIELD_UNIT_TO_OE: dict[str, float] = {
+    **_FIELD_UNIT_TO_OE,
+    "g": 1.0,
+    "kg": 1000.0,
+    "t": 10000.0,
+}
 
-def field_magnitude_oe(value: float | None, unit: str) -> float | None:
+
+def field_magnitude_oe(
+    value: float | None,
+    unit: str,
+    *,
+    allow_case_insensitive: bool = False,
+) -> float | None:
     """把磁场读数的绝对值换算为 Oe；单位未知或读数无效时返回 None。"""
 
     if value is None or not math.isfinite(value):
         return None
     symbol = unit.strip()
-    # G、kG、T 与质量单位 g、kg、t 不能混用。
-    factor = _FIELD_UNIT_TO_OE.get(symbol) or _FIELD_UNIT_TO_OE.get(symbol.lower())
+    # 默认严格区分 G/kG/T 与质量单位 g/kg/t；明确指定 field 角色时保留大小写兼容。
+    table = (
+        _EXPLICIT_FIELD_UNIT_TO_OE
+        if allow_case_insensitive
+        else _FIELD_UNIT_TO_OE
+    )
+    factor = table.get(symbol)
+    if factor is None:
+        factor = table.get(symbol.lower())
     if factor is None:
         return None
     return abs(float(value)) * factor
@@ -166,7 +185,11 @@ class ControllerPanel(QFrame):
                 StabilityState.STALE: "Stale",
             }.get(state.stability, state.activity.value)
         )
-        mag_oe = field_magnitude_oe(state.current, self.reading.unit)
+        mag_oe = field_magnitude_oe(
+            state.current,
+            self.reading.unit,
+            allow_case_insensitive=self.panel.role == "field",
+        )
         high_field = mag_oe is not None and mag_oe > HIGH_FIELD_WARNING_OE
         self.high_field_active = high_field
         self.field_warning_label.setVisible(high_field)
