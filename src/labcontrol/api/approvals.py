@@ -51,6 +51,7 @@ class Review:
                             }
                             for key, values in plan.settings.items()
                         },
+                        ensure_ascii=False,
                         indent=2,
                     ),
                 ),

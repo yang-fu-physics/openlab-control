@@ -2668,7 +2668,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._fit_mdi_windows)
 
     def _run_sequence(self) -> None:
-        if self.current_run_state not in self.TERMINAL_STATES:
+        if self.current_run_state not in self.TERMINAL_STATES or self._pending_run is not None:
             return
         module_command_issues = self._module_command_document_issues(
             self.document,
@@ -2764,11 +2764,15 @@ class MainWindow(QMainWindow):
         *,
         apply_modules: tuple[str, ...] = (),
     ) -> None:
-        self._close_after_stop = False
-        self.run_directory = None
-        self._pending_run = self.runtime.run_sequence(
+        future = self.runtime.run_sequence(
             self.document, module_settings, apply_modules=apply_modules
         )
+        self._track_pending_run(future)
+
+    def _track_pending_run(self, future: Future[RunState | dict]) -> None:
+        self._close_after_stop = False
+        self.run_directory = None
+        self._pending_run = future
         self._set_runtime_editable(False)
         self.current_run_state = RunState.RUNNING
         self._set_run_status_badge("Starting Sequence", "starting")
@@ -2847,7 +2851,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("API run rejected. Resolve busy controls or unapplied edits.")
             future = self.runtime._submit(service.decide(review, accepted))
             if accepted:
-                self._pending_run = future
+                self._track_pending_run(future)
             else:
                 future.add_done_callback(
                     lambda f: self.runtime.messages.put(RuntimeMessage("approval_result", f))
@@ -3037,6 +3041,12 @@ class MainWindow(QMainWindow):
             self._append_log("ERROR", "sequence", "RUN_FAILED", str(error))
             self._handle_progress(RunProgress(RunState.FAULTED, message=str(error)))
         else:
+            result = future.result()
+            if isinstance(result, dict) and result.get("state") == "expired":
+                message = "The approved API run had already expired and was not started."
+                self._append_log("WARNING", "api", "APPROVAL_EXPIRED", message)
+                self._handle_progress(RunProgress(RunState.IDLE, message=message))
+                return
             self._apply_deferred_sequence_module_settings()
             self._update_run_availability()
 
@@ -4609,6 +4619,7 @@ class MainWindow(QMainWindow):
         for viewer in tuple(self.data_browser_windows):
             viewer.close()
         for dialog in self.findChildren(QDialog, "apiRunReview"):
+            dialog.finished.disconnect()
             dialog.close()
         self.timer.stop()
         try:

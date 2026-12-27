@@ -22,12 +22,12 @@ from tests.configuration_fixtures import write_simulated_configuration
 from labcontrol.config import load_config, ConfigurationError
 from labcontrol.runtime import RuntimeService
 from labcontrol.instruments.base import InstrumentError
-from labcontrol.models import RunState, Severity
+from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
 from labcontrol.api.planning import ApiError, plan_modules
-from labcontrol.api.approvals import RunApprovals
+from labcontrol.api.approvals import Review, RunApprovals
 from labcontrol.api.service import ControlApiService
 from labcontrol.api.server import OpenLabLocalAPI
 from labcontrol.api.journal import Entry
@@ -801,6 +801,55 @@ class ApprovalTests(ApiFixture):
             self.assertEqual(future.result(5)["state"], "stopped")
             execute.assert_not_called()
 
+    def test_final_checks_block_dispatch(self):
+        approvals = self.runtime.local_api.service.approvals
+
+        def expire_before_dispatch():
+            if self.runtime.phase is RuntimePhase.STARTING:
+                raise ApiError("APPROVAL_EXPIRED", "Run request expired", 409)
+
+        def fail_final_preparation():
+            if self.runtime.phase is RuntimePhase.STARTING:
+                raise InstrumentError("Preparation failed", "PREPARATION_ERROR")
+
+        for code, failure in (
+            ("APPROVAL_EXPIRED", patch.object(Review, "check_time", side_effect=expire_before_dispatch)),
+            ("APPROVAL_STALE", patch("labcontrol.runtime.module_digest", return_value="changed")),
+            ("PREPARATION_ERROR", patch.object(self.runtime, "_check_preparation", fail_final_preparation)),
+        ):
+            with self.subTest(code=code):
+                job = dict(self.job, idempotency_key=f"final-{code}")
+                self.request("jobs", job, 202)
+                review = self.review()
+                with (
+                    failure,
+                    patch.object(approvals, "change", wraps=approvals.change) as change,
+                    patch.object(self.runtime.engine, "run_plan") as execute,
+                    self.assertRaises((ApiError, InstrumentError)) as error,
+                ):
+                    self.decide(review)
+                self.assertEqual(error.exception.code, code)
+                self.assertNotIn("dispatched", [call.args[1] for call in change.call_args_list])
+                execute.assert_not_called()
+                self.assertEqual(self.request("jobs", job)["code"], code)
+
+    def test_stop_during_dispatch_commit(self):
+        approvals = self.runtime.local_api.service.approvals
+        self.request("jobs", dict(self.job, idempotency_key="stop-dispatch"), 202)
+        review = self.review()
+        change = approvals.change
+
+        def stop_on_dispatch(review, state, **kw):
+            if state == "dispatched":
+                self.runtime.stop_sequence()
+            return change(review, state, **kw)
+
+        with patch.object(approvals, "change", stop_on_dispatch), patch.object(
+            self.runtime.engine, "run_plan"
+        ) as execute:
+            self.assertEqual(self.decide(review)["state"], "stopped")
+            execute.assert_not_called()
+
     def test_restart_recovery_never_replays(self):
         service = self.runtime.local_api.service
         for dispatched in (False, True):
@@ -860,6 +909,16 @@ class ApprovalTests(ApiFixture):
 
 
 class ApiPolicyTests(unittest.TestCase):
+    def test_review_preserves_non_ascii_module_settings(self):
+        plan = Mock(
+            sources={},
+            modules={"demo": {"settings_confirmation": "confirmed"}},
+            settings={"demo": {"label": "样品温度"}},
+        )
+        result = dict(job_id="preview", approval_fingerprint="fp", initial_state_digest="state", total_steps=1)
+        review = Review.create(ApprovalTests.job, result, plan, received=0)
+        self.assertIn("样品温度", dict(review.previews)["Active modules"])
+
     def test_overload_disconnect_still_closes_socket(self):
         from threading import Lock
 

@@ -500,7 +500,6 @@ class RuntimeService:
                 )
             if approval is not None and self.phase is RuntimePhase.PREPARING:
                 self._check_preparation()
-                await asyncio.to_thread(service.approvals.change, approval, "dispatched")
             if self.phase is RuntimePhase.PREPARING:
                 self._set_phase(RuntimePhase.STARTING)
             # Drain queued Stop requests before handing the lease to the engine.
@@ -515,6 +514,11 @@ class RuntimeService:
                     raise ApiError("APPROVAL_STALE", "Module state changed before dispatch", 409)
             if apply_modules or approval is not None or self._preparation_error:
                 self._check_preparation()
+            if approval is not None:
+                await asyncio.to_thread(service.approvals.change, approval, "dispatched")
+                if self.phase is RuntimePhase.STOPPING:
+                    self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
+                    return RunState.STOPPED
             return await self.engine.run_plan(plan, module_settings)
         finally:
             self._sequence_task = None
