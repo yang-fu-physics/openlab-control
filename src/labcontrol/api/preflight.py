@@ -15,6 +15,7 @@ from .planning import ApiError, digest, plan_modules
 from .policy import checked, relative
 from ..instruments.base import InstrumentError
 from ..models import InstrumentKind
+from ..measurement.settings import render_settings
 from ..module_commands import (
     estimate_module_scan_points,
     parse_si_quantity,
@@ -25,7 +26,7 @@ from ..module_commands import (
 from ..sequence.model import CommandType as T
 from ..sequence.parser import parse_sequence, serialize_sequence
 from ..sequence.module_settings import (
-    save_sequence_module_settings,
+    sequence_settings_payload,
     MAX_SEQUENCE_MODULE_SETTINGS_BYTES,
 )
 
@@ -64,6 +65,10 @@ class Preflight:
             "idempotency_key",
         }:
             raise ApiError("INVALID_JOB", "Unknown job fields")
+        if "ttl_seconds" in job and (
+            type(job["ttl_seconds"]) is not int or job["ttl_seconds"] <= 0
+        ):
+            raise ApiError("INVALID_JOB", "ttl_seconds must be a positive integer")
         text = job.get("sequence_text")
         name = job.get("name", "sequence")
         if not isinstance(text, str) or not isinstance(name, str) or len(name) > 128:
@@ -80,6 +85,18 @@ class Preflight:
             self.parse(text, None, (), 1, 0)
         except InstrumentError as exc:
             raise ApiError(exc.code, str(exc)) from exc
+        if job.get("modules") is not None:
+            versions = {k: self.modules[k]["version"] for k in self.settings}
+            try:
+                payload = sequence_settings_payload(self.settings, versions)
+                sidecar = render_settings(payload)
+            except (ValueError, TypeError) as exc:
+                raise ApiError("INVALID_MODULE_SETTINGS_PERSISTENCE", str(exc)) from exc
+            if len(sidecar.encode()) > MAX_SEQUENCE_MODULE_SETTINGS_BYTES:
+                raise ApiError(
+                    "INVALID_MODULE_SETTINGS_PERSISTENCE", "Settings exceed GUI import limit"
+                )
+            self.files["sequence.modules.toml"] = sidecar
         self.check_budget()
         initial = digest(
             [
@@ -119,7 +136,6 @@ class Preflight:
 
     def stage(self, job, response):
         name = job.get("name", "sequence")
-        settings = self.settings
         fingerprint = response["approval_fingerprint"]
         inbox = checked(self.root, self.root / relative(self.config.api.inbox_directory))
         inbox.mkdir(parents=True, exist_ok=True)
@@ -127,18 +143,10 @@ class Preflight:
         prefix = f"{datetime.now():%Y%m%d_%H%M%S}_{safe}_{fingerprint[:8]}_"
         with tempfile.TemporaryDirectory(dir=inbox) as temp:
             folder = Path(temp)
-            if len(self.files) > 1:
+            if self.sources:
                 (folder / "subsequences").mkdir()
             for path, contents in self.files.items():
                 (folder / path).write_text(contents, encoding="utf8", newline="\n")
-            if job.get("modules") is not None:
-                versions = {k: self.modules[k]["version"] for k in settings}
-                sidecar = save_sequence_module_settings(folder / "sequence.seq", settings, versions)
-                if sidecar.stat().st_size > MAX_SEQUENCE_MODULE_SETTINGS_BYTES:
-                    raise ApiError(
-                        "INVALID_MODULE_SETTINGS_PERSISTENCE",
-                        "Settings exceed GUI import limit",
-                    )
             destination = inbox / (prefix + folder.name)
             checked(self.root, destination)
             folder.rename(destination)
@@ -203,16 +211,21 @@ class Preflight:
             elif kind is T.SET_DATAFILE:
                 path = relative(p["path"]).as_posix().casefold()
                 log = self.config.logging
-                if p["path_scope"] == "Custom folder" or path.split("/")[0] in {
-                    "configuration",
-                    "module_settings",
-                    "rawdata",
-                    "sequence.seq",
-                    "events.dat",
-                    "instrument_status.dat",
-                    log.event_file_name.casefold(),
-                    log.instrument_status_file_name.casefold(),
-                }:
+                if (
+                    Path(path).suffix != ".dat"
+                    or p["path_scope"] == "Custom folder"
+                    or path.split("/")[0]
+                    in {
+                        "configuration",
+                        "module_settings",
+                        "rawdata",
+                        "sequence.seq",
+                        "events.dat",
+                        "instrument_status.dat",
+                        log.event_file_name.casefold(),
+                        log.instrument_status_file_name.casefold(),
+                    }
+                ):
                     raise ApiError("DATAFILE_FORBIDDEN", path)
                 if p["mode"] == "open" and path not in self.created:
                     raise ApiError("DATAFILE_NOT_CREATED", path)

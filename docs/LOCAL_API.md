@@ -1,6 +1,6 @@
 # OpenLab Control 本机 API 试用说明
 
-本分支基于 OpenLab Control 0.20.10 和 PR #30 的温场预检接口。默认关闭 API。启用 `preflight_only` 后，可在同一台电脑上验证 SEQ、保存草稿、读取运行状态和实验数据。API 不会执行 SEQ、调用模块的写方法或批准作业。主程序启动仍会按本机仪表配置正常连接和轮询。
+默认关闭本机 API。启用 `preflight_only` 后，可在同一台电脑上验证 SEQ、保存草稿、读取运行状态和实验数据。API 不会执行 SEQ、调用模块的写方法或批准作业。主程序启动仍会按本机仪表配置正常连接和轮询。
 
 ## 先用模拟环境验收
 
@@ -46,6 +46,8 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 预检成功不保证仪表就绪。`deferred_checks` 中的模块命令必须在本机启用模块后复核。未启用的模块扫描会被拒绝，因为无法从声明确认点数。
 
+通过 API 提交的 `Set Datafile` 路径必须以 `.dat` 结尾，扩展名不区分大小写。可选的 `ttl_seconds` 必须是正整数，当前同步预检和保存草稿只检查这个字段的格式。若本地模块设置文件损坏，`GET /capabilities` 返回 `500 INVALID_SAVED_SETTINGS`，可根据 `error.details.module_id` 定位需要修复的 `settings.toml`。
+
 ## 保存草稿与重试
 
 为本次保存生成一个键。如果请求超时，只重试最后一行，保留原键和请求内容。用 GUI 打开响应中的 `sequence_path`，检查模块配置、精度和待确认项目。
@@ -59,6 +61,7 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 - 仅 `stage` 支持去重。键为 1 至 256 个不含空格的可打印 ASCII 字符，也可用 `Idempotency-Key` 请求头传入。两处同时提供时必须一致。省略键时每次都会创建新草稿。
 - 同一键和相同请求会返回已保存的结果，即使原子序列文件已变化，也不会重新打包。换用同一键提交不同内容会得到 HTTP 409 和 `IDEMPOTENCY_KEY_CONFLICT`。需要重新保存时使用新键。
 - 如果在登记键之后未能记录最终结果，重试会返回 HTTP 409 和 `STAGE_RESULT_UNKNOWN`。先按返回的 `job_id` 查询作业并核对草稿目录，避免重复生成。键摘要和对应结果保存在 SQLite 中，重启后仍有效，独立于最近 5,000 条审计记录的保留上限。
+- 设置文件在登记键前校验格式和大小，校验失败可修改后沿用原键。保存时出现磁盘错误会返回 `500 STORAGE_ERROR`。已登记但无法确认发布结果的作业查询状态为 `result_unknown`。
 
 ## 查询和数据读取
 

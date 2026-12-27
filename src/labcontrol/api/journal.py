@@ -35,9 +35,13 @@ class Entry:
         handle.flush()
         if columns is not None:
             with open(handle.name, "rb") as f:
-                self.header = read_header(f)[0]
-            self.columns = columns
-        self.committed_bytes = handle.tell()
+                header = read_header(f)[0]
+        size = handle.tell()
+        with self.metadata_lock:
+            if columns is not None:
+                self.header = header
+                self.columns = columns
+            self.committed_bytes = size
 
     def append(self, handle, row=None):
         handle.flush()
@@ -87,7 +91,7 @@ class RunFileJournal:
         self.active = None
         for path in self.current_paths:
             entry = self.entries[path]
-            with entry.truncation_lock:
+            with entry.truncation_lock, entry.metadata_lock:
                 entry.tail.clear()
                 entry.header = []
                 entry.columns = []

@@ -124,7 +124,6 @@ class DatRunLogger:
         module_settings_directory = directory / "module_settings"
         module_settings_directory.mkdir()
         raw_data_directory = directory / "rawdata"
-        sequence_snapshot.write_text(sequence_text, encoding="utf-8", newline="\n")
         shutil.copy2(self.config.source_path, config_snapshot / "general.toml")
         source_configs = self.config.source_path.parent
         for filename in ("visa.resources.toml", "module_instances.toml"):
@@ -184,12 +183,26 @@ class DatRunLogger:
         self._started_monotonic = time.monotonic()
         self._last_instrument_status_monotonic = None
         if self.journal:
-            self.journal.active = directory
-        self._open_event_file(event_file)
-        self._open_instrument_status_file(instrument_status_file)
+            events = self.journal.entry(event_file)
+            with events.truncation_lock:
+                self._open_event_file(event_file)
+                events.reset()
+                events.opened(self._event_handle)
+            status = self.journal.entry(instrument_status_file)
+            with status.truncation_lock:
+                self._open_instrument_status_file(instrument_status_file)
+                status.reset()
+                status.opened(self._instrument_status_handle, self._instrument_status_columns())
+        else:
+            self._open_event_file(event_file)
+            self._open_instrument_status_file(instrument_status_file)
         for notice in self._pending_events:
             self._write_event(notice)
         self._pending_events.clear()
+        # Runs.listing and Runs.directory use sequence.seq as the visibility marker.
+        sequence_snapshot.write_text(sequence_text, encoding="utf-8", newline="\n")
+        if self.journal:
+            self.journal.active = directory
         return self.paths
 
     def set_datafile(
@@ -613,10 +626,6 @@ class DatRunLogger:
             self._instrument_status_columns()
         )
         self._instrument_status_handle.flush()
-        if self.journal:
-            entry = self.journal.entry(path)
-            entry.reset()
-            entry.opened(self._instrument_status_handle, self._instrument_status_columns())
 
     def _instrument_status_columns(self) -> list[str]:
         """按配置顺序构造稳定且可直接导入表格软件的状态列。"""
@@ -1152,10 +1161,6 @@ class DatRunLogger:
             "Timestamp(s)", "ISO8601", "Severity", "Source", "Code", "State", "Count", "Context", "Message"
         ])
         self._event_handle.flush()
-        if self.journal:
-            entry = self.journal.entry(path)
-            entry.reset()
-            entry.opened(self._event_handle)
 
     def on_event(self, notice: EventNotice) -> None:
         """接收事件；运行目录建立前先排队，之后立即落盘。"""

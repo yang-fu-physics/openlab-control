@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from http.client import HTTPConnection
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -26,6 +26,8 @@ from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
 from labcontrol.api.planning import ApiError, plan_modules
 from labcontrol.api.service import ControlApiService
+from labcontrol.api.server import OpenLabLocalAPI
+from labcontrol.api.journal import Entry
 
 TOKEN = "T" * 48
 HALL = {
@@ -387,6 +389,139 @@ class LocalApiTests(unittest.TestCase):
         self.assertNotIn("test fault", events)
         self.assertTrue(any(e.code == "FAULT" for e in runtime.events.recent_events(100)))
 
+    def test_invalid_saved_settings_identifies_module(self):
+        cfg = self.runtime.config
+        path = (
+            cfg.resolve_project_path(cfg.modules.data_directory)
+            / "tutorial_resistance"
+            / "settings.toml"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            self.addCleanup(path.write_bytes, path.read_bytes())
+        else:
+            self.addCleanup(path.unlink)
+        path.write_text("invalid = [")
+        error = self.request("capabilities", status=500)["error"]
+        self.assertEqual(error["code"], "INVALID_SAVED_SETTINGS")
+        self.assertEqual(error["details"]["module_id"], "tutorial_resistance")
+
+    def test_ttl_and_datafile_extension(self):
+        for ttl in (0, -1, "1", True, 1.5, None):
+            self.request("jobs", {**HALL, "ttl_seconds": ttl}, 422)
+        job = {"action": "preflight", "ttl_seconds": 60}
+        for suffix, status in [("txt", 422), ("DAT", 200)]:
+            self.request(
+                "jobs",
+                {**job, "sequence_text": f"T Set Datafile create test.{suffix}\nT End Sequence\n"},
+                status,
+            )
+
+    def test_stage_storage_failure_is_unknown_on_retry_and_lookup(self):
+        job = {"action": "stage", "sequence_text": "T End Sequence\n", "idempotency_key": "storage"}
+        with patch("labcontrol.api.preflight.Preflight.stage", side_effect=OSError("disk full")):
+            failure = self.request("jobs", job, 500)["error"]
+        self.assertEqual(failure["code"], "STORAGE_ERROR")
+        retry = self.request("jobs", job, 409)["error"]
+        self.assertEqual(retry["code"], "STAGE_RESULT_UNKNOWN")
+        job_id = retry["details"]["job_id"]
+        self.assertEqual(self.request("jobs/" + job_id)["state"], "result_unknown")
+        audit = self.request("audit")["records"]
+        self.assertEqual(next(r["state"] for r in audit if r["job_id"] == job_id), "result_unknown")
+
+    def test_stage_size_failure_does_not_reserve_key(self):
+        job = {**HALL, "action": "stage", "idempotency_key": "size"}
+        with patch("labcontrol.api.preflight.MAX_SEQUENCE_MODULE_SETTINGS_BYTES", 16):
+            error = self.request("jobs", job, 422)["error"]
+        self.assertEqual(error["code"], "INVALID_MODULE_SETTINGS_PERSISTENCE")
+        self.assertEqual(self.request("jobs", job)["state"], "staged")
+
+    def test_stop_after_plan_before_run(self):
+        runtime = self.runtime
+        prepare = runtime.engine.prepare_plan
+
+        async def stop_on_return(document):
+            plan = await prepare(document)
+            runtime._stop_sequence()
+            return plan
+
+        with (
+            patch.object(runtime.engine, "prepare_plan", side_effect=stop_on_return),
+            patch.object(runtime.engine, "run_plan") as run,
+        ):
+            state = runtime.run_sequence(SequenceDocument()).result(3)
+            self.assertEqual(state, RunState.STOPPED)
+            run.assert_not_awaited()
+        self.assertEqual(self.request("status")["phase"], "idle")
+        self.assertIsNone(runtime.instruments._control_owner)
+
+    def test_stop_on_transition_from_apply_to_starting(self):
+        runtime = self.runtime
+        set_phase = runtime._set_phase
+
+        def stop_on_start(phase):
+            set_phase(phase)
+            if phase.value == "starting":
+                runtime.stop_sequence()
+
+        with (
+            patch.object(runtime, "_set_phase", side_effect=stop_on_start),
+            patch.object(runtime.modules, "apply_settings") as apply,
+            patch.object(runtime.engine, "run_plan") as run,
+        ):
+            result = runtime.run_sequence(
+                SequenceDocument(), {"a": {}}, apply_modules=("a",)
+            ).result(3)
+            self.assertEqual(result, RunState.STOPPED)
+            apply.assert_awaited_once()
+            run.assert_not_awaited()
+
+    def test_new_run_hidden_until_headers_are_ready(self):
+        logger = self.runtime.logger
+        entered, release = Future(), Future()
+        opened = Entry.opened
+        locks = []
+
+        def paused(entry, handle, columns=None):
+            locks.append(entry.truncation_lock.locked())
+            if columns is not None:
+                entered.set_result(Path(handle.name).parent.name)
+                release.result(5)
+            opened(entry, handle, columns)
+
+        async def start():
+            return logger.open_run("new_headers.seq", "T End Sequence")
+
+        async def close():
+            logger.close()
+
+        with patch.object(Entry, "opened", paused):
+            future = self.runtime._submit(start())
+            try:
+                key = entered.result(3)
+                self.assertIsNone(logger.journal.active)
+                self.request("runs/" + key, status=404)
+                self.assertNotIn(key, [r["run_id"] for r in self.request("runs")["runs"]])
+            finally:
+                release.set_result(None)
+                paths = future.result(3)
+                self.addCleanup(lambda: self.runtime._submit(close()).result(3))
+        self.assertEqual(locks, [True, True])
+        self.assertEqual(logger.journal.active, paths.directory)
+        files = self.request("runs/" + key)["files"]
+        self.assertEqual(len(files), 2)
+        self.assertTrue(all(f["generation"] == 1 and f["committed_bytes"] > 0 for f in files))
+        summary = self.request(
+            "runs/" + key + "/data/summary?file=" + paths.instrument_status_file.name
+        )
+        self.assertTrue(summary["columns"])
+
+    def test_runtime_unavailable(self):
+        with patch.object(self.runtime, "_submit", side_effect=RuntimeError("loop closed")):
+            for route in ("capabilities", "status"):
+                error = self.request(route, status=503)["error"]
+                self.assertEqual(error["code"], "RUNTIME_UNAVAILABLE")
+
     def test_concurrent_stage_and_reopen(self):
         inbox = self.root / "sequences" / "inbox"
         job = {"action": "stage", "name": "retry", "sequence_text": "T Measure\nT End Sequence\n"}
@@ -517,6 +652,31 @@ class LocalApiTests(unittest.TestCase):
 
 
 class ApiPolicyTests(unittest.TestCase):
+    def test_overload_disconnect_still_closes_socket(self):
+        from threading import Lock
+
+        api = Mock(lock=Lock(), clients=set(range(16)))
+        client = Mock()
+
+        def disconnect(data):
+            self.assertFalse(api.lock.locked())
+            raise ConnectionResetError("peer closed")
+
+        client.sendall.side_effect = disconnect
+        OpenLabLocalAPI.process_request(api, client, None)
+        api.shutdown_request.assert_called_once_with(client)
+        api.pool.submit.assert_not_called()
+
+    def test_session_deleted_before_waiting_for_shutdown(self):
+        from threading import Lock
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "session"
+            path.write_text("test")
+            api = Mock(lock=Lock(), clients=set(), session_file=path)
+            api.shutdown.side_effect = lambda: self.assertFalse(path.exists())
+            OpenLabLocalAPI.close(api)
+
     def test_defaults_and_invalid_config(self):
         with tempfile.TemporaryDirectory() as root:
             config = write_simulated_configuration(Path(root))
@@ -575,9 +735,12 @@ class ApiPolicyTests(unittest.TestCase):
         win = ModuleWindow(ModuleDescriptor(mid, "Tutorial", "0.1.1", ROOT / "modules" / mid), None)
         self.addCleanup(win.deleteLater)
         win.load_settings({**HALL["modules"][mid], "delay_seconds": 0.0004}, mark_unapplied=True)
+        app.processEvents()
         warning = win.findChild(QMessageBox)
         self.assertTrue(warning.isVisible())
         warning.accept()
+        # Finish modal focus changes before another window is created on this QApplication.
+        app.processEvents()
         self.assertTrue(win.has_unapplied_edits())
 
     def test_migrations(self):

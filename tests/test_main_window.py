@@ -38,6 +38,8 @@ from labcontrol.models import (  # noqa: E402
     LabEvent,
     RunProgress,
     RunState,
+    RuntimeMessage,
+    RuntimePhase,
     Severity,
     StabilityState,
 )
@@ -299,6 +301,26 @@ class MainWindowLayoutTests(unittest.TestCase):
                 self.assertIsNone(store.last_sequence())
             finally:
                 second.close()
+
+    def test_runtime_phase_locks_live_controls_without_gui_submission(self):
+        window = MainWindow(self.config)
+        try:
+            with patch.object(window.runtime, "drain_messages") as drain:
+                for phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING, RuntimePhase.STOPPING):
+                    drain.return_value = [RuntimeMessage("runtime_phase", phase)]
+                    window._drain_runtime_messages()
+                    self.assertFalse(window.modules_action.isEnabled())
+                    self.assertFalse(window.run_button.isEnabled())
+                    self.assertFalse(window.pause_button.isEnabled())
+                    self.assertEqual(window.stop_button.isEnabled(), phase is not RuntimePhase.STOPPING)
+                    self.assertTrue(window.command_tree.isEnabled())
+                drain.return_value = [RuntimeMessage("runtime_phase", RuntimePhase.IDLE)]
+                window._drain_runtime_messages()
+                self.assertTrue(window.modules_action.isEnabled())
+                self.assertFalse(window.stop_button.isEnabled())
+        finally:
+            window.current_run_state = RunState.IDLE
+            window.close()
 
     def test_running_sequence_keeps_editor_enabled_and_live_controls_locked(self):
         window = MainWindow(self.config)

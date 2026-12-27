@@ -372,6 +372,16 @@ def save_sequence_module_settings(
 ) -> Path:
     """原子保存当前 SEQ 关联的模块设置，但不触发 Enable 或 Apply。"""
 
+    destination = sequence_module_settings_path(sequence_path)
+    save_settings(destination, sequence_settings_payload(module_settings, module_versions))
+    return destination
+
+
+def sequence_settings_payload(
+    module_settings: Mapping[str, Mapping[str, Any]],
+    module_versions: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Validate the sidecar contents before either GUI save or API publication."""
     versions = dict(module_versions or {})
     modules: dict[str, dict[str, Any]] = {}
     if len(module_settings) > MAX_SEQUENCE_MODULES:
@@ -411,14 +421,4 @@ def save_sequence_module_settings(
             "settings": copied,
         }
 
-    destination = sequence_module_settings_path(sequence_path)
-    save_settings(
-        destination,
-        {
-            "format_version": (
-                SEQUENCE_MODULE_SETTINGS_FORMAT
-            ),
-            "modules": modules,
-        },
-    )
-    return destination
+    return {"format_version": SEQUENCE_MODULE_SETTINGS_FORMAT, "modules": modules}

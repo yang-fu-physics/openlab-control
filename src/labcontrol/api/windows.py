@@ -8,11 +8,6 @@ from pathlib import Path
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
 adv = c.WinDLL("advapi32", use_last_error=True)
-kernel.CreateFileW.restype = w.HANDLE
-kernel.LocalFree.argtypes = [w.HLOCAL]
-kernel.CloseHandle.argtypes = [w.HANDLE]
-kernel.GetFinalPathNameByHandleW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD]
-
 READ_CONTROL = 0x20000
 OPEN_REPARSE_POINT = 0x00200000
 BACKUP_SEMANTICS = 0x02000000
@@ -32,6 +27,67 @@ class FileInfo(c.Structure):
         ("links", w.DWORD),
         ("index", w.DWORD * 2),
     ]
+
+
+kernel.CreateFileW.argtypes = [
+    w.LPCWSTR,
+    w.DWORD,
+    w.DWORD,
+    c.POINTER(Attributes),
+    w.DWORD,
+    w.DWORD,
+    w.HANDLE,
+]
+kernel.CreateFileW.restype = w.HANDLE
+kernel.CreateDirectoryW.argtypes = [w.LPCWSTR, c.POINTER(Attributes)]
+kernel.CreateDirectoryW.restype = w.BOOL
+kernel.GetFileInformationByHandle.argtypes = [w.HANDLE, c.POINTER(FileInfo)]
+kernel.GetFileInformationByHandle.restype = w.BOOL
+kernel.GetFinalPathNameByHandleW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD]
+kernel.GetFinalPathNameByHandleW.restype = w.DWORD
+kernel.GetFileType.argtypes = [w.HANDLE]
+kernel.GetFileType.restype = w.DWORD
+kernel.WriteFile.argtypes = [w.HANDLE, w.LPCVOID, w.DWORD, w.LPDWORD, w.LPVOID]
+kernel.WriteFile.restype = w.BOOL
+kernel.FlushFileBuffers.argtypes = [w.HANDLE]
+kernel.FlushFileBuffers.restype = w.BOOL
+kernel.CloseHandle.argtypes = [w.HANDLE]
+kernel.CloseHandle.restype = w.BOOL
+kernel.LocalFree.argtypes = [w.HLOCAL]
+kernel.LocalFree.restype = w.HLOCAL
+
+adv.GetSecurityInfo.argtypes = [
+    w.HANDLE,
+    c.c_int,
+    w.DWORD,
+    c.POINTER(w.LPVOID),
+    c.POINTER(w.LPVOID),
+    c.POINTER(w.LPVOID),
+    c.POINTER(w.LPVOID),
+    c.POINTER(w.LPVOID),
+]
+adv.GetSecurityInfo.restype = w.DWORD
+adv.GetSecurityDescriptorControl.argtypes = [w.LPVOID, w.LPWORD, w.LPDWORD]
+adv.GetSecurityDescriptorControl.restype = w.BOOL
+adv.EqualSid.argtypes = [w.LPVOID, w.LPVOID]
+adv.EqualSid.restype = w.BOOL
+adv.GetAce.argtypes = [w.LPVOID, w.DWORD, c.POINTER(w.LPVOID)]
+adv.GetAce.restype = w.BOOL
+adv.IsWellKnownSid.argtypes = [w.LPVOID, c.c_int]
+adv.IsWellKnownSid.restype = w.BOOL
+adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, w.PHANDLE]
+adv.OpenProcessToken.restype = w.BOOL
+adv.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPDWORD]
+adv.GetTokenInformation.restype = w.BOOL
+adv.ConvertSidToStringSidW.argtypes = [w.LPVOID, c.POINTER(w.LPWSTR)]
+adv.ConvertSidToStringSidW.restype = w.BOOL
+adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+    w.LPCWSTR,
+    w.DWORD,
+    c.POINTER(w.LPVOID),
+    w.LPDWORD,
+]
+adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = w.BOOL
 
 
 def require(result):

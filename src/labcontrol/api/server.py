@@ -45,12 +45,18 @@ class OpenLabLocalAPI(HTTPServer):
 
     def process_request(self, request, address):
         with self.lock:
-            if len(self.clients) >= 16:
+            overloaded = len(self.clients) >= 16
+            if not overloaded:
+                self.clients.add(request)
+        if overloaded:
+            try:
                 request.settimeout(0.05)
                 request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            except OSError as exc:
+                logging.debug("Client disconnected during overload response: %s", exc)
+            finally:
                 self.shutdown_request(request)
-                return
-            self.clients.add(request)
+            return
         request.settimeout(15)
         self.pool.submit(self.handle_client, request, address).add_done_callback(
             lambda future: future.result()
@@ -69,14 +75,17 @@ class OpenLabLocalAPI(HTTPServer):
             self.shutdown_request(request)
 
     def close(self):
-        self.shutdown()
-        self.server_close()
-        with self.lock:
-            for request in self.clients:
+        try:
+            if self.session_file:
+                self.session_file.unlink(missing_ok=True)
+        finally:
+            self.shutdown()
+            self.server_close()
+            with self.lock:
+                clients = tuple(self.clients)
+            for request in clients:
                 self.shutdown_request(request)
-        self.pool.shutdown(wait=False)
-        if self.session_file:
-            self.session_file.unlink(missing_ok=True)
+            self.pool.shutdown(wait=False)
 
 
 def number(query, key, default, maximum, minimum=1):
@@ -172,7 +181,7 @@ class Handler(BaseHTTPRequestHandler):
             case ["capabilities"]:
                 return service.capabilities()[0]
             case ["status"]:
-                return runtime._submit(service.snapshot(True)).result(timeout=3)
+                return service.runtime_snapshot(True)
             case ["events"]:
                 limit = number(query, "limit", 100, 500)
                 active = query.get("active_only", "true")

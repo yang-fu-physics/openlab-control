@@ -18,7 +18,7 @@ description: 在 OpenLab Control 本机 API 上查询仪表与模块能力、预
 ```
 
 - 未提供 `modules` 时保持当前模块集合。指定时按模块 ID 传入完整设置对象，建议同时给出 `module_versions`。只有明确要求停用未指定模块时才设置 `sync_disable_unspecified`。
-- 主 SEQ 的 Call Sequence 从项目根目录解析，子调用从调用方目录解析。只使用白名单内相对路径。数据文件放在新运行目录内。
+- 主 SEQ 的 Call Sequence 从项目根目录解析，子调用从调用方目录解析。只使用白名单内相对路径。数据文件放在新运行目录内，使用 `.dat` 扩展名。
 - 报告 `ordered_execution_plan`、`deferred_checks`、`scan_points` 和 `approval_fingerprint`。说明有待启用后检查的命令。request_only 只说明请求已提交，不能推断实际设置。
 - 用户要求保存时，沿用请求内容把 action 改为 `stage`。比较两次指纹，变化时说明配置、模块或文件已变，重新审阅。交付 `sequence_path` 供本机 GUI 打开。运行由操作员决定。
 - 每次独立保存使用新的 UUID 作为 `idempotency_key`。网络超时重试时保留原键及请求内容。若返回 `STAGE_RESULT_UNKNOWN`，按 `job_id` 查询并核对草稿目录。遇到键冲突或结果未知时停止自动重试，不要换键重发。

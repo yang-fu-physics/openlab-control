@@ -2801,11 +2801,19 @@ class MainWindow(QMainWindow):
                 self._handle_event(message.payload)
             elif message.kind == "runtime_phase":
                 phase = message.payload
+                idle = phase is RuntimePhase.IDLE
+                self._set_runtime_editable(idle)
+                if idle:
+                    if self.current_run_state not in self.TERMINAL_STATES:
+                        self.current_run_state = RunState.IDLE
+                else:
+                    if self.current_run_state in self.TERMINAL_STATES:
+                        self.current_run_state = RunState.RUNNING
+                    self.run_button.setEnabled(False)
                 if phase is RuntimePhase.PREPARING:
                     self._set_run_status_badge("Applying Module Settings", "applying")
-                if phase is not RuntimePhase.IDLE:
-                    self.pause_button.setEnabled(phase in (RuntimePhase.RUNNING, RuntimePhase.PAUSED))
-                    self.stop_button.setEnabled(phase is not RuntimePhase.STOPPING)
+                self.pause_button.setEnabled(phase in (RuntimePhase.RUNNING, RuntimePhase.PAUSED))
+                self.stop_button.setEnabled(not idle and phase is not RuntimePhase.STOPPING)
             elif message.kind == "progress":
                 self._handle_progress(message.payload)
             elif message.kind == "system_log_state":

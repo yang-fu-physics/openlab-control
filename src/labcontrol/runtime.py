@@ -218,7 +218,7 @@ class RuntimeService:
         self.messages.put(RuntimeMessage("event", notice))
 
     def _watch_preparation(self, notice: EventNotice) -> None:
-        if self.phase is RuntimePhase.PREPARING and notice.event.severity is Severity.ERROR:
+        if self.phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING) and notice.event.severity is Severity.ERROR:
             self._preparation_error = notice.event.message or notice.event.code
 
     def _set_phase(self, phase: RuntimePhase) -> None:
@@ -470,16 +470,21 @@ class RuntimeService:
             plan = await self.engine.prepare_plan(document)
             if plan is None:
                 return self.engine.state
-            if apply_modules:
-                for module_id in apply_modules:
-                    await self._finish_write(
-                        self._apply_for_run, module_id, module_settings[module_id]
-                    )
-                    if self.phase is RuntimePhase.STOPPING:
-                        self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
-                        return RunState.STOPPED
+            for module_id in apply_modules:
+                if self.phase is RuntimePhase.STOPPING:
+                    break
+                await self._finish_write(
+                    self._apply_for_run, module_id, module_settings[module_id]
+                )
+            if self.phase is RuntimePhase.PREPARING:
+                self._set_phase(RuntimePhase.STARTING)
+            # Drain queued Stop requests before handing the lease to the engine.
+            await asyncio.sleep(0)
+            if self.phase is RuntimePhase.STOPPING:
+                self._on_progress(RunProgress(RunState.STOPPED, message="Preparation stopped"))
+                return RunState.STOPPED
+            if apply_modules or self._preparation_error:
                 self._check_preparation()
-            self._set_phase(RuntimePhase.STARTING)
             return await self.engine.run_plan(plan, module_settings)
         finally:
             self._sequence_task = None
@@ -500,7 +505,7 @@ class RuntimeService:
             self._loop.call_soon_threadsafe(self._stop_sequence)
 
     def _stop_sequence(self) -> None:
-        if self.phase is RuntimePhase.PREPARING:
+        if self.phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING):
             self._set_phase(RuntimePhase.STOPPING)
         self.engine.request_stop(False, "Stopped by user")
 
@@ -803,7 +808,7 @@ class RuntimeService:
         """
 
         self._closing = True
-        if self.phase is RuntimePhase.PREPARING:
+        if self.phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING):
             self._set_phase(RuntimePhase.STOPPING)
         now = time.monotonic()
         total_budget = (

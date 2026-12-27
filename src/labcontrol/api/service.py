@@ -106,9 +106,18 @@ class ControlApiService:
             active_alarm_count=len(runtime.events.active_events()),
         )
 
+    def runtime_snapshot(self, status):
+        snapshot = self.snapshot(status)
+        try:
+            future = self.runtime._submit(snapshot)
+        except RuntimeError as exc:
+            snapshot.close()
+            raise ApiError("RUNTIME_UNAVAILABLE", "Runtime is not available", 503) from exc
+        return future.result(timeout=3)
+
     def capabilities(self):
         cfg = self.config
-        modules, specs = self.runtime._submit(self.snapshot(False)).result(timeout=3)
+        modules, specs = self.runtime_snapshot(False)
         panels = []
         for p in cfg.panels:
             data = asdict(p)
@@ -142,7 +151,15 @@ class ControlApiService:
             path = cfg.resolve_project_path(cfg.modules.data_directory) / m["id"] / "settings.toml"
             if path.exists():
                 with open_read(path.parent.parent, path) as handle:
-                    m["saved_settings"] = tomllib.load(handle)
+                    try:
+                        m["saved_settings"] = tomllib.load(handle)
+                    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+                        raise ApiError(
+                            "INVALID_SAVED_SETTINGS",
+                            f"Invalid settings.toml for {m['id']}",
+                            500,
+                            {"module_id": m["id"]},
+                        ) from exc
             else:
                 m["saved_settings"] = {}
         return {**static, "static_config_sha256": sha, "modules": modules}, specs
@@ -179,6 +196,7 @@ class ControlApiService:
         action = job.get("action")
         job_id = uuid4().hex
         keyed = action == "stage" and "idempotency_key" in job
+        reserved = False
         try:
             if action not in ("preflight", "stage"):
                 raise ApiError("WRITE_FORBIDDEN", "Only preflight and stage are enabled", 403)
@@ -204,13 +222,19 @@ class ControlApiService:
                     previous = self._stage_request(key_hash, request_hash, job_id)
                     if previous is not None:
                         return previous
+                    reserved = True
                 if action == "stage":
                     plan.stage(job, result)
                 self.record(job_id, action, result)
             return result
-        except (ApiError, ValueError, TypeError, OSError, RecursionError, OverflowError) as exc:
+        except OSError:
+            state = "result_unknown" if reserved else "failed"
+            self.record(job_id, action, dict(state=state, code="STORAGE_ERROR"))
+            raise
+        except (ApiError, ValueError, TypeError, RecursionError, OverflowError) as exc:
             error = exc if isinstance(exc, ApiError) else ApiError("INVALID_JOB", str(exc))
-            self.record(job_id, action, dict(state="failed", code=error.code))
+            state = "result_unknown" if reserved else "failed"
+            self.record(job_id, action, dict(state=state, code=error.code))
             if error is exc:
                 raise
             raise error from exc
@@ -241,11 +265,9 @@ class ControlApiService:
 
     def job(self, key):
         with closing(sqlite3.connect(self.db)) as db:
-            row = db.execute(
-                "SELECT result FROM audit WHERE job_id=? UNION ALL "
-                "SELECT result FROM stage_keys WHERE job_id=?",
-                (key, key),
-            ).fetchone()
+            row = db.execute("SELECT result FROM stage_keys WHERE job_id=?", (key,)).fetchone()
+            if not row:
+                row = db.execute("SELECT result FROM audit WHERE job_id=?", (key,)).fetchone()
             if not row:
                 raise ApiError("JOB_NOT_FOUND", key, 404)
             if row[0] is None:
