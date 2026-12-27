@@ -132,5 +132,5 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 - 可选的 `[api]` 字段包括 `sequence_directories`、`inbox_directory`、`state_directory`、`max_body_bytes` 和固定为 false 的 `allow_external_seq_paths`。默认目录依次为 sequences 与 examples、sequences/inbox、.openlab_api。请求上限 1 MiB，最多 16 个子文件、8 层调用、10 万扫描点、20 万步。预检在 HTTP 工作线程检查 5 秒预算，无法强制中断单次阻塞的文件操作。
 - 只在可信本机目录试用。Windows 对下载及子序列读取核对最终句柄，对会话凭据使用创建时私有 DACL。草稿和 SQLite 目录依赖本机文件系统权限，尚未完成所有并发路径替换攻击场景的验证。
-- Relay、远程审批和可选的轻量 MCP 适配器留待 Phase 2。不要直接复制 RFC 中包含这些选项的完整 TOML。关闭时设为 `mode = "off"` 后重启。
+- Phase 2 已支持 [Relay、独立远程审批和可选 MCP 适配器](RELAY_AND_MCP.md)。本机和 Relay 模式独立配置，关闭相应通道时设为 `mode = "off"` 后重启。
 - 配套 [OpenLab Skill](../skills/openlab-local/SKILL.md) 随源码提供，不会安装到用户全局目录。

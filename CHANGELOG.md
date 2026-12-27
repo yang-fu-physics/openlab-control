@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- 本机 API 新增 `auto_run`，支持无 GUI 运行 SEQ、写入模块和通过 `POST /control` 执行 `resume`。未应用的 GUI 编辑会阻止相关写入并返回 `409 GUI_UNAPPLIED_EDITS`。`[api]` 可配置 `job_ttl_seconds`（默认 300）和 `approval_ttl_seconds`（默认 900），范围均为 1 至 900 秒。Relay 和可选的轻量 MCP 适配器留待 Phase 2。
+- 新增独立的 [Relay 服务与可选 MCP 适配器](docs/RELAY_AND_MCP.md)，支持按站点授权、独立签名审批、脱敏文件同步和离线读取。两个工具只需 Python 标准库。
+
+- 本机 API 新增 `auto_run`，支持无 GUI 运行 SEQ、写入模块和通过 `POST /control` 执行 `resume`。未应用的 GUI 编辑会阻止相关写入并返回 `409 GUI_UNAPPLIED_EDITS`。`[api]` 可配置 `job_ttl_seconds`（默认 300）和 `approval_ttl_seconds`（默认 900），范围均为 1 至 900 秒。
 
 - 本机 API 的 `approval_required` 支持逐次审批模块启停和设置，运行前按计划应用模块并复核命令、扫描和软件限值。失败不回滚，作业记录已完成步骤和保存错误。可按运行实例直接暂停或停止，恢复仍需本机 GUI。
 
