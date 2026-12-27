@@ -10,6 +10,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -390,6 +391,7 @@ class SequenceEngineTests(unittest.TestCase):
                 },
             )
             try:
+                engine._plan = engine._build_plan(SequenceDocument([scan]), Event())
                 # Simulate readback loss after the readiness checkpoint.
                 with patch.object(manager, "snapshots", return_value=snapshots), self.assertRaises(InstrumentError) as raised:
                     await engine._scan_controlled(

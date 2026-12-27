@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 import sys
 from types import SimpleNamespace
 import unittest
@@ -14,7 +15,7 @@ from labcontrol.events import EventManager
 from labcontrol.instruments.base import InstrumentError
 from labcontrol.models import InstrumentActivity, InstrumentControlState, InstrumentKind, InstrumentSnapshot, RunState
 from labcontrol.sequence.engine import SequenceAbort, SequenceEngine
-from labcontrol.sequence.model import Command, CommandType
+from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from tests.configuration_fixtures import load_simulated_config
 
 
@@ -68,6 +69,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
         engine._wait_for_stability.side_effect = stable
         engine._execute_commands = AsyncMock(side_effect=group)
         engine._interruptible_sleep = AsyncMock(side_effect=advance)
+        engine._plan = engine._build_plan(SequenceDocument([command]), Event())
         await engine._scan_controlled(command, InstrumentKind.TEMPERATURE, ["scan"])
         self.assertEqual(writes, [(10.0, "Settle"), (20.0, "Sweep")])
         self.assertEqual(order, ["stable", ("measure", 1, 10.0), ("measure", 2, 20.0)])
@@ -93,6 +95,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
 
                 engine._interruptible_sleep = AsyncMock(side_effect=advance)
                 engine._execute_commands = AsyncMock(side_effect=group)
+                engine._plan = engine._build_plan(SequenceDocument([command]), Event())
                 await engine._scan_controlled(command, kind, ["scan"])
                 self.assertEqual(writes, [(start, "Settle"), (stop, "Sweep")])
                 self.assertEqual(
@@ -124,6 +127,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
 
         engine._measure = AsyncMock(side_effect=measure)
         engine._interruptible_sleep = AsyncMock(side_effect=advance)
+        engine._plan = engine._build_plan(SequenceDocument([command, after]), Event())
         await engine._execute_commands([command, after], [])
         self.assertEqual(samples, [10.0, 10.0, 11.0, 20.0])
         self.assertEqual(engine._completed_steps, 6)
@@ -135,6 +139,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
     async def test_single_point_only_sets_and_measures_initial_point(self):
         engine, manager, state, writes, command, panel = self.make_scan(steps=1)
         engine._execute_commands = AsyncMock()
+        engine._plan = engine._build_plan(SequenceDocument([command]), Event())
         await engine._scan_controlled(command, InstrumentKind.TEMPERATURE, [])
         self.assertEqual(writes, [(10.0, "Settle")])
         engine._execute_commands.assert_awaited_once()
@@ -158,6 +163,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
 
                 engine._interruptible_sleep = AsyncMock(side_effect=advance)
                 engine._execute_commands = AsyncMock(side_effect=group)
+                engine._plan = engine._build_plan(SequenceDocument([command]), Event())
                 await engine._scan_controlled(command, InstrumentKind.TEMPERATURE, [])
                 self.assertEqual(groups, [f"point {i}/{count}" for i in range(1, count + 1)])
                 self.assertEqual(len(writes), 2)
@@ -182,6 +188,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
 
                 engine._interruptible_sleep = AsyncMock(side_effect=advance)
                 engine._execute_commands = AsyncMock(side_effect=group)
+                engine._plan = engine._build_plan(SequenceDocument([command]), Event())
                 await engine._scan_controlled(command, InstrumentKind.TEMPERATURE, [])
                 self.assertEqual(writes, [(10.0, "Settle"), (20.0, "Sweep")])
                 self.assertEqual(
@@ -195,6 +202,7 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
         engine, manager, state, writes, command, panel = self.make_scan()
         command.params.update(point_mode="List", points="[10, 15, 12, 20]")
         with self.assertRaises(InstrumentError):
+            engine._plan = engine._build_plan(SequenceDocument([command]), Event())
             await engine._scan_controlled(command, InstrumentKind.TEMPERATURE, [])
         self.assertEqual(writes, [])
 
@@ -207,5 +215,6 @@ class ContinuousSweepTests(unittest.IsolatedAsyncioTestCase):
 
         engine._interruptible_sleep = AsyncMock(side_effect=stop)
         with self.assertRaises(SequenceAbort):
+            engine._plan = engine._build_plan(SequenceDocument([command]), Event())
             await engine._scan_controlled(command, InstrumentKind.TEMPERATURE, [])
         self.assertEqual(writes, [(10.0, "Settle"), (20.0, "Sweep")])

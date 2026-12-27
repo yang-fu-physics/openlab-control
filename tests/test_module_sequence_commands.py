@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
+from unittest.mock import AsyncMock, Mock, patch
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -384,6 +386,41 @@ class ModuleCommandEngineTests(unittest.TestCase):
         )
         self.assertIn("must use Module Command", service.sequence_command_issues(wrong_kind)[0])
 
+    def test_scan_validates_one_point_and_retains_other_list_parameters(self):
+        descriptor = ModuleDescriptor(id="test_meter", name="Test", version="1.0.0", path=ROOT)
+        service = MeasurementModuleService(
+            (descriptor,), EventManager(), Mock(config=load_simulated_config())
+        )
+        record = service.records["test_meter"]
+        record.enabled = True
+        service._sequence_active = True
+        service._sequence_modules = ("test_meter",)
+        channels = {"name": "channels", "type": "list", "default": [1, 3]}
+        for omit in (True, False):
+            declaration = dict(
+                DECLARATIONS[1], omit_scan_points_on_execute=omit,
+                fields=[*DECLARATIONS[1]["fields"], channels],
+            )
+            spec, = normalize_module_commands("test_meter", [declaration])
+            record.sequence_commands = (spec,)
+            scan = spec.create()
+            scan.params["points"] = list(range(100000 if omit else 1000))
+            self.assertEqual(service.sequence_command_issues(scan), ())
+            with (
+                patch.object(service, "_request", new=AsyncMock(return_value={})) as send,
+                patch("labcontrol.measurement.service.validate_module_command_parameters",
+                      wraps=validate_module_command_parameters) as validate,
+            ):
+                asyncio.run(service.execute_sequence_command(scan, {**scan.params, "current": 3}))
+                self.assertEqual(validate.call_args.args[1]["points"], [3])
+                sent = send.await_args.args[2]["parameters"]
+                self.assertEqual(sent["current"], 3)
+                self.assertEqual(sent["channels"], [1, 3])
+                if omit:
+                    self.assertNotIn("points", sent)
+                else:
+                    self.assertEqual(sent["points"], scan.params["points"])
+
     def test_module_scan_sets_each_point_before_running_children(self) -> None:
         scan_spec, marker_spec = normalize_module_commands(
             "test_meter",
@@ -400,6 +437,9 @@ class ModuleCommandEngineTests(unittest.TestCase):
         class Modules:
             def __init__(self) -> None:
                 self.calls: list[tuple[str, dict[str, object]]] = []
+
+            def sequence_command_issues(self, command):
+                return ()
 
             def sequence_command_spec(self, module_id, command_id):
                 if module_id != "test_meter":
@@ -434,6 +474,7 @@ class ModuleCommandEngineTests(unittest.TestCase):
             engine.state = RunState.RUNNING
             scan = scan_spec.create()
             scan.children.append(marker_spec.create())
+            engine._plan = engine._build_plan(SequenceDocument([scan]), Event())
             await engine._scan_module(scan, ["scan"])
             return modules.calls
 

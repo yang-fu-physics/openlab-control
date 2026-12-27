@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import sys
@@ -37,6 +38,8 @@ from labcontrol.models import (  # noqa: E402
     LabEvent,
     RunProgress,
     RunState,
+    RuntimeMessage,
+    RuntimePhase,
     Severity,
     StabilityState,
 )
@@ -299,6 +302,26 @@ class MainWindowLayoutTests(unittest.TestCase):
             finally:
                 second.close()
 
+    def test_runtime_phase_locks_live_controls_without_gui_submission(self):
+        window = MainWindow(self.config)
+        try:
+            with patch.object(window.runtime, "drain_messages") as drain:
+                for phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING, RuntimePhase.STOPPING):
+                    drain.return_value = [RuntimeMessage("runtime_phase", phase)]
+                    window._drain_runtime_messages()
+                    self.assertFalse(window.modules_action.isEnabled())
+                    self.assertFalse(window.run_button.isEnabled())
+                    self.assertFalse(window.pause_button.isEnabled())
+                    self.assertEqual(window.stop_button.isEnabled(), phase is not RuntimePhase.STOPPING)
+                    self.assertTrue(window.command_tree.isEnabled())
+                drain.return_value = [RuntimeMessage("runtime_phase", RuntimePhase.IDLE)]
+                window._drain_runtime_messages()
+                self.assertTrue(window.modules_action.isEnabled())
+                self.assertFalse(window.stop_button.isEnabled())
+        finally:
+            window.current_run_state = RunState.IDLE
+            window.close()
+
     def test_running_sequence_keeps_editor_enabled_and_live_controls_locked(self):
         window = MainWindow(self.config)
         try:
@@ -401,19 +424,32 @@ class MainWindowLayoutTests(unittest.TestCase):
         try:
             original = SequenceDocument([Command(CommandType.REMARK, {"text": "validated"})])
             window._set_document(original)
-            future = Future()
-            window._pending_run = (deepcopy(original), {"demo": {"v": 1}}, [future])
-            window.document.commands[0].update_params({"text": "edited while applying"})
-            future.set_result(None)
-            started = []
-            with patch.object(
-                window.runtime,
-                "run_sequence",
-                side_effect=lambda doc, settings: started.append((doc, settings)),
+            started, release = Future(), Future()
+            captured = []
+
+            async def apply(module_id, settings):
+                captured.append((module_id, settings))
+                started.set_result(None)
+                await asyncio.wait_for(asyncio.wrap_future(release), 3)
+
+            async def run_plan(plan, settings):
+                captured.append(plan.commands[0].params["text"])
+                self.assertIn("validated", plan.sequence_text)
+                self.assertNotIn("edited while applying", plan.sequence_text)
+                return RunState.COMPLETED
+
+            with (
+                patch.object(window.runtime.modules, "apply_settings", side_effect=apply),
+                patch.object(window.runtime.engine, "run_plan", side_effect=run_plan),
             ):
-                window._check_pending_run()
-            self.assertEqual(len(started), 1)
-            self.assertEqual(started[0][0].commands[0].params["text"], "validated")
+                window._start_sequence({"demo": {"v": 1}}, apply_modules=("demo",))
+                started.result(timeout=3)
+                window.document.commands[0].update_params({"text": "edited while applying"})
+                release.set_result(None)
+                self.assertEqual(window._pending_run.result(timeout=3), RunState.COMPLETED)
+            self.assertEqual(captured, [("demo", {"v": 1}), "validated"])
+            window._check_pending_run()
+            self.assertIsNone(window._pending_run)
         finally:
             window.current_run_state = RunState.IDLE
             window.close()

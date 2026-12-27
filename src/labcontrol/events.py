@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from copy import copy
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ class EventManager:
         self._listeners: list[EventListener] = []
         self._occurrence_listeners: list[EventListener] = []
         self._lock = RLock()
+        self._recent: deque[LabEvent] = deque(maxlen=500)
         self.popup_warnings = popup_warnings
         self.popup_errors = popup_errors
 
@@ -34,6 +36,10 @@ class EventManager:
         """构造稳定去重键；context 用于区分不同仪表、通道或远端目标。"""
 
         return f"{source.strip()}|{code.strip()}|{context.strip()}"
+
+    def recent_events(self, limit: int) -> list[LabEvent]:
+        with self._lock:
+            return list(reversed(self._recent))[:limit]
 
     def subscribe(self, listener: EventListener) -> None:
         """订阅首次出现、升级和解除等需要展示或记录的状态变化。"""
@@ -80,6 +86,7 @@ class EventManager:
                 active=False,
             )
             with self._lock:
+                self._recent.append(copy(event))
                 listeners = tuple(self._listeners)
                 occurrence_listeners = tuple(self._occurrence_listeners)
             notice = EventNotice(copy(event), show_popup=False)
@@ -118,6 +125,7 @@ class EventManager:
                 listeners = tuple(self._listeners)
                 occurrence_listeners = tuple(self._occurrence_listeners)
                 severity_upgraded = False
+            self._recent.append(copy(event))
 
         show_popup = (
             event.severity is Severity.ERROR and self.popup_errors
@@ -142,6 +150,7 @@ class EventManager:
                 return None
             event.active = False
             event.resolved_at = datetime.now(timezone.utc)
+            self._recent.append(copy(event))
             listeners = tuple(self._listeners)
         notice = EventNotice(copy(event), show_popup=False, is_resolution=True)
         for listener in listeners:

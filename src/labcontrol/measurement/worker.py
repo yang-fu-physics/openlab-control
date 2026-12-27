@@ -292,6 +292,7 @@ def module_worker_main(
         # ready 之前不会把模块标记为 Enabled。
         send({
             "type": "ready",
+            "configurable": callable(getattr(backend, "configure", None)),
             "columns": [
                 {"name": column.name, "unit": column.unit}
                 for column in columns
@@ -797,6 +798,7 @@ class ModuleWorkerClient:
                 "MODULE_WORKER_START_FAILED",
                 self.descriptor.id,
             ) from exc
+        self.configurable = hello["configurable"]
         self.sequence_commands = sequence_commands
         self.display_columns = tuple(display_columns)
         return tuple(columns)
