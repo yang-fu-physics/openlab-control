@@ -30,6 +30,8 @@ class OpenLabLocalAPI(HTTPServer):
             self.service = ControlApiService(runtime)
             self.token, self.session_file = credentials(runtime.config, self.server_port)
         except (OSError, ValueError, sqlite3.Error):
+            if hasattr(self, "service") and self.service.approvals is not None:
+                self.service.approvals.owner.close()
             self.server_close()
             raise
         self.authority = (
@@ -176,7 +178,11 @@ class Handler(BaseHTTPRequestHandler):
                 if len(keys) != 1 or job.get("idempotency_key", keys[0]) != keys[0]:
                     raise ApiError("INVALID_IDEMPOTENCY_KEY", "Conflicting idempotency keys", 400)
                 job["idempotency_key"] = keys[0]
-            return service.submit(job)
+            result = service.submit(job)
+            if result["state"] == "awaiting_approval":
+                self.reply(202, result)
+                return None
+            return result
         match route:
             case ["capabilities"]:
                 return service.capabilities()[0]

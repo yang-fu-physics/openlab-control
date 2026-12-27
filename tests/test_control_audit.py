@@ -1970,9 +1970,11 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                 snap = self.manager.latest["field"]
                 snap.stability = StabilityState.STABLE
                 snap.controls["main"].stability = StabilityState.STABLE
+                target_set.set()
             return ok
 
         async def zero_with_lagging_poll() -> None:
+            await target_set.wait()
             await asyncio.sleep(0.05)
             await original_set(
                 "field", 0.0, 500.0, control="main", origin="event_response"
@@ -1984,6 +1986,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.target, 500.0)
             self.assertFalse(state.target_pending_readback)
 
+        target_set = asyncio.Event()
         trigger = asyncio.create_task(zero_with_lagging_poll())
         try:
             with (

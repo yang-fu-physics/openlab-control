@@ -31,6 +31,28 @@ from ..sequence.module_settings import (
 )
 
 
+def module_digest(modules):
+    return digest(
+        [
+            {
+                k: m[k]
+                for k in (
+                    "id",
+                    "enabled",
+                    "settings_state",
+                    "settings_confirmation",
+                    "settings_revision",
+                    "last_applied_request",
+                    "confirmed_settings",
+                    "active_resources",
+                    "failure_retained_resources",
+                )
+            }
+            for m in modules
+        ]
+    )
+
+
 class Preflight:
     def __init__(self, engine, capabilities, specs):
         self.engine = engine
@@ -42,6 +64,7 @@ class Preflight:
         self.specs = specs
         self.deadline = time.monotonic() + 5
         self.files = {}
+        self.calls = {}
         self.sources = {}
         self.hashes = {}
         self.created = set()
@@ -76,13 +99,29 @@ class Preflight:
         self.plan, self.settings = plan_modules(
             job, self.modules, self.config.resource_payload("measurement")
         )
+        self.running = job["action"] == "run"
+        if self.running and (
+            self.plan["to_enable"]
+            or self.plan["to_disable"]
+            or self.plan["ordered_apply_steps"]
+            or any(
+                m["failure_retained_resources"]
+                or m["settings_state"] == "unknown"
+                or (m["enabled"] and not m["ready_for_run"])
+                for m in self.modules.values()
+            )
+        ):
+            raise ApiError(
+                "MODULE_SETUP_REQUIRED", "Enable and apply modules in OpenLab first", 409
+            )
         self.deferred.update(
             "configure:" + mid
             for mid in self.plan["to_enable"]
             if self.modules[mid]["configurable"] is None
         )
         try:
-            self.parse(text, None, (), 1, 0)
+            self.document, _ = self.parse(text, None, (), 1, 0)
+            self.document.name = "api_" + re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:48] + ".seq"
         except InstrumentError as exc:
             raise ApiError(exc.code, str(exc)) from exc
         if job.get("modules") is not None:
@@ -98,25 +137,7 @@ class Preflight:
                 )
             self.files["sequence.modules.toml"] = sidecar
         self.check_budget()
-        initial = digest(
-            [
-                {
-                    k: m[k]
-                    for k in (
-                        "id",
-                        "enabled",
-                        "settings_state",
-                        "settings_confirmation",
-                        "settings_revision",
-                        "last_applied_request",
-                        "confirmed_settings",
-                        "active_resources",
-                        "failure_retained_resources",
-                    )
-                }
-                for m in self.modules.values()
-            ]
-        )
+        initial = module_digest(self.modules.values())
         static = self.caps["static_config_sha256"]
         bundle = digest(self.hashes)
         fingerprint = digest([static, bundle, initial, self.plan])
@@ -168,8 +189,9 @@ class Preflight:
         self.hashes[key] = hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()
         target = "subsequences/" + digest(key)[:16] + ".seq" if source else "sequence.seq"
         self.visit(result.document.commands, stack, weight, depth)
-        self.files[target] = serialize_sequence(result.document)
-        return target
+        if not self.running:
+            self.files[target] = serialize_sequence(result.document)
+        return result.document, target
 
     def visit(self, commands, stack, weight, depth):
         if depth > 8:
@@ -206,8 +228,14 @@ class Preflight:
                     if len(data) + self.total_bytes > 2097152:
                         raise ApiError("SEQUENCE_TOO_LARGE", "Subsequence budget exceeded")
                     self.sources[source] = data.decode("utf-8-sig")
-                target = self.parse(self.sources[source], source, stack + (source,), weight, depth)
-                cmd.update_params({"path": Path(target).name if stack else target})
+                sub, target = self.parse(
+                    self.sources[source], source, stack + (source,), weight, depth
+                )
+                if self.running:
+                    sub.name = source.name
+                    self.calls[cmd.id] = sub
+                else:
+                    cmd.update_params({"path": Path(target).name if stack else target})
             elif kind is T.SET_DATAFILE:
                 path = relative(p["path"]).as_posix().casefold()
                 log = self.config.logging

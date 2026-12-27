@@ -21,6 +21,10 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
+    QCheckBox,
+    QDialog,
+    QPushButton,
+    QPlainTextEdit,
     QDockWidget,
     QGroupBox,
     QMessageBox,
@@ -75,6 +79,34 @@ class MainWindowLayoutTests(unittest.TestCase):
         cls.application = QApplication.instance() or QApplication([])
         cls.config = load_simulated_config()
         configure_qt_appearance(cls.application, cls.config.ui_scale)
+
+    def test_local_api_needs_explicit_operator_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_simulated_configuration(Path(tmp))
+            with path.open("a") as f:
+                f.write('\n[api.local]\nmode="approval_required"\nport=0\ntoken_env="OPENLAB_GUI_TOKEN"\n')
+            with patch.dict(os.environ, OPENLAB_GUI_TOKEN="T" * 48):
+                window = MainWindow(load_config(path))
+            try:
+                service = window.runtime.local_api.service
+                text = "T Remark <b>operator review</b>\nT End Sequence\n"
+                job = {"action": "run", "sequence_text": text, "idempotency_key": "gui"}
+                report = service.submit(job)
+                window._drain_runtime_messages()
+                dialog, = [d for d in window.findChildren(QDialog) if d.isVisible()]
+                self.assertIn(text, [v.toPlainText() for v in dialog.findChildren(QPlainTextEdit)])
+                approve, = [b for b in dialog.findChildren(QPushButton) if b.text() == "Approve and Run"]
+                self.assertFalse(approve.isEnabled())
+                self.assertIsNone(window._pending_run)
+                dialog.findChild(QCheckBox).click()
+                approve.click()
+                window._pending_run.result(10)
+                window._drain_runtime_messages()
+                self.assertEqual(service.job(report["job_id"])["state"], "completed")
+            finally:
+                self.application.processEvents()
+                window.close()
+                self.application.processEvents()
 
     def test_manual_set_closes_only_its_dialog_after_success(self):
         window = MainWindow(self.config)
