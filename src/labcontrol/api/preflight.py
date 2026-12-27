@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .files import open_read
-from .planning import ApiError, digest, plan_modules
+from .planning import ApiError, digest, plan_module_write, plan_modules
 from .policy import checked, relative
 from ..instruments.base import InstrumentError
 from ..models import InstrumentKind
@@ -20,7 +20,6 @@ from ..module_commands import (
     estimate_module_scan_points,
     parse_si_quantity,
     resolve_module_point_bounds,
-    resolve_module_scan_points,
     validate_module_command_parameters,
 )
 from ..sequence.model import CommandType as T
@@ -39,6 +38,7 @@ def module_digest(modules):
                 for k in (
                     "id",
                     "enabled",
+                    "configurable",
                     "settings_state",
                     "settings_confirmation",
                     "settings_revision",
@@ -69,6 +69,8 @@ class Preflight:
         self.hashes = {}
         self.created = set()
         self.deferred = set()
+        self.frozen = False
+        self.generated_limits = {}
         self.total_bytes = self.steps = self.points = 0
         self.call_count = 0
 
@@ -77,6 +79,20 @@ class Preflight:
             raise ApiError("SEQUENCE_BUDGET_EXCEEDED", "Preflight work limit exceeded")
 
     def validate(self, job):
+        if "ttl_seconds" in job and (
+            type(job["ttl_seconds"]) is not int or job["ttl_seconds"] <= 0
+        ):
+            raise ApiError("INVALID_JOB", "ttl_seconds must be a positive integer")
+        if job["action"] in ("enable", "disable", "settings"):
+            fields = {"action", "module_id", "module_version", "idempotency_key", "ttl_seconds"}
+            if job["action"] == "settings":
+                fields.add("settings")
+            if set(job) - fields:
+                raise ApiError("INVALID_JOB", "Unknown module request fields")
+            self.plan, self.settings = plan_module_write(
+                job, self.modules, self.config.resource_payload("measurement")
+            )
+            return self.report(job)
         if set(job) - {
             "name",
             "sequence_text",
@@ -88,10 +104,6 @@ class Preflight:
             "idempotency_key",
         }:
             raise ApiError("INVALID_JOB", "Unknown job fields")
-        if "ttl_seconds" in job and (
-            type(job["ttl_seconds"]) is not int or job["ttl_seconds"] <= 0
-        ):
-            raise ApiError("INVALID_JOB", "ttl_seconds must be a positive integer")
         text = job.get("sequence_text")
         name = job.get("name", "sequence")
         if not isinstance(text, str) or not isinstance(name, str) or len(name) > 128:
@@ -100,20 +112,10 @@ class Preflight:
             job, self.modules, self.config.resource_payload("measurement")
         )
         self.running = job["action"] == "run"
-        if self.running and (
-            self.plan["to_enable"]
-            or self.plan["to_disable"]
-            or self.plan["ordered_apply_steps"]
-            or any(
-                m["failure_retained_resources"]
-                or m["settings_state"] == "unknown"
-                or (m["enabled"] and not m["ready_for_run"])
-                for m in self.modules.values()
-            )
-        ):
-            raise ApiError(
-                "MODULE_SETUP_REQUIRED", "Enable and apply modules in OpenLab first", 409
-            )
+        if self.running:
+            for key, module in self.modules.items():
+                if module["failure_retained_resources"] or module["settings_state"] == "unknown":
+                    raise ApiError("MANUAL_RECOVERY_REQUIRED", key, 409)
         self.deferred.update(
             "configure:" + mid
             for mid in self.plan["to_enable"]
@@ -137,6 +139,9 @@ class Preflight:
                 )
             self.files["sequence.modules.toml"] = sidecar
         self.check_budget()
+        return self.report(job)
+
+    def report(self, job):
         initial = module_digest(self.modules.values())
         static = self.caps["static_config_sha256"]
         bundle = digest(self.hashes)
@@ -153,6 +158,8 @@ class Preflight:
             scan_points=self.points,
             deferred_checks=sorted(self.deferred),
         )
+        if "module_id" in job:
+            response.update(module_id=job["module_id"], action=job["action"])
         return response
 
     def stage(self, job, response):
@@ -211,6 +218,9 @@ class Preflight:
             if kind is T.REMARK and len(p["text"].encode()) > 4096:
                 raise ApiError("REMARK_TOO_LONG", "Remark exceeds 4 KiB")
             if kind is T.CALL_SEQUENCE:
+                if self.frozen:
+                    self.visit(self.calls[cmd.id].commands, stack, weight, depth)
+                    continue
                 parent = stack[-1].parent if stack else self.root
                 source = parent / relative(p["path"])
                 if source.suffix.lower() != ".seq" or not any(
@@ -298,17 +308,35 @@ class Preflight:
                 self.check_budget()
                 self.visit(cmd.children, stack, weight * count, depth + 1)
 
+    def verify_modules(self, modules, specs):
+        # Only traverse the reviewed documents. Recount nested scans with live declarations.
+        self.modules = {m["id"]: m for m in modules}
+        self.specs = specs
+        for key in self.plan["final_enabled"]:
+            module = self.modules[key]
+            if (
+                not module["enabled"]
+                or module["settings_state"] in ("unknown", "unapplied")
+                or not module["ready_for_run"]
+            ):
+                raise ApiError("MODULE_NOT_READY", key, 409)
+        self.frozen = True
+        self.deadline = time.monotonic() + 5
+        self.points = self.steps = 0
+        self.created.clear()
+        self.deferred.clear()
+        self.visit(self.document.commands, (), 1, 0)
+        self.check_budget()
+
     def module_command(self, cmd, weight):
         key = cmd.module_id
         if key not in self.plan["final_enabled"]:
             raise ApiError("MODULE_DISABLED", key)
-        if key in self.plan["to_enable"]:
-            if cmd.type is T.MODULE_SCAN:
-                raise ApiError(
-                    "MODULE_SCAN_UNCONFIRMED", "Enable the module locally to verify scan size"
-                )
-            self.deferred.add(f"command:{key}.{cmd.module_command_id}")
-            return
+        if not self.frozen and key in self.plan["to_enable"]:
+            kind = "scan" if cmd.type is T.MODULE_SCAN else "command"
+            self.deferred.add(f"{kind}:{key}.{cmd.module_command_id}")
+            # One iteration keeps child validation active until the actual count is known.
+            return 1
         spec = self.specs.get((key, cmd.module_command_id))
         if not spec or spec.command_type is not cmd.type:
             raise ApiError("UNKNOWN_MODULE_COMMAND", cmd.module_command_id)
@@ -328,11 +356,12 @@ class Preflight:
         limits = spec.point_limits
         if limits and limits.setting:
             settings = self.modules[key]["confirmed_settings"]
-            if (
-                not settings
-                or limits.setting not in settings
-                or any(step["module_id"] == key for step in self.plan["ordered_apply_steps"])
+            if not self.frozen and any(
+                step["module_id"] == key for step in self.plan["ordered_apply_steps"]
             ):
+                self.deferred.add(f"limit:{key}.{limits.setting}")
+                return count
+            if not settings or limits.setting not in settings:
                 raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
             try:
                 cap = float(parse_si_quantity(settings[limits.setting], spec.point_unit))
@@ -343,10 +372,24 @@ class Preflight:
             low, high, _ = resolve_module_point_bounds(spec, settings)
             if spec.kind != "scan" and limits.field not in p:
                 raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
-            values = (
-                resolve_module_scan_points(spec, p) if spec.kind == "scan" else [p[limits.field]]
-            )
-            for value in values:
-                if not low <= float(parse_si_quantity(value, spec.point_unit)) <= high:
-                    raise ApiError("SOFTWARE_LIMIT_EXCEEDED", key)
+            if spec.kind != "scan":
+                values = [p[limits.field]]
+            elif spec.points_field in p:
+                values = p[spec.points_field]
+            else:
+                # Preview endpoints, then check the exact rounded points from the engine.
+                values = [p["start"]] if count == 1 else [p["start"], p["stop"]]
+                if self.frozen:
+                    self.generated_limits[cmd.id] = (key, spec.point_unit, low, high)
+            self.check_points(values, key, spec.point_unit, low, high)
         return count
+
+    @staticmethod
+    def check_points(values, key, unit, low, high):
+        for value in values:
+            if not low <= float(parse_si_quantity(value, unit)) <= high:
+                raise ApiError("SOFTWARE_LIMIT_EXCEEDED", key)
+
+    def verify_generated_points(self, plan):
+        for command_id, limits in self.generated_limits.items():
+            self.check_points(plan.module_points[command_id], *limits)

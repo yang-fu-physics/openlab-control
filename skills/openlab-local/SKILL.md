@@ -1,13 +1,13 @@
 ---
 name: openlab-local
-description: 在 OpenLab Control 本机 API 上查询仪表与模块能力、预检 SEQ、保存供人工审核的草稿包，或下载和分析受管 DAT。支持 preflight_only 模式和需本机审核的 approval_required 模式。
+description: 在 OpenLab Control 本机 API 上查询仪表与模块能力、预检 SEQ、保存供人工审核的草稿包，提交模块操作和运行审批、暂停或停止指定运行，或下载和分析受管 DAT。支持 preflight_only 模式和需本机审核的 approval_required 模式。
 ---
 
 # OpenLab 本机操作
 
 只用用户指定的本机实例。默认地址为 `http://127.0.0.1:18765/api/v1`。使用 Python 标准库 `http.client.HTTPConnection` 直连，不转发代理或重定向。请求携带 `Authorization: Bearer <token>`。从配置指定的环境变量、独立文件或当前实例的私有会话文件读取令牌，不要输出凭据。
 
-先读 `GET /capabilities` 和 `GET /status`，核对控制面板角色、单位、限值、版本、启用状态和告警。默认只做预检、保存草稿或查询数据。API 禁止直接启动、审批、写模块或控制仪表。
+先读 `GET /capabilities` 和 `GET /status`，核对控制面板角色、单位、限值、版本、启用状态和告警。默认只做预检、保存草稿或查询数据。启动和模块写入须由本机操作员批准。暂停和停止会直接作用于当前运行。
 
 ## 编写 SEQ
 
@@ -25,7 +25,13 @@ description: 在 OpenLab Control 本机 API 上查询仪表与模块能力、预
 
 ## 提交本机审批
 
-仅在用户明确要求提交运行且能力报告显示 `approval_required` 时，将已预检的请求改为 `action: "run"`，使用新的 UUID 作为幂等键。需要启停模块或更改设置时，请操作员先在 GUI 完成，再重新预检。报告 `job_id`、指纹、截止时间与状态。收到 `202 awaiting_approval` 后等待本机操作员决定，禁止代点审批。按 `GET /jobs/{job_id}` 查询结果。网络超时只用原请求原键重试。遇到 `result_unknown` 或 `COMMAND_RESULT_UNKNOWN` 时停止并提示人工核实仪表状态。
+仅在用户明确要求且能力报告显示 `approval_required` 时提交。将已预检的请求改为 `action: "run"`，报告停用、启用、Apply 顺序及待复核项。未启用模块的扫描暂按一次迭代计数。独立操作使用 `POST /modules/{id}/enable`、`/disable`、`/settings`，可带 `module_version`。启用不会自动 Apply，设置请求须针对已启用模块并带完整 `settings` 对象。
+
+每次提交使用新 UUID 幂等键，可给出正整数 `ttl_seconds`（默认和上限 900）。报告 `job_id`、指纹和截止时间。收到 `202 awaiting_approval` 后提示操作员确认可能丢失的 GUI 编辑，禁止代点审批。按 `GET /jobs/{job_id}` 查询。网络超时仅用原键原请求重试。出错时报告已完成步骤、失败步骤和受影响模块，硬件变更不会回滚。结果未知、需人工恢复或硬件已应用但保存失败时停止并提示现场核查。
+
+## 暂停与停止
+
+仅在用户明确要求且模式为 `approval_required` 时操作。核对 `GET /status` 的 `run_instance_id` 和可用的 `job_id`。向 `POST /control` 发送这两个标识（无作业时省略 `job_id`）、新幂等键、1 至 900 的整数 `ttl_seconds` 和 `action`。仅 running 可 `pause`，准备、启动、运行或暂停时可 `stop`。二者直接执行，不发送 Set 或 Hold。暂停仍保持模块输出，恢复需在本机 GUI 操作。核实返回阶段和后续状态，禁止以新运行标识自动重试。
 
 ## 分析数据
 

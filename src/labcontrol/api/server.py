@@ -1,4 +1,4 @@
-"""Bounded, authenticated loopback transport. No CORS or hardware write routes."""
+"""Bounded, authenticated loopback transport. No CORS or HTTP approval routes."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import logging
 import socket
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -156,6 +157,7 @@ class Handler(BaseHTTPRequestHandler):
         route = unquote(path[8:], errors="strict").split("/")
         query = dict(parse_qsl(raw, strict_parsing=True, max_num_fields=8, errors="strict"))
         if self.command == "POST":
+            received = time.monotonic()
             h = self.headers
             if "Transfer-Encoding" in h or len(h.get_all("Content-Length", [])) != 1:
                 raise ApiError("INVALID_LENGTH", "One Content-Length is required", 400)
@@ -167,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(length)
             if len(data) != length:
                 raise ApiError("INCOMPLETE_BODY", "Truncated request", 400)
-            if route != ["jobs"]:
+            if route != ["jobs"] and service.approvals is None:
                 raise ApiError("WRITE_FORBIDDEN", "Hardware writes and approvals disabled", 403)
             job = json.loads(data.decode())
             if not isinstance(job, dict):
@@ -178,7 +180,17 @@ class Handler(BaseHTTPRequestHandler):
                 if len(keys) != 1 or job.get("idempotency_key", keys[0]) != keys[0]:
                     raise ApiError("INVALID_IDEMPOTENCY_KEY", "Conflicting idempotency keys", 400)
                 job["idempotency_key"] = keys[0]
-            result = service.submit(job)
+            match route:
+                case ["jobs"]:
+                    result = service.submit(job)
+                case ["control"]:
+                    return service.runtime_result(service.control(job, received))
+                case ["modules", key, ("enable" | "disable" | "settings") as action]:
+                    if "action" in job or "module_id" in job:
+                        raise ApiError("INVALID_JOB", "Module and action are set by the URL")
+                    result = service.submit(job, module_id=key, module_action=action)
+                case _:
+                    raise ApiError("WRITE_FORBIDDEN", "Unsupported write route", 403)
             if result["state"] == "awaiting_approval":
                 self.reply(202, result)
                 return None

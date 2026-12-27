@@ -23,10 +23,18 @@ class Review:
     initial_state_digest: str
     steps: int
     previews: tuple[tuple[str, str], ...]
+    action: str
+    module_id: str | None
+    overwrite_modules: frozenset[str]
 
     @classmethod
     def create(cls, job, result, plan, received):
         deadline = received + min(job.get("ttl_seconds", 900), 900)
+        execution = result["ordered_execution_plan"]
+        overwrite = set(execution["to_disable"])
+        overwrite.update(step["module_id"] for step in execution["ordered_apply_steps"])
+        module_id = job.get("module_id")
+        targets = {module_id} if module_id else set(plan.settings) | overwrite
         return cls(
             result["job_id"],
             result["approval_fingerprint"],
@@ -36,7 +44,19 @@ class Review:
             result["initial_state_digest"],
             result["total_steps"],
             (
-                ("Submitted SEQ", job["sequence_text"]),
+                *([("Submitted SEQ", job["sequence_text"])] if "sequence_text" in job else []),
+                (
+                    "Execution plan",
+                    json.dumps(
+                        {
+                            "action": job["action"],
+                            "module_id": module_id,
+                            "ordered_execution_plan": execution,
+                            "deferred_checks": result["deferred_checks"],
+                        },
+                        indent=2,
+                    ),
+                ),
                 *(
                     (path.relative_to(plan.root).as_posix(), text)
                     for path, text in plan.sources.items()
@@ -47,24 +67,39 @@ class Review:
                         {
                             key: {
                                 "confirmation": plan.modules[key]["settings_confirmation"],
-                                "settings": values,
+                                "settings": plan.settings.get(key),
                             }
-                            for key, values in plan.settings.items()
+                            for key in sorted(targets)
                         },
                         ensure_ascii=False,
                         indent=2,
                     ),
                 ),
             ),
+            job["action"],
+            module_id,
+            frozenset(overwrite),
         )
 
     @property
     def binding(self):
-        return digest([self.job_id, self.fingerprint, self.nonce, self.expires_at, self.request])
+        return digest(
+            [
+                self.job_id,
+                self.fingerprint,
+                self.nonce,
+                self.expires_at,
+                self.request,
+                self.action,
+                self.module_id,
+                sorted(self.overwrite_modules),
+                self.previews,
+            ]
+        )
 
     def check_time(self):
         if time.time() >= self.expires_at:
-            raise ApiError("APPROVAL_EXPIRED", "Run request expired", 409)
+            raise ApiError("APPROVAL_EXPIRED", "Approval request expired", 409)
 
 
 class RunApprovals:
@@ -89,6 +124,10 @@ class RunApprovals:
                 """CREATE TABLE IF NOT EXISTS active_run(
                 station INTEGER PRIMARY KEY CHECK(station=1),
                 job_id TEXT NOT NULL, state TEXT NOT NULL, binding TEXT NOT NULL)"""
+            )
+            db.execute(
+                "UPDATE audit SET state='result_unknown' "
+                "WHERE state='dispatched' AND action IN ('pause','stop')"
             )
             row = db.execute("SELECT job_id,state FROM active_run").fetchone()
             if row:
@@ -115,12 +154,16 @@ class RunApprovals:
         else:
             db.execute("DELETE FROM active_run WHERE job_id=?", (job_id,))
         result["state"] = "starting" if state == "dispatched" else state
+        return RunApprovals.record(db, job_id, state, result)
+
+    @staticmethod
+    def record(db, job_id, state, result):
         data = json.dumps(result, allow_nan=False)
         db.execute("UPDATE stage_keys SET result=? WHERE job_id=?", (data, job_id))
         db.execute(
             """INSERT OR REPLACE INTO audit(job_id,created_at,action,state,result)
-                      VALUES(?,?,'run',?,?)""",
-            (job_id, time.time(), state, data),
+                      VALUES(?,?,?,?,?)""",
+            (job_id, time.time(), result.get("action", "run"), state, data),
         )
         db.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id)-5000 FROM audit)")
         return result
@@ -135,7 +178,7 @@ class RunApprovals:
             if row[1] == "awaiting_approval" and json.loads(row[2])["expires_at"] <= time.time():
                 self._save(db, row[0], "expired")
             else:
-                raise ApiError("APPROVAL_BUSY", "Another run request is outstanding", 409)
+                raise ApiError("APPROVAL_BUSY", "Another approval request is outstanding", 409)
         result.update(
             state="awaiting_approval",
             run_instance_id=None,

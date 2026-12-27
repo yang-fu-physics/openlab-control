@@ -27,10 +27,12 @@ from PySide6.QtWidgets import (  # noqa: E402
     QPlainTextEdit,
     QDockWidget,
     QGroupBox,
+    QLabel,
     QMessageBox,
     QSizePolicy,
 )
 
+from labcontrol.measurement.settings import load_settings  # noqa: E402
 from labcontrol.api.approvals import RunApprovals  # noqa: E402
 from labcontrol.app import configure_qt_appearance  # noqa: E402
 from labcontrol.config import load_config  # noqa: E402
@@ -81,21 +83,140 @@ class MainWindowLayoutTests(unittest.TestCase):
         cls.config = load_simulated_config()
         configure_qt_appearance(cls.application, cls.config.ui_scale)
 
-    def _open_api_review(self):
+    def _open_api_review(self, *, dirty=False, apply=False):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         path = write_simulated_configuration(Path(tmp))
+        mid = "tutorial_resistance"
+        if dirty or apply:
+            shutil.copytree(ROOT / "modules" / mid, Path(tmp) / "modules" / mid)
         with path.open("a") as f:
-            f.write('\n[api.local]\nmode="approval_required"\nport=0\ntoken_env="OPENLAB_GUI_TOKEN"\n')
+            f.write(
+                '\n[api.local]\nmode="approval_required"\nport=0\ntoken_env="OPENLAB_GUI_TOKEN"\n'
+            )
         with patch.dict(os.environ, OPENLAB_GUI_TOKEN="T" * 48):
             window = MainWindow(load_config(path))
         self.addCleanup(self.application.processEvents)
         text = "T Remark <b>operator review</b>\nT End Sequence\n"
         job = {"action": "run", "sequence_text": text, "idempotency_key": "gui"}
+        if dirty:
+            window.runtime.enable_module(mid).result(10)
+            window.runtime.apply_module_settings(mid, {"delay_seconds": 0.1}).result(5)
+            window._drain_runtime_messages()
+            module = window.module_windows[mid]
+            module.load_settings(dict(module.settings(), delay_seconds=0.375), mark_unapplied=True)
+        if apply:
+            job["modules"] = {mid: {"delay_seconds": 0.25}}
         report = window.runtime.local_api.service.submit(job)
         window._drain_runtime_messages()
-        dialog, = [d for d in window.findChildren(QDialog, "apiRunReview") if d.isVisible()]
+        (dialog,) = [d for d in window.findChildren(QDialog, "apiRunReview") if d.isVisible()]
         self.assertIn(text, [v.toPlainText() for v in dialog.findChildren(QPlainTextEdit)])
         return window, dialog, report
+
+    def test_api_approval_overwrites_only_reviewed_edits_and_preserves_file(self):
+        mid = "tutorial_resistance"
+        window, dialog, report = self._open_api_review(dirty=True, apply=True)
+        self.addCleanup(window.close)
+        (warning,) = [w for w in dialog.findChildren(QLabel) if "overwrite unapplied" in w.text()]
+        self.assertIn(mid, warning.text())
+        previews = "\n".join(v.toPlainText() for v in dialog.findChildren(QPlainTextEdit))
+        for text in ("ordered_apply_steps", "deferred_checks", "request_only", "0.25"):
+            self.assertIn(text, previews)
+        (approve,) = [b for b in dialog.findChildren(QPushButton) if b.text() == "Approve and Run"]
+        self.assertFalse(approve.isEnabled())
+        dialog.findChild(QCheckBox).click()
+        approve.click()
+        result = window._pending_run.result(10)
+        window._drain_runtime_messages()
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["job_id"], report["job_id"])
+        module = window.module_windows[mid]
+        self.assertFalse(module.has_unapplied_edits())
+        self.assertEqual(module.settings()["delay_seconds"], 0.25)
+        path = window._module_settings_path(mid)
+        self.assertTrue(window.close())
+        self.assertEqual(load_settings(path), {"delay_seconds": 0.25})
+
+    def test_api_run_enables_module_and_preserves_applied_settings_on_close(self):
+        mid = "tutorial_resistance"
+        window, dialog, _ = self._open_api_review(apply=True)
+        self.addCleanup(window.close)
+        self.assertNotIn(mid, window.module_windows)
+        dialog.findChild(QCheckBox).click()
+        dialog.accept()
+        self.assertEqual(window._pending_run.result(10)["state"], "completed")
+        window._drain_runtime_messages()
+        self.assertIn(mid, window.enabled_modules)
+        module = window.module_windows[mid]
+        self.assertFalse(module.has_unapplied_edits())
+        self.assertEqual(module.settings()["delay_seconds"], 0.25)
+        path = window._module_settings_path(mid)
+        self.assertEqual(load_settings(path), {"delay_seconds": 0.25})
+        saved = path.read_bytes()
+        self.assertTrue(window.close())
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_api_settings_missing_window_and_frontend_error(self):
+        mid = "tutorial_resistance"
+        window, dialog, _ = self._open_api_review(dirty=True)
+        self.addCleanup(window.close)
+        dialog.reject()
+        module = window.module_windows[mid]
+        window.runtime.messages.put(RuntimeMessage("api_settings_applied", ("missing", {}, True)))
+        window.runtime.messages.put(RuntimeMessage("api_settings_applied", (mid, {}, False)))
+        with (
+            patch.object(module, "load_settings", side_effect=ValueError("bad display")),
+            patch.object(window, "_append_log") as log,
+        ):
+            window._drain_runtime_messages()
+        self.assertEqual(log.call_args.args[0], "WARNING")
+        self.assertIn("bad display", log.call_args.args[-1])
+        self.assertFalse(module.has_unapplied_edits())
+        self.assertIn("not saved", module.message_label.text())
+        self.assertIn("display", module.message_label.text())
+        self.assertIn(mid, window._api_applied_modules)
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(window.runtime, "apply_module_settings"),
+        ):
+            window._apply_module_settings(mid)
+        self.assertNotIn(mid, window._api_applied_modules)
+
+    def test_api_rejects_unrelated_dirty_module(self):
+        window, dialog, report = self._open_api_review(dirty=True)
+        self.addCleanup(window.close)
+        service = window.runtime.local_api.service
+        dialog.findChild(QCheckBox).click()
+        with patch.object(service, "decide", wraps=service.decide) as decide:
+            dialog.accept()
+            self.assertIsNone(window._pending_run)
+            self.assertFalse(decide.call_args.args[1])
+        self.assertTrue(window.module_windows["tutorial_resistance"].has_unapplied_edits())
+
+    def test_standalone_module_review_warns_and_rejects_busy_approval(self):
+        window, first, report = self._open_api_review(dirty=True)
+        self.addCleanup(window.close)
+        service = window.runtime.local_api.service
+        first.reject()
+        deadline = time.monotonic() + 3
+        while service.job(report["job_id"])["state"] == "awaiting_approval":
+            self.assertLess(time.monotonic(), deadline)
+            QTest.qWait(10)
+        mid = "tutorial_resistance"
+        service.submit(dict(idempotency_key="disable"), module_id=mid, module_action="disable")
+        window._drain_runtime_messages()
+        dialog, = [d for d in window.findChildren(QDialog, "apiRunReview") if d.isVisible()]
+        self.assertIn(f"disable {mid}", dialog.windowTitle())
+        self.assertTrue(any(mid in w.text() and "overwrite" in w.text()
+                            for w in dialog.findChildren(QLabel)))
+        dialog.findChild(QCheckBox).click()
+        with (
+            patch.object(service, "decide", wraps=service.decide) as decide,
+            patch.object(window, "_pending_manual_operations", {"busy": Future()}),
+        ):
+            dialog.accept()
+            self.assertFalse(decide.call_args.args[1])
+            self.assertIsNone(window._pending_run)
+        self.assertIn(mid, window.enabled_modules)
 
     def test_local_api_needs_explicit_operator_confirmation(self):
         window, dialog, report = self._open_api_review()

@@ -1,4 +1,4 @@
-"""Capture volatile state on the runtime loop. All disk and planning work stays off it."""
+"""Capture volatile state on the runtime loop. Control dispatch commits without yielding the run target."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from dataclasses import asdict
 from threading import Lock
 from uuid import uuid4
 
-from ..models import RuntimeMessage
+from ..models import RunState, RuntimeMessage, RuntimePhase
 from ..instruments.base import InstrumentError
 from .approvals import Review, RunApprovals
 from .planning import ApiError, digest
@@ -106,6 +106,7 @@ class ControlApiService:
             phase=runtime.phase.value,
             progress=asdict(runtime.progress),
             run_instance_id=runtime.run_instance_id,
+            job_id=runtime.job_id,
             run_id=directory.name if directory else None,
             modules=modules,
             control_ready=reason is None,
@@ -115,11 +116,13 @@ class ControlApiService:
         )
 
     def runtime_snapshot(self, status):
-        snapshot = self.snapshot(status)
+        return self.runtime_result(self.snapshot(status))
+
+    def runtime_result(self, operation):
         try:
-            future = self.runtime._submit(snapshot)
+            future = self.runtime._submit(operation)
         except RuntimeError as exc:
-            snapshot.close()
+            operation.close()
             raise ApiError("RUNTIME_UNAVAILABLE", "Runtime is not available", 503) from exc
         return future.result(timeout=3)
 
@@ -172,35 +175,121 @@ class ControlApiService:
                 m["saved_settings"] = {}
         return {**static, "static_config_sha256": sha, "modules": modules}, specs
 
+    @staticmethod
+    def _key_hash(job):
+        key = job.get("idempotency_key")
+        if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,256}", key):
+            raise ApiError(
+                "INVALID_IDEMPOTENCY_KEY", "Expected 1..256 printable ASCII characters", 400
+            )
+        return digest(key)
+
+    @staticmethod
+    def _lookup(db, key_hash, request_hash):
+        row = db.execute(
+            "SELECT request_sha256,job_id,result FROM stage_keys WHERE key_sha256=?",
+            (key_hash,),
+        ).fetchone()
+        if row:
+            if row[0] != request_hash:
+                raise ApiError("IDEMPOTENCY_KEY_CONFLICT", "Key already used for another job", 409)
+            if row[2] is None:
+                raise ApiError(
+                    "STAGE_RESULT_UNKNOWN",
+                    "Check inbox before retrying",
+                    409,
+                    {"job_id": row[1]},
+                )
+            previous = json.loads(row[2])
+            if previous["state"] == "result_unknown":
+                raise ApiError(
+                    "COMMAND_RESULT_UNKNOWN",
+                    "Verify the instrument state locally",
+                    409,
+                    {"job_id": row[1]},
+                )
+            return previous
+
+    async def control(self, job, received):
+        if self.approvals is None:
+            raise ApiError("WRITE_FORBIDDEN", "Control disabled in this mode", 403)
+        action = job.get("action")
+        target = job.get("run_instance_id")
+        ttl = job.get("ttl_seconds")
+        if (
+            set(job) - {"action", "run_instance_id", "job_id", "ttl_seconds", "idempotency_key"}
+            or action not in ("pause", "resume", "stop")
+            or not isinstance(target, str)
+            or not target.strip()
+            or ("job_id" in job and not isinstance(job["job_id"], str))
+            or type(ttl) is not int
+            or not 1 <= ttl <= 900
+        ):
+            raise ApiError("INVALID_JOB", "Invalid control request")
+        key_hash = self._key_hash(job)
+        if action == "resume":
+            raise ApiError(
+                "WRITE_FORBIDDEN",
+                "Pause keeps module outputs active. Resume requires the local GUI or auto_run mode.",
+                403,
+            )
+        runtime = self.runtime
+        request_hash = digest(["control", job])
+        # No await between matching the target, committing intent and signalling the engine.
+        # Bound SQLite lock contention on the runtime thread.
+        with closing(sqlite3.connect(self.db, timeout=0.1)) as db:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if time.monotonic() >= received + ttl:
+                    raise ApiError("CONTROL_EXPIRED", "Control request expired", 409)
+                previous = self._lookup(db, key_hash, request_hash)
+                if previous is not None:
+                    return previous
+                if target != runtime.run_instance_id or (
+                    "job_id" in job and job["job_id"] != runtime.job_id
+                ):
+                    raise ApiError("RUN_TARGET_MISMATCH", "The active run does not match", 409)
+                # The runtime phase can lag the engine during end_sequence().
+                if action == "pause":
+                    allowed = (
+                        runtime.phase is RuntimePhase.RUNNING
+                        and runtime.engine.state is RunState.RUNNING
+                    )
+                else:
+                    allowed = runtime.phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING) or (
+                        runtime.phase in (RuntimePhase.RUNNING, RuntimePhase.PAUSED)
+                        and runtime.engine.state in (RunState.RUNNING, RunState.PAUSED)
+                    )
+                if not allowed:
+                    raise ApiError(
+                        "INVALID_CONTROL_STATE",
+                        f"Cannot {action} in phase {runtime.phase.value} "
+                        f"with engine state {runtime.engine.state.value}",
+                        409,
+                    )
+                job_id = uuid4().hex
+                db.execute(
+                    "INSERT INTO stage_keys VALUES(?,?,?,NULL)", (key_hash, request_hash, job_id)
+                )
+                result = dict(
+                    job_id=job_id, action=action, state="result_unknown", run_instance_id=target
+                )
+                RunApprovals.record(db, job_id, "dispatched", result)
+            if action == "pause":
+                runtime._pause_sequence()
+            else:
+                runtime._stop_sequence()
+            result.update(state="completed", phase=runtime.phase.value)
+            with db:
+                return RunApprovals.record(db, job_id, "completed", result)
+
     def _key_request(self, key_hash, request_hash, job_id=None, review=None, result=None):
         # A committed reservation without a result must never create a second bundle.
         with closing(sqlite3.connect(self.db)) as db, db:
             if job_id is not None:
                 db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT request_sha256,job_id,result FROM stage_keys WHERE key_sha256=?",
-                (key_hash,),
-            ).fetchone()
-            if row:
-                if row[0] != request_hash:
-                    raise ApiError(
-                        "IDEMPOTENCY_KEY_CONFLICT", "Key already used for another job", 409
-                    )
-                if row[2] is None:
-                    raise ApiError(
-                        "STAGE_RESULT_UNKNOWN",
-                        "Check inbox before retrying",
-                        409,
-                        {"job_id": row[1]},
-                    )
-                previous = json.loads(row[2])
-                if previous["state"] == "result_unknown":
-                    raise ApiError(
-                        "COMMAND_RESULT_UNKNOWN",
-                        "Verify the instrument state locally",
-                        409,
-                        {"job_id": row[1]},
-                    )
+            previous = self._lookup(db, key_hash, request_hash)
+            if previous is not None:
                 return previous
             if job_id is not None:
                 db.execute(
@@ -211,11 +300,13 @@ class ControlApiService:
                 if review is not None:
                     self.approvals.admit(db, review, result)
 
-    def submit(self, job):
+    def submit(self, job, *, module_id=None, module_action=None):
+        if module_id is not None:
+            job = dict(job, module_id=module_id, action=module_action)
         received = time.time()
         action = job.get("action")
         job_id = uuid4().hex
-        running = action == "run" and self.approvals is not None
+        running = (action == "run" or module_id is not None) and self.approvals is not None
         keyed = running or (action == "stage" and "idempotency_key" in job)
         reserved = False
         try:
@@ -224,12 +315,7 @@ class ControlApiService:
             if keyed:
                 if running and not self.runtime.approval_ui:
                     raise ApiError("APPROVAL_UI_REQUIRED", "Local operator UI required", 403)
-                key = job.get("idempotency_key")
-                if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,256}", key):
-                    raise ApiError(
-                        "INVALID_IDEMPOTENCY_KEY", "Expected 1..256 printable ASCII characters", 400
-                    )
-                key_hash, request_hash = digest(key), digest(job)
+                key_hash, request_hash = self._key_hash(job), digest(job)
                 with self._stage_lock:
                     previous = self._key_request(key_hash, request_hash)
                 if previous is not None:
@@ -335,13 +421,22 @@ class ControlApiService:
         terminal = "interrupted"
         details = {}
         try:
-            state = await self.runtime._run_sequence(review, {}, ())
+            state = await self.runtime._run_sequence(review, {}, (), details=details)
             terminal = state.value
         except (ApiError, InstrumentError) as exc:
             terminal = "expired" if exc.code == "APPROVAL_EXPIRED" else "failed"
             details["code"] = exc.code
+            details["message"] = str(exc)[:512]
             raise
         finally:
+            if terminal == "stopped":
+                details["failed_step"] = None
+            details["unknown_state_modules"] = sorted(
+                key
+                for key, record in self.runtime.modules.records.items()
+                if record.settings_state == "unknown"
+                or (not record.enabled and record.resource_addresses)
+            )
             after = self.runtime.logger.paths
             if after is not before:
                 details["run_id"] = after.directory.name
