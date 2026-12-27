@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -13,13 +14,13 @@ from dataclasses import asdict
 from threading import Lock
 from uuid import uuid4
 
-from ..models import RunState, RuntimeMessage, RuntimePhase
+from ..models import RunProgress, RunState, RuntimeMessage, RuntimePhase
 from ..instruments.base import InstrumentError
 from .approvals import Review, RunApprovals
 from .planning import ApiError, digest
 from .files import open_read
 from .policy import checked, relative
-from .preflight import Preflight
+from .preflight import Preflight, module_digest
 from .runs import Runs
 
 
@@ -47,8 +48,10 @@ class ControlApiService:
                 job_id TEXT UNIQUE NOT NULL, result TEXT)"""
             )
 
+        mode = self.config.api.local.mode
+        self.auto_run = mode == "auto_run"
         self.approvals = (
-            RunApprovals(self.db) if self.config.api.local.mode == "approval_required" else None
+            RunApprovals(self.db) if mode in ("approval_required", "auto_run") else None
         )
 
     async def snapshot(self, status):
@@ -227,7 +230,7 @@ class ControlApiService:
         ):
             raise ApiError("INVALID_JOB", "Invalid control request")
         key_hash = self._key_hash(job)
-        if action == "resume":
+        if action == "resume" and not self.auto_run:
             raise ApiError(
                 "WRITE_FORBIDDEN",
                 "Pause keeps module outputs active. Resume requires the local GUI or auto_run mode.",
@@ -255,6 +258,11 @@ class ControlApiService:
                         runtime.phase is RuntimePhase.RUNNING
                         and runtime.engine.state is RunState.RUNNING
                     )
+                elif action == "resume":
+                    allowed = (
+                        runtime.phase is RuntimePhase.PAUSED
+                        and runtime.engine.state is RunState.PAUSED
+                    )
                 else:
                     allowed = runtime.phase in (RuntimePhase.PREPARING, RuntimePhase.STARTING) or (
                         runtime.phase in (RuntimePhase.RUNNING, RuntimePhase.PAUSED)
@@ -277,15 +285,19 @@ class ControlApiService:
                 RunApprovals.record(db, job_id, "dispatched", result)
             if action == "pause":
                 runtime._pause_sequence()
+            elif action == "resume":
+                runtime._resume_sequence()
             else:
                 runtime._stop_sequence()
             result.update(state="completed", phase=runtime.phase.value)
             with db:
                 return RunApprovals.record(db, job_id, "completed", result)
 
-    def _key_request(self, key_hash, request_hash, job_id=None, review=None, result=None):
+    def _key_request(
+        self, key_hash, request_hash, job_id=None, review=None, result=None, owner=None
+    ):
         # A committed reservation without a result must never create a second bundle.
-        with closing(sqlite3.connect(self.db)) as db, db:
+        with closing(sqlite3.connect(self.db, timeout=0.1 if owner else 5)) as db, db:
             if job_id is not None:
                 db.execute("BEGIN IMMEDIATE")
             previous = self._lookup(db, key_hash, request_hash)
@@ -298,7 +310,65 @@ class ControlApiService:
                 )
 
                 if review is not None:
-                    self.approvals.admit(db, review, result)
+                    self.approvals.admit(db, review, result, owner)
+
+    def check_gui_edits(self, module_id):
+        dirty = self.runtime.gui_dirty_modules
+        if module_id is not None:
+            dirty = dirty.intersection({module_id})
+        if dirty:
+            raise ApiError(
+                "GUI_UNAPPLIED_EDITS",
+                "Resolve unapplied edits in the GUI",
+                409,
+                {"modules": sorted(dirty)},
+            )
+
+    async def _check_auto_available(self, module_id):
+        runtime = self.runtime
+        if (
+            runtime.phase is not RuntimePhase.IDLE
+            or runtime._closing
+            or runtime._in_flight_manual_ops
+            or runtime.instruments._control_owner is not None
+        ):
+            raise ApiError("RUNTIME_BUSY", "The runtime is busy", 409)
+        self.check_gui_edits(module_id)
+
+    async def _admit_auto(self, key_hash, request_hash, review, result):
+        # Neither check nor snapshot yields. Admit in one runtime loop turn.
+        runtime = self.runtime
+        await self._check_auto_available(review.module_id)
+        try:
+            runtime._check_preparation()
+        except InstrumentError as exc:
+            raise ApiError(exc.code, str(exc), 409) from exc
+        review.check_time()
+        modules, _ = await self.snapshot(False)
+        if module_digest(modules) != review.initial_state_digest:
+            raise ApiError("APPROVAL_STALE", "Module state changed before admission", 409)
+
+        runtime._begin_sequence(RuntimePhase.PREPARING, review.job_id)
+        admitted = False
+        try:
+            previous = self._key_request(
+                key_hash, request_hash, review.job_id, review, result, runtime.run_instance_id
+            )
+            if previous is not None:
+                return previous
+            admitted = True
+        finally:
+            if not admitted:
+                runtime._on_progress(RunProgress(RunState.IDLE))
+                runtime._end_sequence()
+        task = asyncio.create_task(self._execute(review))
+        runtime._sequence_task = task
+        task.add_done_callback(self._auto_done)
+
+    @staticmethod
+    def _auto_done(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logging.error("Unexpected auto_run failure", exc_info=error)
 
     def submit(self, job, *, module_id=None, module_action=None):
         if module_id is not None:
@@ -313,11 +383,14 @@ class ControlApiService:
             if not running and action not in ("preflight", "stage"):
                 raise ApiError("WRITE_FORBIDDEN", "Action disabled in this mode", 403)
             if keyed:
-                if running and not self.runtime.approval_ui:
+                if running and not self.auto_run and not self.runtime.approval_ui:
                     raise ApiError("APPROVAL_UI_REQUIRED", "Local operator UI required", 403)
                 key_hash, request_hash = self._key_hash(job), digest(job)
                 with self._stage_lock:
                     previous = self._key_request(key_hash, request_hash)
+                    if previous is None and running and self.auto_run:
+                        # Don't plan against partially applied settings from a busy station.
+                        self.runtime_result(self._check_auto_available(module_id))
                 if previous is not None:
                     return self._current(previous)
 
@@ -325,7 +398,20 @@ class ControlApiService:
             plan = Preflight(self.runtime.engine, caps, specs)
             result = plan.validate(job)
             result["job_id"] = job_id
-            review = Review.create(job, result, plan, received) if running else None
+            review = None
+            if running:
+                api = self.config.api
+                ttl = api.job_ttl_seconds if self.auto_run else api.approval_ttl_seconds
+                review = Review.create(job, result, plan, received, ttl)
+                if self.auto_run:
+                    with self._stage_lock:
+                        # An identical submission may have won while this worker validated.
+                        previous = self._key_request(key_hash, request_hash)
+                        if previous is None:
+                            previous = self.runtime_result(
+                                self._admit_auto(key_hash, request_hash, review, result)
+                            )
+                    return self._current(previous) if previous is not None else result
             with self._stage_lock if keyed else nullcontext():
                 if keyed:
                     previous = self._key_request(key_hash, request_hash, job_id, review, result)
@@ -417,28 +503,49 @@ class ControlApiService:
         decision = await asyncio.to_thread(change, review, "approved" if approve else "rejected")
         if decision["state"] != "approved":
             return decision
-        before = self.runtime.logger.paths
+        return await self._execute(review)
+
+    async def _execute(self, review):
+        runtime = self.runtime
+        acquired = self.auto_run
+        before = runtime.logger.paths
         terminal = "interrupted"
         details = {}
         try:
-            state = await self.runtime._run_sequence(review, {}, (), details=details)
+            if not acquired:
+                runtime._begin_sequence(RuntimePhase.PREPARING, review.job_id)
+                acquired = True
+            state = await runtime._run_approved(review, details)
+            if state is RunState.STOPPED and runtime.progress.state is not RunState.STOPPED:
+                runtime._on_progress(RunProgress(state, message="Preparation stopped"))
+            elif review.action != "run":
+                message = f"Completed {review.action} for {review.module_id}"
+                runtime._on_progress(RunProgress(state, message=message))
             terminal = state.value
         except (ApiError, InstrumentError) as exc:
             terminal = "expired" if exc.code == "APPROVAL_EXPIRED" else "failed"
             details["code"] = exc.code
             details["message"] = str(exc)[:512]
-            raise
+            if not self.auto_run:
+                raise
+            runtime._on_progress(RunProgress(RunState.FAULTED, message=str(exc)))
         finally:
+            if self.auto_run and terminal == "interrupted":
+                runtime._on_progress(RunProgress(RunState.FAULTED, message="API job interrupted"))
             if terminal == "stopped":
                 details["failed_step"] = None
             details["unknown_state_modules"] = sorted(
                 key
-                for key, record in self.runtime.modules.records.items()
+                for key, record in runtime.modules.records.items()
                 if record.settings_state == "unknown"
                 or (not record.enabled and record.resource_addresses)
             )
-            after = self.runtime.logger.paths
+            after = runtime.logger.paths
             if after is not before:
                 details["run_id"] = after.directory.name
-            result = await asyncio.to_thread(change, review, terminal, **details)
+            try:
+                result = await asyncio.to_thread(self.approvals.change, review, terminal, **details)
+            finally:
+                if acquired:
+                    runtime._end_sequence()
         return result

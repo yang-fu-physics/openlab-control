@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from threading import Event
 import os
@@ -10,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from http.client import HTTPConnection
@@ -28,7 +30,7 @@ from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
-from labcontrol.api.planning import ApiError, plan_modules
+from labcontrol.api.planning import ApiError, digest, plan_modules
 from labcontrol.api.approvals import Review, RunApprovals
 from labcontrol.api.service import ControlApiService
 from labcontrol.api.server import OpenLabLocalAPI
@@ -71,7 +73,7 @@ class ApiFixture(unittest.TestCase):
         with patch.dict(os.environ, OPENLAB_TEST_TOKEN=TOKEN):
             cls.runtime = RuntimeService(load_config(config))
             cls.addClassCleanup(cls.runtime.shutdown)
-            cls.runtime.approval_ui = True
+            cls.runtime.approval_ui = cls.mode != "auto_run"
             cls.runtime.start()
         if cls.runtime.local_api is None:
             raise RuntimeError(
@@ -1229,6 +1231,14 @@ class ApprovalTests(ApiFixture):
         execute.assert_awaited_once()
 
     def test_expiry(self):
+        service = self.runtime.local_api.service
+        api = replace(service.config.api, approval_ttl_seconds=75)
+        with patch.object(service, "config", replace(service.config, api=api)):
+            start = time.time()
+            report = self.request("jobs", dict(self.job, idempotency_key="configured-ttl"), 202)
+            self.assertLessEqual(start + 75, report["expires_at"])
+            self.assertLessEqual(report["expires_at"], time.time() + 75)
+            self.decide(self.review(), False)
         job = dict(self.job, idempotency_key="timeout", ttl_seconds=60)
         report = self.request("jobs", job, 202)
         review = self.review()
@@ -1439,6 +1449,312 @@ class ApprovalTests(ApiFixture):
         self.assertEqual(self.request("jobs", job)["state"], "failed")
 
 
+class AutoRunTests(ApiFixture):
+    mode = "auto_run"
+    job = {"action": "run", "sequence_text": "T Measure\nT End Sequence\n"}
+    mid = "tutorial_resistance"
+
+    def finished(self, report):
+        deadline = time.monotonic() + 12
+        while self.request("status")["phase"] != "idle":
+            self.assertLess(time.monotonic(), deadline, report)
+            time.sleep(0.02)
+        self.assertIsNone(self.runtime.instruments._control_owner)
+        return self.request("jobs/" + report["job_id"])
+
+    def test_headless_run_orders_modules_and_rechecks_scan(self):
+        runtime = self.runtime
+        self.assertFalse(runtime.approval_ui)
+        old = ModuleRuntimeRecord(replace(runtime.module_descriptors[0], id="old"))
+        self.enterContext(patch.dict(runtime.modules.records, old=old))
+        runtime.enable_module("old").result(10)
+        self.addCleanup(lambda: runtime.disable_module("old").result(5))
+        self.addCleanup(lambda: runtime.disable_module(self.mid).result(5))
+        job = dict(
+            action="run",
+            idempotency_key="orchestrate",
+            sync_disable_unspecified=True,
+            modules=HALL["modules"],
+            sequence_text=(
+                'T Module Scan "tutorial_resistance" "scan_current" '
+                '{"points":["1 mA","2 mA"],"settle_seconds":0}\n'
+                "T     Measure\nT End Scan\nT End Sequence\n"
+            ),
+        )
+        with patch(
+            "labcontrol.sequence.engine.resolve_module_scan_points",
+            wraps=resolve_module_scan_points,
+        ) as expand:
+            start = time.time()
+            report = self.request("jobs", job, 202)
+            self.assertEqual(report["state"], "preparing")
+            self.assertTrue(report["run_instance_id"])
+            self.assertTrue(report["approval_fingerprint"])
+            self.assertLessEqual(start + 300, report["expires_at"])
+            self.assertLessEqual(report["expires_at"], time.time() + 300)
+            self.assertEqual(report["ordered_execution_plan"]["to_disable"], ["old"])
+            self.assertIn(f"scan:{self.mid}.scan_current", report["deferred_checks"])
+            for action in ("approve", "reject"):
+                error = self.request(f"jobs/{report['job_id']}/{action}", {}, 403)
+                self.assertEqual(error["error"]["code"], "WRITE_FORBIDDEN")
+            result = self.finished(report)
+            expand.assert_called_once()
+        self.assertEqual(result["state"], "completed", result)
+        self.assertEqual(result["deferred_checks"], [])
+        self.assertEqual(result["scan_points"], 2)
+        self.assertTrue(result["run_id"])
+        self.assertEqual(
+            [(step["action"], step["module_id"]) for step in result["completed_steps"]],
+            [("disable", "old"), ("enable", self.mid), ("required_apply", self.mid)],
+        )
+        self.assertEqual(self.request("jobs", job), result)
+        error = self.request("jobs", dict(job, name="another"), 409)
+        self.assertEqual(error["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT")
+        self.assertFalse(any(m.kind == "approval_request" for m in runtime.drain_messages()))
+
+    def test_standalone_lease_and_replay(self):
+        runtime = self.runtime
+        service = runtime.local_api.service
+        path = f"modules/{self.mid}/"
+        self.addCleanup(lambda: runtime.disable_module(self.mid).result(5))
+        entered, release = Event(), Event()
+        recheck = service.recheck
+
+        def block(review):
+            entered.set()
+            self.assertTrue(release.wait(8))
+            return recheck(review)
+
+        enable = dict(idempotency_key="enable")
+        disable = dict(idempotency_key="disable")
+        api = replace(service.config.api, job_ttl_seconds=80)
+        with patch.object(service, "config", replace(service.config, api=api)), patch.object(
+            service, "recheck", side_effect=block
+        ) as check:
+            try:
+                start = time.time()
+                with ThreadPoolExecutor(2) as pool:
+                    reports = list(
+                        pool.map(lambda _: self.request(path + "enable", enable, 202), range(2))
+                    )
+                self.assertTrue(entered.wait(5))
+                check.assert_called_once()
+                first, second = reports
+                self.assertLessEqual(start + 80, first["expires_at"])
+                self.assertLessEqual(first["expires_at"], time.time() + 80)
+                self.assertEqual(first["job_id"], second["job_id"])
+                self.assertEqual(first["state"], "preparing")
+                self.assertTrue(first["run_instance_id"])
+                self.assertEqual(first["run_instance_id"], runtime.instruments._control_owner)
+                self.assertEqual(self.request("status")["job_id"], first["job_id"])
+                for url, body in (
+                    ("jobs", dict(self.job, idempotency_key="busy")),
+                    (path + "disable", disable),
+                ):
+                    error = self.request(url, body, 409)
+                    self.assertEqual(error["error"]["code"], "RUNTIME_BUSY")
+                for future in (
+                    runtime.run_sequence(SequenceDocument()),
+                    runtime.disable_module(self.mid),
+                ):
+                    with self.assertRaises(InstrumentError) as exc:
+                        future.result(2)
+                    self.assertEqual(exc.exception.code, "RUNTIME_BUSY")
+            finally:
+                release.set()
+            self.assertEqual(self.finished(first)["state"], "completed")
+        settings = dict(idempotency_key="settings", settings=HALL["modules"][self.mid])
+        for action, body in (("settings", settings), ("disable", disable)):
+            with patch.object(runtime, "gui_dirty_modules", frozenset({self.mid, "other"})):
+                error = self.request(path + action, body, 409)["error"]
+                self.assertEqual(error["code"], "GUI_UNAPPLIED_EDITS")
+                self.assertEqual(error["details"], {"modules": [self.mid]})
+            with patch.object(runtime, "gui_dirty_modules", frozenset({"other"})):
+                report = self.request(path + action, body, 202)
+                self.assertEqual(report["state"], "preparing")
+                self.assertTrue(report["run_instance_id"])
+                result = self.finished(report)
+            self.assertEqual(result["state"], "completed", result)
+            self.assertIsNone(result["run_id"])
+            self.assertEqual(self.request(path + action, body), result)
+            if action == "settings":
+                self.assertEqual(
+                    self.request("capabilities")["modules"][0]["saved_settings"], body["settings"]
+                )
+        self.assertFalse(runtime.modules.records[self.mid].enabled)
+
+    def test_rejections_do_not_reserve_key_or_lease(self):
+        runtime = self.runtime
+        service = runtime.local_api.service
+        job = dict(self.job, idempotency_key="retry")
+
+        def rejected(code):
+            error = self.request("jobs", job, 409)["error"]
+            self.assertEqual(error["code"], code)
+            self.assertIsNone(runtime.run_instance_id)
+            self.assertIsNone(runtime.job_id)
+            self.assertEqual(runtime.phase, RuntimePhase.IDLE)
+            with closing(sqlite3.connect(service.db)) as db:
+                self.assertIsNone(db.execute("SELECT * FROM active_run").fetchone())
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT * FROM stage_keys WHERE key_sha256=?",
+                        (digest(job["idempotency_key"]),),
+                    ).fetchone()
+                )
+            return error
+
+        runtime.events.report(Severity.ERROR, "test", "FAULT", "fault")
+        try:
+            rejected("PREPARATION_ERROR")
+        finally:
+            runtime.events.resolve("test", "FAULT")
+        with patch.object(
+            runtime.instruments,
+            "ensure_run_ready",
+            side_effect=InstrumentError("offline", "OFFLINE"),
+        ):
+            rejected("OFFLINE")
+        with patch.object(runtime.instruments, "_event_response_target_locks", {"target"}):
+            rejected("EVENT_RESPONSE_LOCKED")
+        for obj, attr, value in (
+            (runtime, "_in_flight_manual_ops", 1),
+            (runtime, "_closing", True),
+            (runtime.instruments, "_control_owner", "manual"),
+        ):
+            with patch.object(obj, attr, value):
+                rejected("RUNTIME_BUSY")
+        with patch.object(runtime, "gui_dirty_modules", frozenset({"z", "a"})):
+            self.assertEqual(rejected("GUI_UNAPPLIED_EDITS")["details"], {"modules": ["a", "z"]})
+        with patch("labcontrol.api.service.module_digest", return_value="changed"):
+            rejected("APPROVAL_STALE")
+        with patch.object(
+            Review, "check_time", side_effect=ApiError("APPROVAL_EXPIRED", "expired", 409)
+        ):
+            rejected("APPROVAL_EXPIRED")
+        with patch.object(
+            service.approvals, "admit", side_effect=ApiError("RUNTIME_BUSY", "busy", 409)
+        ):
+            rejected("RUNTIME_BUSY")
+        self.assertIsNone(runtime.instruments._control_owner)
+        report = self.request("jobs", job, 202)
+        self.assertEqual(self.finished(report)["state"], "completed")
+
+    def test_pause_resume_stop(self):
+        runtime = self.runtime
+        entered, release = Event(), Future()
+
+        async def wait_for_control(*args):
+            entered.set()
+            await asyncio.wait_for(asyncio.wrap_future(release), 10)
+
+        job = dict(self.job, idempotency_key="controlled")
+        with patch.object(runtime.engine, "_execute_commands", side_effect=wait_for_control):
+            report = self.request("jobs", job, 202)
+            try:
+                self.assertTrue(entered.wait(5))
+                target = dict(
+                    run_instance_id=report["run_instance_id"],
+                    job_id=report["job_id"],
+                    ttl_seconds=5,
+                )
+                resume = dict(target, action="resume", idempotency_key="resume")
+                error = self.request("control", resume, 409)
+                self.assertEqual(error["error"]["code"], "INVALID_CONTROL_STATE")
+                pause = dict(target, action="pause", idempotency_key="pause")
+                self.assertEqual(self.request("control", pause)["phase"], "paused")
+                self.assertEqual(self.request("jobs", job, 202)["state"], "paused")
+                with patch("labcontrol.api.server.time", monotonic=lambda: -100):
+                    error = self.request("control", resume, 409)
+                    self.assertEqual(error["error"]["code"], "CONTROL_EXPIRED")
+                with patch.object(runtime.engine, "state", RunState.RUNNING):
+                    error = self.request("control", resume, 409)
+                    self.assertEqual(error["error"]["code"], "INVALID_CONTROL_STATE")
+                error = self.request("control", dict(resume, job_id="other"), 409)
+                self.assertEqual(error["error"]["code"], "RUN_TARGET_MISMATCH")
+                with patch.object(runtime.engine, "resume", wraps=runtime.engine.resume) as signal:
+                    result = self.request("control", resume)
+                    self.assertEqual(
+                        (result["action"], result["phase"], result["state"]),
+                        ("resume", "running", "completed"),
+                    )
+                    self.assertEqual(self.request("control", resume), result)
+                    signal.assert_called_once()
+                error = self.request("control", dict(resume, ttl_seconds=1), 409)
+                self.assertEqual(error["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT")
+                self.assertEqual(self.request("jobs", job, 202)["state"], "running")
+                stop = dict(target, action="stop", idempotency_key="stop")
+                self.assertEqual(self.request("control", stop)["phase"], "stopping")
+                self.assertEqual(self.request("jobs", job, 202)["state"], "stopping")
+            finally:
+                release.set_result(None)
+            self.assertEqual(self.finished(report)["state"], "stopped")
+            self.assertEqual(self.request("control", resume), result)
+
+    def test_stop_immediately_after_admission(self):
+        service = self.runtime.local_api.service
+        release = Event()
+        with patch.object(service, "recheck", side_effect=lambda _: release.wait(5)), patch.object(
+            self.runtime.engine, "run_plan"
+        ) as run:
+            report = self.request("jobs", dict(self.job, idempotency_key="early-stop"), 202)
+            try:
+                stop = dict(
+                    action="stop",
+                    ttl_seconds=5,
+                    idempotency_key="early",
+                    run_instance_id=report["run_instance_id"],
+                )
+                self.assertEqual(self.request("control", stop)["phase"], "stopping")
+            finally:
+                release.set()
+            self.assertEqual(self.finished(report)["state"], "stopped")
+            run.assert_not_awaited()
+
+    def test_restart_recovery(self):
+        service = self.runtime.local_api.service
+        with self.assertRaises(sqlite3.OperationalError):
+            RunApprovals(service.db)
+
+        async def interrupt(review):
+            if dispatched:
+                service.approvals.change(review, "dispatched")
+            self.runtime._end_sequence()
+
+        for dispatched in (False, True):
+            job = dict(self.job, idempotency_key=f"restart-{dispatched}")
+            with patch.object(service, "_execute", interrupt):
+                report = self.request("jobs", job, 202)
+                self.finished(report)
+            service.approvals.recover()
+            result = self.request("jobs/" + report["job_id"])
+            if dispatched:
+                self.assertEqual(result["state"], "result_unknown")
+                self.assertEqual(
+                    self.request("jobs", job, 409)["error"]["code"], "COMMAND_RESULT_UNKNOWN"
+                )
+            else:
+                self.assertEqual(result["state"], "cancelled_on_restart")
+                self.assertEqual(self.request("jobs", job), result)
+
+        resume = dict(
+            action="resume", run_instance_id="previous", ttl_seconds=5, idempotency_key="lost"
+        )
+        with closing(sqlite3.connect(service.db)) as db, db:
+            db.execute(
+                "INSERT INTO stage_keys VALUES(?,?,?,NULL)",
+                (digest("lost"), digest(["control", resume]), "lost"),
+            )
+            RunApprovals.record(
+                db, "lost", "dispatched", {"action": "resume", "state": "result_unknown"}
+            )
+        service.approvals.recover()
+        self.assertEqual(service.audit(1)["records"][0]["state"], "result_unknown")
+        self.assertEqual(
+            self.request("control", resume, 409)["error"]["code"], "COMMAND_RESULT_UNKNOWN"
+        )
+
+
 class ApiPolicyTests(unittest.TestCase):
 
     def test_review_preserves_non_ascii_module_settings(self):
@@ -1486,10 +1802,25 @@ class ApiPolicyTests(unittest.TestCase):
     def test_defaults_and_invalid_config(self):
         with tempfile.TemporaryDirectory() as root:
             config = write_simulated_configuration(Path(root))
-            self.assertEqual(load_config(config).api.local.mode, "off")
+            api = load_config(config).api
+            self.assertEqual(api.local.mode, "off")
+            self.assertEqual((api.job_ttl_seconds, api.approval_ttl_seconds), (300, 900))
             original = config.read_text(encoding="utf8")
+            config.write_text(
+                original
+                + '\n[api]\nlocal.mode="auto_run"\njob_ttl_seconds=900\napproval_ttl_seconds=1',
+                encoding="utf8",
+            )
+            api = load_config(config).api
+            self.assertEqual(api.local.mode, "auto_run")
+            self.assertEqual((api.job_ttl_seconds, api.approval_ttl_seconds), (900, 1))
             for option in [
-                'local.mode="auto_run"',
+                'local.mode="invalid"',
+                *(
+                    f"{field}={value}"
+                    for field in ("job_ttl_seconds", "approval_ttl_seconds")
+                    for value in ("0", "-1", "901", "true", "2.5", '"300"')
+                ),
                 'local.host="0.0.0.0"',
                 'local.token="abc"',
                 'inbox_directory="../bad"',
@@ -1498,7 +1829,7 @@ class ApiPolicyTests(unittest.TestCase):
                 "local.port=65536",
             ]:
                 config.write_text(original + "\n[api]\n" + option, encoding="utf8")
-                with self.assertRaises(ConfigurationError):
+                with self.subTest(option=option), self.assertRaises(ConfigurationError):
                     load_config(config)
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL")

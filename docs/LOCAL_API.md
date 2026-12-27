@@ -1,6 +1,6 @@
 # OpenLab Control 本机 API 试用说明
 
-默认关闭本机 API。启用 `preflight_only` 后，可在同一台电脑上验证 SEQ、保存草稿、读取运行状态和实验数据。该模式不会执行 SEQ。另选 `approval_required` 时，本机操作员可在 GUI 逐次批准运行或修改模块，可能改变仪表输出。持令牌的客户端可直接暂停、停止当前运行。主程序启动仍会按本机仪表配置正常连接和轮询。
+本机 API 默认为 `off`。`preflight_only` 支持验证 SEQ、保存草稿、读取运行状态和实验数据。`approval_required` 增加由本机 GUI 逐次批准的运行和模块写入。`auto_run` 允许持令牌的客户端直接执行这些写入，可在无 GUI 的运行时使用。两种写入模式都可能改变仪表输出。主程序启动仍会按本机仪表配置正常连接和轮询。
 
 ## 先用模拟环境验收
 
@@ -17,6 +17,10 @@ Remove-Item Env:QT_QPA_PLATFORM
 按仓库 README 完成环境配置。在 `configs/general.toml` 末尾加入下表。如已有该表，修改已有值。下面使用每次启动生成的令牌。
 
 ```toml
+[api]
+job_ttl_seconds = 300
+approval_ttl_seconds = 900
+
 [api.local]
 mode = "preflight_only"
 host = "127.0.0.1"
@@ -44,7 +48,7 @@ $job = @{
 Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Headers $headers -Body ($job | ConvertTo-Json)
 ```
 
-预检成功不保证仪表就绪。查看 `deferred_checks` 中待复核的模块配置、命令、扫描和软件限值。尚未启用的模块扫描暂按一次迭代计数，批准并启用后才会核实参数、总点数和步数。
+预检成功不保证仪表就绪。查看 `deferred_checks` 中待复核的模块配置、命令、扫描和软件限值。尚未启用的模块扫描暂按一次迭代计数，启用后才会核实参数、总点数和步数。
 
 通过 API 提交的 `Set Datafile` 路径必须以 `.dat` 结尾，扩展名不区分大小写。可选的 `ttl_seconds` 必须是正整数，当前同步预检和保存草稿只检查这个字段的格式。若本地模块设置文件损坏，`GET /capabilities` 返回 `500 INVALID_SAVED_SETTINGS`，可根据 `error.details.module_id` 定位需要修复的 `settings.toml`。
 
@@ -63,33 +67,45 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 - 如果在登记键之后未能记录最终结果，重试会返回 HTTP 409 和 `STAGE_RESULT_UNKNOWN`。先按返回的 `job_id` 查询作业并核对草稿目录，避免重复生成。键摘要和对应结果保存在 SQLite 中，重启后仍有效，独立于最近 5,000 条审计记录的保留上限。
 - 设置文件在登记键前校验格式和大小，校验失败可修改后沿用原键。保存时出现磁盘错误会返回 `500 STORAGE_ERROR`。已登记但无法确认发布结果的作业查询状态为 `result_unknown`。
 
-## 提交给本机操作员审核
+## 提交运行
 
-先在模拟环境使用。将 `[api.local]` 的 `mode` 改成 `"approval_required"`，重启 GUI，重新读取会话凭据。每个状态目录只能有一个审批实例。如模块状态未知或故障后仍占用资源，先在现场处理 `409 MANUAL_RECOVERY_REQUIRED`。
+先在模拟环境使用。将 `[api.local]` 的 `mode` 改成所需的写入模式，重启并重新读取会话凭据。每个状态目录只能有一个写入实例。如模块状态未知或故障后仍占用资源，先在现场处理 `409 MANUAL_RECOVERY_REQUIRED`。
 
-将已预检的原始 JSON 的 `action` 改为 `"run"`，为本次运行分配新的 `Idempotency-Key` 请求头或 `idempotency_key` 字段，向 `POST /jobs` 提交。审批有效期 `ttl_seconds` 从提交算起，默认及上限均为 900 秒。批准后仍须在有效期内启动，运行中不会因审批过期而停止。
+将已预检的原始 JSON 的 `action` 改为 `"run"`，为本次运行分配新的 `Idempotency-Key` 请求头或 `idempotency_key` 字段，向 `POST /jobs` 提交。运行和独立模块写入的默认有效期由 `[api]` 配置。`auto_run` 使用 `job_ttl_seconds`（默认 300），`approval_required` 使用 `approval_ttl_seconds`（默认 900），均须为 1 至 900 的整数。请求可用 `ttl_seconds` 覆盖，最多 900 秒。从提交算起，须在期限内启动，运行中不会因过期而停止。
+
+### 本机审批（approval_required）
 
 1. 响应 `202 awaiting_approval` 带有 `job_id` 和 Unix 秒数 `expires_at`。等待审批时不占用控制权，`run_instance_id` 为空。运行和独立模块写入共用一个审批名额。
 2. 在本机对话框检查主 SEQ、子文件、指纹、执行顺序、待复核项、目标设置及当前确认状态。对话框列出将因停用或 Apply 而丢失未应用编辑的模块。勾选确认后点击 **Approve and Run**，关闭或点击 **Reject** 即拒绝。控制繁忙、其他启用模块有未应用编辑或批准时出现未提示的编辑会拒绝批准。
-3. 通过 `GET /jobs/{job_id}` 查询。准备时取得独占控制权和 `run_instance_id`，复核配置、模块及子文件。按 `ordered_execution_plan` 依次停用、启用、按 VISA 迁移顺序 Apply。每次 Apply 后保存模块的 `settings.toml`。使用冻结的 SEQ 和子文件复核就绪状态、命令和扫描参数，软件限值必须有模块确认的有效值。通过后才启动 SEQ。运行目录创建后可按 `run_id` 查询数据。
-4. 网络超时只重发完全相同的请求和键。重启审批实例后，派发前中断的作业为 `cancelled_on_restart`，已派发且缺少终态的作业为 `result_unknown`。后者重试返回 `409 COMMAND_RESULT_UNKNOWN`，须在现场核查仪表状态和数据，禁止换键自动重试。
+### 自动运行（auto_run）
+
+通过预检和实时就绪检查后直接返回 `202 preparing`，此时已取得独占控制权。可立即用响应中的 `run_instance_id` 停止作业。无需 GUI 确认，两种模式都禁止通过 HTTP 批准或拒绝作业。
+
+任一启用模块有未应用的 GUI 编辑时，运行请求返回 `409 GUI_UNAPPLIED_EDITS`，详见 `error.details.modules`。独立写入只检查目标模块。先在 GUI 处理编辑。受理前因编辑、控制繁忙（`RUNTIME_BUSY`）或就绪检查失败而拒绝时，原键仍可使用。
+
+### 执行、查询和重试
+
+通过 `GET /jobs/{job_id}` 查询。进入准备阶段后，两种模式都复核配置、模块及子文件。按 `ordered_execution_plan` 依次停用、启用、按 VISA 迁移顺序 Apply。每次 Apply 后保存模块的 `settings.toml`。使用冻结的 SEQ 和子文件复核就绪状态、命令和扫描参数，软件限值必须有模块确认的有效值。通过后才启动 SEQ。运行目录创建后可按 `run_id` 查询数据。
+
+网络超时只重发完全相同的请求和键，未结束返回 202，已结束返回 200。重启后，派发前中断的作业为 `cancelled_on_restart`，已派发且缺少终态的作业为 `result_unknown`。后者重试返回 `409 COMMAND_RESULT_UNKNOWN`，须在现场核查仪表状态和数据，禁止换键自动重试。
 
 首次硬件操作前必须提交派发记录。没有模块变更时在启动 SEQ 前提交。准备出错立即停止，不回滚，查看 `completed_steps`、`failed_step`、`mutated_modules` 和 `unknown_state_modules`。出现 `MODULE_SETTINGS_SAVE_FAILED` 时，`hardware_applied=true`、`disk_persisted=false`，硬件已应用但磁盘未更新，须在现场核对。
 
 ### 独立模块操作
 
-`POST /modules/{module_id}/enable`、`/disable`、`/settings` 均需本机 GUI 审批，沿用上述幂等键、有效期、查询和恢复规则。请求体可传 `module_version` 和 `ttl_seconds`。启用不会自动 Apply。设置端点要求模块已启用，另须传完整的 `settings` 对象。检查版本、可配置性、TOML 和 VISA 资源，成功后不启动 SEQ。
+`POST /modules/{module_id}/enable`、`/disable`、`/settings` 沿用上述模式、幂等键、有效期、查询和恢复规则。请求体可传 `module_version` 和 `ttl_seconds`。启用不会自动 Apply。设置端点要求模块已启用，另须传完整的 `settings` 对象。检查版本、可配置性、TOML 和 VISA 资源，成功后不启动 SEQ。
 
-### 暂停和停止
+### 暂停、恢复和停止
 
-仅在 `approval_required` 下，向 `POST /control` 发送下例格式的请求。使用 `GET /status` 的当前 `run_instance_id`，可附加该运行的 `job_id` 交叉核对。必须提供幂等键和 1 至 900 秒的整数有效期。下例为格式示意。
+两种写入模式都可向 `POST /control` 发送下例格式的请求。使用 `GET /status` 的当前 `run_instance_id`，可附加该运行的 `job_id` 交叉核对。必须提供幂等键和 1 至 900 秒的整数有效期。
 
 ```json
 {"action":"pause","run_instance_id":"<active-run>","ttl_seconds":10,"idempotency_key":"<new-uuid>"}
 ```
 
-- `pause` 仅限 running，冻结调度和判稳计时，模块输出仍活跃。恢复请在本机 GUI 操作，API 的 `resume` 返回 403。
-- `stop` 允许 preparing、starting、running 和 paused。两种操作均无需弹窗，不向系统仪表发送 Set 或 Hold。200 响应含本次控制的独立 `job_id`、`action`、`state`、`run_instance_id` 和 `phase`。停止请求已受理时仍可能正在清理。
+- `pause` 仅限 running，冻结调度和判稳计时，模块输出仍活跃。
+- `resume` 仅在 `auto_run` 下且运行时与引擎均为 paused 时可用。`approval_required` 返回 403，须在本机 GUI 恢复。
+- `stop` 允许 preparing、starting、running 和 paused。控制操作无需弹窗，不向系统仪表发送 Set 或 Hold。200 响应含本次控制的独立 `job_id`、`action`、`state`、`run_instance_id` 和 `phase`。停止请求已受理时仍可能正在清理。
 - 目标不符、状态不允许或超时分别返回 409 和 `RUN_TARGET_MISMATCH`、`INVALID_CONTROL_STATE` 或 `CONTROL_EXPIRED`。仅用原键原请求重试，不会重复执行。上述写入在 `preflight_only` 下均返回 403。
 
 ## 查询和数据读取
@@ -98,7 +114,7 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 | --- | --- |
 | GET /status、GET /capabilities | 仪表、模块、采样状态和静态配置摘要 |
 | GET /events?active_only=false&limit=100 | 进程内最近 500 条事件或变更，默认只列活动告警 |
-| POST /jobs、GET /jobs/{job_id} | 预检、草稿、提交本机审批及查询作业 |
+| POST /jobs、GET /jobs/{job_id} | 预检、草稿、提交运行及查询作业 |
 | GET /audit?limit=100 | SQLite WAL 保存最近 5,000 条作业记录，含预检失败 |
 | GET /runs?limit=50、GET /runs/{run_id} | 运行目录与可下载文件，后续页传入 cursor |
 | GET /runs/{run_id}/data/summary?file=sample.dat&tail=20 | DAT 表头、列名、已提交行数与最多 200 行末尾记录 |
@@ -116,5 +132,5 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 - 可选的 `[api]` 字段包括 `sequence_directories`、`inbox_directory`、`state_directory`、`max_body_bytes` 和固定为 false 的 `allow_external_seq_paths`。默认目录依次为 sequences 与 examples、sequences/inbox、.openlab_api。请求上限 1 MiB，最多 16 个子文件、8 层调用、10 万扫描点、20 万步。预检在 HTTP 工作线程检查 5 秒预算，无法强制中断单次阻塞的文件操作。
 - 只在可信本机目录试用。Windows 对下载及子序列读取核对最终句柄，对会话凭据使用创建时私有 DACL。草稿和 SQLite 目录依赖本机文件系统权限，尚未完成所有并发路径替换攻击场景的验证。
-- 未实现自动运行、通过 API 恢复、远程审批、Relay 或 MCP。不要直接复制 RFC 中包含这些选项的完整 TOML。关闭时设为 `mode = "off"` 后重启。
+- Relay、远程审批和可选的轻量 MCP 适配器留待 Phase 2。不要直接复制 RFC 中包含这些选项的完整 TOML。关闭时设为 `mode = "off"` 后重启。
 - 配套 [OpenLab Skill](../skills/openlab-local/SKILL.md) 随源码提供，不会安装到用户全局目录。
