@@ -34,7 +34,7 @@ token_file = "reviewer.token"
 
 用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 分别生成独立凭据，安全分发给相应进程。令牌限 32–256 个无空白可打印 ASCII 字符。每项选用 `token_env` 或 `token_file`。保护配置、令牌文件和存储目录，仅允许运行 Relay 的账户写入。启动命令为 `python tools/relay_server.py --config relay.toml`。每个存储目录只运行一个实例。
 
-跨主机使用受信任证书和 TLS 1.2+。反代保留 `/agent/v1/` 和 `/api/v1/` 路径、Authorization、Range 和 X-File-* 等请求头，转发明确的 Content-Length，禁用缓存和重定向，超时设为大于 30 秒。默认请求上限为 1 MiB。
+未配置 TLS 时，Relay 仅允许监听 `127.0.0.1`、`::1` 或 `localhost`。跨主机使用受信任证书和 TLS 1.2+。反代保留 `/agent/v1/` 和 `/api/v1/` 路径、Authorization、Range 和 X-File-* 等请求头，转发明确的 Content-Length，禁用缓存和重定向，超时设为大于 30 秒。默认请求上限为 1 MiB。
 
 ## 连接站点
 
@@ -65,7 +65,11 @@ upload_raw_module_settings = false
 | control | 暂停、恢复和停止指定运行 |
 | approve | 转发独立签名的批准或拒绝 |
 
-心跳超时后 `/status` 返回最后状态和 `online: false`。状态和能力缓存在内存中。同步文件和删除记录保存在磁盘及 `relay.sqlite`，离线仍可查询 `/runs`、DAT 摘要及按代际续传文件。下载续传带 `Range` 和原 `If-Range`，收到 412 时从头读取。其余实时请求离线返回 `503 STATION_OFFLINE`，不会等待重连后补发。
+心跳超时后 `/status` 返回最后状态和 `online: false`。状态和能力缓存在内存中。在线站点的能力摘要变化后，`/capabilities` 在新快照到达前返回 `503 CAPABILITIES_STALE`。离线时仍可查看最后的快照。其余实时请求离线返回 `503 STATION_OFFLINE`，不会等待重连后补发。
+
+同步文件和删除记录保存在磁盘及 `relay.sqlite`，离线仍可查询 `/runs`、DAT 摘要及按代际续传文件。Relay 首次访问旧版存储中的文件时，会按数据库中的代际为磁盘文件名添加 `.g<generation>` 后缀。API 路径保持不变。
+
+尚未上传完毕的文件每次最多下载 1 MiB。收到 `206` 和 `X-Next-Offset` 时，用该偏移量设置 `Range: bytes=<offset>-`，并将原 ETag 作为 `If-Range` 续传。下载或 DAT 摘要返回 412 时，重新读取新一代文件。
 
 收到 504 或连接中断时，操作可能已派发。核对作业，仅用原请求和原幂等键重试。遇到 `409 COMMAND_RESULT_UNKNOWN` 时停止自动重试，现场核实。
 
@@ -88,6 +92,8 @@ body["signature"] = signature
 在截止时间前用审批客户端令牌将 `body` 作为 JSON 发往站点基址的 `POST /jobs/{job_id}/{decision}`。站点校验签名、指纹、时限和 nonce。本机 HTTP 不提供审批端点。
 
 ## MCP stdio
+
+适配器的 HTTP 地址只接受数字回环地址 `127.0.0.1` 或 `[::1]`，不接受 `http://localhost`。其他地址须使用 HTTPS。
 
 让 MCP 客户端以 `python tools/openlab_mcp.py` 启动子进程，通过进程环境设置 `OPENLAB_API_URL`、`OPENLAB_API_TOKEN` 和可选的 `OPENLAB_API_TIMEOUT`（秒，默认 35）。仅传入该客户端所需权限的令牌，不传审批密钥、审批令牌或 agent 凭据。也可指定参数。
 

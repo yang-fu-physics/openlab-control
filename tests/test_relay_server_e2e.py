@@ -9,7 +9,10 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
+import ssl
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +20,7 @@ from contextlib import closing
 from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from labcontrol.config import load_config
 from labcontrol.models import RuntimePhase, Severity
@@ -25,6 +28,8 @@ from labcontrol.runtime import RuntimeService
 from tests.configuration_fixtures import ROOT, write_simulated_configuration
 from tools.relay_server import (
     ClientTokenConfig,
+    Error,
+    Handler,
     RelayServer,
     RelayServerConfig,
     load_relay_server_config,
@@ -40,6 +45,14 @@ BASE = "/api/v1/stations/lab_1"
 AGENT_BASE = "/agent/v1/stations/lab_1"
 MODULE = "tutorial_resistance"
 WAIT = "T Wait For 30.0 secs\nT End Sequence\n"
+
+
+def final_headers(data):
+    return {
+        "X-EOF": "true",
+        "X-Final-Size": str(len(data)),
+        "X-Final-Sha256": hashlib.sha256(data).hexdigest(),
+    }
 
 
 class RelayFixture(unittest.TestCase):
@@ -338,11 +351,7 @@ class RelayTests(RelayFixture):
         self.assertTrue(self.agent("/state", state, method="PUT")["need_capabilities"])
         self.agent("/capabilities", caps, method="PUT")
         self.assertFalse(self.agent("/state", state, method="PUT")["need_capabilities"])
-        self.assertTrue(
-            self.agent("/state", dict(state, capabilities_sha256="0" * 64), method="PUT")[
-                "need_capabilities"
-            ]
-        )
+        self.assertEqual(self.request("/capabilities"), caps)
         for action in ("run", "stage", "preflight"):
             self.request("/jobs", dict(action=action), 403, token=READ, code="SCOPE_FORBIDDEN")
         for path in ("/modules/demo/settings", "/control", "/jobs/key/approve"):
@@ -360,6 +369,22 @@ class RelayTests(RelayFixture):
         )
         self.request("/jobs", {}, 413, headers={"Content-Length": "1048577"}, code="BODY_TOO_LARGE")
 
+    def test_mode_switch_waits_for_new_capabilities(self):
+        old = {"mode": "approval_required"}
+        new = {"mode": "auto_run"}
+        self.agent("/capabilities", old, method="PUT")
+        sha = hashlib.sha256(b'{"mode":"auto_run"}').hexdigest()
+        state = dict(status={}, mode="auto_run", capabilities_sha256=sha)
+        self.assertTrue(self.agent("/state", state, method="PUT")["need_capabilities"])
+        self.request("/capabilities", status=503, code="CAPABILITIES_STALE")
+        self.agent("/state", dict(status={}), method="PUT")
+        self.request("/capabilities", status=503, code="CAPABILITIES_STALE")
+        self.wait_for(lambda: not self.request("/status")["online"])
+        self.assertEqual(self.request("/capabilities"), old)
+        self.agent("/state", state, method="PUT")
+        self.agent("/capabilities", new, method="PUT")
+        self.assertEqual(self.request("/capabilities"), new)
+
     def append(self, path, data, generation=1, offset=0, status=200, code=None, **headers):
         fields = {
             "X-File-Generation": str(generation),
@@ -369,6 +394,129 @@ class RelayTests(RelayFixture):
             **headers,
         }
         return self.agent(path + "/append", data, status, headers=fields, code=code)
+
+    def test_append_reads_prefix_only_once_after_restart(self):
+        path = "/runs/run/files/x.dat"
+        data = b""
+        original_open = Path.open
+
+        def track_reads(path, mode):
+            stream = original_open(path, mode)
+            stream.read = Mock(wraps=stream.read)
+            reads.append(stream.read)
+            return stream
+
+        for restart in (False, True):
+            if restart:
+                self.relay.close()
+                self.start_relay()
+            reads = []
+            with patch.object(Path, "open", track_reads):
+                for chunk in (b"a", b"bb", b"ccc"):
+                    self.append(path, chunk, offset=len(data))
+                    data += chunk
+                self.append(
+                    path, b"x", 1, len(data), 400, "FINAL_CHECKSUM_MISMATCH", **final_headers(data)
+                )
+                if restart:
+                    self.append(path, b"!", offset=len(data), **final_headers(data + b"!"))
+                self.assertEqual(sum(read.call_count for read in reads), int(restart))
+        self.assertFalse(self.relay.storage.digests)
+        self.assertEqual(self.request(path)[0], data + b"!")
+
+    def test_resume_untagged_generation_after_upgrade(self):
+        path = "/runs/run/files/x.dat"
+        self.append(path, b"old", generation=3)
+        self.relay.close()
+        folder = self.config.storage_dir / "files/lab_1/run"
+        (folder / "x.dat.g3").rename(folder / "x.dat")
+        self.start_relay()
+        self.append(path, b"!", 3, 3, **final_headers(b"old!"))
+        data, headers = self.request(path)
+        self.assertEqual((data, headers["ETag"]), (b"old!", '"g3"'))
+
+    def test_final_generation_only_accepts_matching_confirmation(self):
+        path = "/runs/run/files/x.dat"
+        final = final_headers(b"abc")
+        self.append(path, b"abc", **final)
+        self.assertTrue(self.append(path, b"", offset=3, **final)["eof"])
+        for chunk, offset, fields in (
+            (b"d", 3, final_headers(b"abcd")),
+            (b"", 3, {}),
+            (b"", 2, final),
+            (b"", 3, final_headers(b"xyz")),
+        ):
+            result = self.append(path, chunk, 1, offset, 409, "STALE_GENERATION", **fields)
+            self.assertEqual((result["expected_generation"], result["expected_offset"]), (2, 0))
+        self.assertEqual(self.request(path)[0], b"abc")
+
+    def test_active_download_cap_and_resume(self):
+        path = "/runs/run/files/x.dat"
+        block = b"x" * 1048576
+        self.append(path, block)
+        self.append(path, b"end", offset=len(block))
+        data, headers = self.request(path, status=206)
+        self.assertEqual(data, block)
+        self.assertEqual(headers["Content-Range"], "bytes 0-1048575/1048579")
+        self.assertEqual(headers["X-Next-Offset"], "1048576")
+        resume = {"Range": "bytes=1048576-", "If-Range": headers["ETag"]}
+        self.assertEqual(self.request(path, status=206, headers=resume)[0], b"end")
+
+    def test_slow_finalized_download_does_not_block_replacement(self):
+        path = "/runs/run/files/x.dat"
+        data = b"x" * 131072
+        self.append(path, data, **final_headers(data))
+        paused, resume = threading.Event(), threading.Event()
+        end_headers = Handler.end_headers
+
+        def pause_download(handler):
+            end_headers(handler)
+            if handler.command == "GET":
+                paused.set()
+                resume.wait(5)
+
+        with patch.object(Handler, "end_headers", pause_download), ThreadPoolExecutor(2) as pool:
+            download = pool.submit(self.request, path)
+            try:
+                self.assertTrue(paused.wait(2))
+                pool.submit(self.append, path, b"new", 2).result(2)
+            finally:
+                resume.set()
+            body, headers = download.result(2)
+        self.assertEqual((body, headers["ETag"]), (data, '"g1"'))
+        self.assertEqual(self.request(path)[0], b"new")
+
+    def test_failed_commit_preserves_generation_on_replace_and_delete(self):
+        path = "/runs/run/files/x.dat"
+        self.append(path, b"old", **final_headers(b"old"))
+        connect = sqlite3.connect
+
+        def deny_commit(database):
+            db = connect(database)
+            db.set_authorizer(
+                lambda action, arg, *_: sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT"
+                else sqlite3.SQLITE_OK
+            )
+            return db
+
+        with (
+            patch("tools.relay_server.sqlite3.connect", deny_commit),
+            self.assertLogs(level="ERROR"),
+        ):
+            self.append(path, b"new", 2, status=500, code="STORAGE_ERROR")
+            self.agent(path + "?generation=1", method="DELETE", status=500, code="STORAGE_ERROR")
+        body, headers = self.request(path)
+        self.assertEqual((body, headers["ETag"]), (b"old", '"g1"'))
+
+    def test_generation_file_rejects_hard_links(self):
+        folder = self.config.storage_dir / "files/lab_1/run"
+        folder.mkdir(parents=True)
+        target = self.root / "target"
+        target.write_bytes(b"original")
+        (folder / "x.dat.g1").hardlink_to(target)
+        self.append("/runs/run/files/x.dat", b"bad", status=403, code="FILE_FORBIDDEN")
+        self.assertEqual(target.read_bytes(), b"original")
 
     def test_generations_tombstone_restart_and_ranges(self):
         path = "/runs/run/files/rawdata/x.rawdata"
@@ -406,7 +554,9 @@ class RelayTests(RelayFixture):
             )
         self.agent(path + "?generation=1", status=409, method="DELETE", code="STALE_GENERATION")
         self.assertTrue(self.agent(path + "?generation=2", method="DELETE")["deleted"])
-        self.assertFalse((self.config.storage_dir / "files/lab_1/run/rawdata/x.rawdata").exists())
+        folder = self.config.storage_dir / "files/lab_1/run/rawdata"
+        self.assertFalse(list(folder.glob("x.rawdata*")))
+        self.assertFalse(self.relay.storage.digests)
         self.relay.close()
         self.start_relay()
         self.request(path, status=404)
@@ -417,6 +567,23 @@ class RelayTests(RelayFixture):
             self.assertEqual(conflict["expected_offset"], 0)
         self.append(path, b"fresh", 3)
         self.assertEqual(self.request(path)[0], b"fresh")
+
+    def test_summary_checks_generation_and_incomplete_multiline_rows(self):
+        path = "/runs/a/files/x.dat"
+        summary = "/runs/a/data/summary?file=x.dat"
+        data = b'[Header]\n[Data]\na,b\n1,2\n"three\nfour'
+        self.append(path, data)
+        for field in ("If-Range", "If-Match"):
+            self.request(summary, status=412, code="STALE_GENERATION", headers={field: '"g2"'})
+        result = self.request(summary, headers={"If-Match": '"g1"'})
+        self.assertEqual(result["tail"], [["1", "2"]])
+        self.assertEqual(result["committed_rows"], 1)
+        self.append(path, b'",5\n', offset=len(data))
+        self.assertEqual(self.request(summary)["tail"][-1], ["three\nfour", "5"])
+        self.append(path, data, 2, **final_headers(data))
+        self.request(summary, status=400, code="INVALID_REQUEST")
+        self.append(path, b'[Header]\n[Data]\na,b\n"bad"x,2\n', 3)
+        self.request(summary, status=400, code="INVALID_REQUEST")
 
     def test_dat_policy_and_cursor(self):
         for bad in (
@@ -486,6 +653,75 @@ class RelayTests(RelayFixture):
         self.agent("/state", dict(status={}), method="PUT")
         self.agent("/commands/next?wait=0", status=204)
 
+    def test_new_poll_retires_previous_poll_while_online(self):
+        self.agent("/state", dict(status={}), method="PUT")
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.agent, "/commands/next?wait=10", status=204)
+            self.wait_for(lambda: self.relay.stations["lab_1"].poll_epoch == 1, timeout=1)
+            second = pool.submit(self.agent, "/commands/next?wait=10")
+            self.assertIsNone(first.result(1))
+            self.assertTrue(self.request("/status")["online"])
+            waiting = pool.submit(self.request, "/jobs/demo")
+            command = second.result(1)["command"]
+            self.assertEqual(command["payload"], {"job_id": "demo"})
+            self.agent("/commands/" + command["command_id"] + "/result", dict(status=200, body={}))
+            self.assertEqual(waiting.result(1), {})
+
+    def test_forward_saturation_leaves_room_for_agent(self):
+        self.relay.close()
+        self.start_relay(offline_threshold_seconds=30)
+        self.agent("/state", dict(status={}), method="PUT")
+        with ThreadPoolExecutor(16) as pool:
+            waiting = [pool.submit(self.request, "/events") for _ in range(16)]
+            self.wait_for(lambda: len(self.relay.stations["lab_1"].commands) == 16, timeout=3)
+            start = time.monotonic()
+            self.request("/control", {}, 503, code="SERVER_BUSY")
+            self.assertTrue(self.agent("/state", dict(status={}), method="PUT")["ok"])
+            for _ in waiting:
+                key = self.agent("/commands/next")["command"]["command_id"]
+                self.agent(f"/commands/{key}/result", dict(status=200, body={"events": []}))
+            for future in waiting:
+                self.assertEqual(future.result(1), {"events": []})
+            self.assertLess(time.monotonic() - start, 2)
+
+    def test_overload_skips_tls_handshake_and_handles_disconnected_tcp(self):
+        tls = Mock(spec=ssl.SSLSocket)
+        tcp = Mock(spec=socket.socket)
+        tcp.sendall.side_effect = OSError("disconnected")
+        with patch.object(self.relay, "clients", set(range(64))):
+            self.relay.process_request(tls, None)
+            self.relay.process_request(tcp, None)
+        tls.sendall.assert_not_called()
+        tls.close.assert_called_once()
+        self.assertIn(b"503 Service Unavailable", tcp.sendall.call_args.args[0])
+        tcp.close.assert_called_once()
+
+    def test_disconnected_windows_client_still_detaches(self):
+        request = Mock(spec=socket.socket)
+        request.shutdown.side_effect = OSError("not connected")
+        with (
+            patch.object(self.relay, "clients", {request}),
+            patch("tools.relay_server.os") as platform,
+            patch("tools.relay_server.socket.close") as close,
+        ):
+            platform.name = "nt"
+            self.relay.close()
+        request.detach.assert_called_once()
+        close.assert_called_once_with(request.detach.return_value)
+
+    def test_early_denial_handles_disconnect_without_raw_tls_shutdown(self):
+        for kind in (ssl.SSLSocket, socket.socket):
+            handler = Mock(command="PUT", server=self.relay, connection=Mock(spec=kind))
+            handler.dispatch.side_effect = Error(401, "UNAUTHORIZED", "Denied")
+            handler.connection.shutdown.side_effect = OSError("not connected")
+            handler.rfile.read1.side_effect = OSError("disconnected")
+            Handler.do_GET(handler)
+            if kind is ssl.SSLSocket:
+                handler.connection.shutdown.assert_not_called()
+                handler.rfile.read1.assert_called_once()
+            else:
+                handler.connection.shutdown.assert_called_once_with(socket.SHUT_WR)
+
     def test_timeout_drops_command_and_shutdown_wakes_waiters(self):
         self.relay.close()
         self.start_relay(command_timeout_seconds=0.1)
@@ -520,6 +756,9 @@ class RelayTests(RelayFixture):
             self.assertFalse(self.relay.clients)
 
     def test_config(self):
+        with self.assertRaisesRegex(ValueError, "Configure TLS to bind a non-loopback host"):
+            RelayServerConfig(host="0.0.0.0")
+        RelayServerConfig(host="0.0.0.0", tls_cert="cert.pem", tls_key="key.pem")
         (self.root / "key").write_text(READ, encoding="ascii")
         for suffix, raw in (
             (

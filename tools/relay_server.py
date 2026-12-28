@@ -6,6 +6,7 @@ import argparse
 import csv
 import hashlib
 import hmac
+import io
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ import time
 import tomllib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -91,6 +92,8 @@ class RelayServerConfig:
             raise ValueError("Use distinct tokens for each station and client")
         if bool(self.tls_cert) != bool(self.tls_key):
             raise ValueError("Configure both tls_cert and tls_key")
+        if not self.tls_cert and self.host not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("Configure TLS to bind a non-loopback host")
         for seconds in (self.offline_threshold_seconds, self.command_timeout_seconds):
             if not math.isfinite(seconds) or seconds <= 0:
                 raise ValueError("Expected a positive finite timeout")
@@ -161,6 +164,7 @@ class Station:
         self.last_heartbeat_at = None
         self.state = {}
         self.capabilities = self.capabilities_sha256 = None
+        self.expected_capabilities_sha256 = None
         self.commands: dict[str, Command] = {}
 
     def online(self):
@@ -204,8 +208,11 @@ class Station:
                 self.cancel()
             self.last_heartbeat_at = time.monotonic()
             self.state = state
-            need = self.capabilities is None or self.capabilities_sha256 != state.get(
-                "capabilities_sha256"
+            if "capabilities_sha256" in state:
+                self.expected_capabilities_sha256 = state["capabilities_sha256"]
+            need = (
+                self.capabilities is None
+                or self.capabilities_sha256 != self.expected_capabilities_sha256
             )
             return dict(ok=True, need_capabilities=need)
 
@@ -234,6 +241,8 @@ class Station:
     def poll(self, wait):
         deadline = time.monotonic() + min(max(wait, 0), 30)
         with self.condition:
+            self.poll_epoch += 1
+            self.condition.notify_all()
             epoch = self.poll_epoch
             while not self.closing and epoch == self.poll_epoch:
                 if self.online():
@@ -276,7 +285,7 @@ class Station:
         return {"ok": True}
 
 
-def check_component(part):
+def check_component(parent, part):
     if (
         not part
         or part.endswith((" ", "."))
@@ -288,6 +297,25 @@ def check_component(part):
         )
     ):
         raise Error(403, "FILE_FORBIDDEN", "Invalid file path")
+    path = parent / part
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or (
+            not stat.S_ISDIR(info.st_mode)
+            and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
+        )
+    ):
+        raise Error(403, "FILE_FORBIDDEN", "Unsafe file path")
+    return path
+
+
+def generation_path(path, generation):
+    return check_component(path.parent, f"{path.name}.g{generation}")
 
 
 def metadata(row):
@@ -313,6 +341,7 @@ class Storage:
         self.database = self.root / "relay.sqlite"
         self.lock = threading.Lock()
         self.files = WeakValueDictionary()
+        self.digests = {}
         with closing(sqlite3.connect(self.database)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(
@@ -360,21 +389,7 @@ class Storage:
         parts = ["files", sid, run, *name.split("/")]
         path = self.root
         for part in parts:
-            check_component(part)
-            path /= part
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                continue
-            if (
-                stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                or (
-                    not stat.S_ISDIR(info.st_mode)
-                    and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)
-                )
-            ):
-                raise Error(403, "FILE_FORBIDDEN", "Unsafe file path")
+            path = check_component(path, part)
         if path.suffix.lower() not in (".dat", ".seq", ".json", ".rawdata"):
             raise Error(403, "FILE_FORBIDDEN", "Unsupported file type")
         with self.lock:
@@ -386,14 +401,36 @@ class Storage:
                                 AND rel_path=?""",
                 key,
             ).fetchone()
+            # Adopt files written before generation suffixes on first access.
+            if row and not row["deleted"] and path.is_file():
+                current = generation_path(path, row["generation"])
+                if not current.exists():
+                    path.rename(current)
             yield db, path, row
 
-    def read(self, key, reader):
+    def read(self, key, headers, *, tail=None):
         with self.file(key) as (_, path, row):
             if not row or row["deleted"]:
                 raise Error(404, "FILE_NOT_FOUND", "Unknown file")
+            meta = metadata(row)
+            for field in ("If-Range", "If-Match"):
+                if field in headers and headers.get_all(field) != [meta["etag"]]:
+                    raise Error(412, "STALE_GENERATION", "File has been replaced")
+            path = generation_path(path, meta["generation"])
+            size = meta["committed_bytes"]
+            if tail is not None:
+                with path.open("rb") as stream:
+                    return {**meta, **summary(stream, size, tail, eof=meta["eof"])}
+            start, end = byte_range(headers, size)
+            if meta["eof"]:
+                return meta, start, end, path.open("rb")
+            end = min(end, start + 1048576)
             with path.open("rb") as stream:
-                return reader(stream, metadata(row))
+                stream.seek(start)
+                data = stream.read(end - start)
+                if len(data) != end - start:
+                    raise OSError("Incomplete committed slice")
+            return meta, start, end, io.BytesIO(data)
 
     def update(self, key, generation, *, chunk=None, headers=None):
         with self.file(key) as (db, path, row):
@@ -406,18 +443,30 @@ class Storage:
                     expected_offset=row["offset"],
                 )
             deleted = chunk is None
+            same = row and row["generation"] == generation
+            obsolete = None
+            if row and not row["deleted"] and (deleted or not same):
+                obsolete = generation_path(path, row["generation"])
             if deleted:
-                path.unlink(missing_ok=True)
                 offset, sha, eof = 0, "", False
                 result = dict(ok=True, deleted=True, generation=generation)
             else:
                 offset = number(headers.get("X-Offset", ""))
-                same = row and row["generation"] == generation
-                if same and row["deleted"]:
+                eof = headers.get("X-EOF") == "true"
+                if same and (row["deleted"] or row["eof"]):
+                    if (
+                        row["eof"]
+                        and offset == row["offset"]
+                        and not chunk
+                        and eof
+                        and headers.get("X-Final-Size") == str(offset)
+                        and headers.get("X-Final-Sha256", "").lower() == row["sha256"]
+                    ):
+                        return dict(ok=True, generation=generation, offset=offset, eof=True)
                     raise Error(
                         409,
                         "STALE_GENERATION",
-                        "Generation deleted",
+                        "Generation deleted" if row["deleted"] else "Generation already finalized",
                         expected_generation=generation + 1,
                         expected_offset=0,
                     )
@@ -432,10 +481,11 @@ class Storage:
                     )
                 if headers.get("X-EOF") not in ("true", "false"):
                     raise Error(400, "INVALID_REQUEST", "Invalid X-EOF")
-                eof = headers["X-EOF"] == "true"
-                # Check the prospective digest before truncating a valid generation.
-                digest = hashlib.sha256()
-                if offset:
+                path = generation_path(path, generation)
+                # Hash a candidate copy so failed writes and commits leave retries intact.
+                cached = self.digests.get(path)
+                digest = cached.copy() if cached else hashlib.sha256()
+                if offset and not cached:
                     with path.open("rb") as stream:
                         remaining = offset
                         while remaining:
@@ -444,6 +494,7 @@ class Storage:
                                 raise OSError("Incomplete stored file")
                             digest.update(block)
                             remaining -= len(block)
+                    self.digests[path] = digest.copy()
                 digest.update(chunk)
                 sha = digest.hexdigest()
                 if eof and (
@@ -464,10 +515,38 @@ class Storage:
                     "INSERT OR REPLACE INTO synced_files VALUES(?,?,?,?,?,?,?,?,?)",
                     (*key, generation, offset, sha, eof, deleted, time.time()),
                 )
+            if not deleted:
+                if eof:
+                    self.digests.pop(path, None)
+                else:
+                    self.digests[path] = digest
+            if obsolete is not None:
+                self.digests.pop(obsolete, None)
+                # Windows may still have a reader on the previous generation.
+                with suppress(OSError):
+                    obsolete.unlink(missing_ok=True)
             return result
 
 
-def summary(stream, size, tail):
+def byte_range(headers, size):
+    ranges = headers.get_all("Range", [])
+    if not ranges:
+        return 0, size
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", ranges[0])
+    if len(ranges) > 1 or not match or not any(match.groups()):
+        raise Error(416, "INVALID_RANGE", "Expected one byte range", size=size)
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        end = min(size, int(last) + 1) if last else size
+    else:
+        start, end = max(0, size - int(last)), size
+    if start >= end:
+        raise Error(416, "INVALID_RANGE", "Range outside committed bytes", size=size)
+    return start, end
+
+
+def summary(stream, size, tail, *, eof):
     header = []
     while stream.tell() < min(size, 1048576):
         raw = stream.readline(min(65537, size - stream.tell()))
@@ -481,27 +560,34 @@ def summary(stream, size, tail):
         raise Error(422, "NOT_MEASUREMENT_DAT", "Expected a DAT header")
 
     def lines():
-        nonlocal length
+        nonlocal length, exhausted
         while stream.tell() < size:
             raw = stream.readline(min(65537, size - stream.tell()))
             length += len(raw)
             if length > 65536:
                 raise Error(422, "ROW_TOO_LONG", "DAT record exceeds 64 KiB")
             if not raw.endswith(b"\n"):
-                return
+                break
             yield raw.decode("utf8")
+        exhausted = True
 
     length = 0
+    exhausted = False
     reader = csv.reader(lines(), strict=True)
     columns = next(reader, None)
     if not columns:
         raise Error(422, "NOT_MEASUREMENT_DAT", "Expected DAT columns")
     length = count = 0
     rows = deque(maxlen=tail)
-    for row in reader:
-        length = 0
-        count += 1
-        rows.append(row)
+    try:
+        for row in reader:
+            length = 0
+            count += 1
+            rows.append(row)
+    except csv.Error:
+        # An active upload may end inside a quoted multiline record.
+        if eof or not exhausted:
+            raise
     return dict(header_lines=header, columns=columns, committed_rows=count, tail=list(rows))
 
 
@@ -512,6 +598,7 @@ class RelayServer(HTTPServer):
         self.config = config
         self.stations = {sid: Station(sid, config) for sid in config.agent_tokens}
         self.storage = Storage(config.storage_dir)
+        self.forward_slots = threading.BoundedSemaphore(16)
         self.clients = set()
         self.lock = threading.Lock()
         if ":" in config.host:
@@ -539,13 +626,13 @@ class RelayServer(HTTPServer):
                     lambda future: future.result()
                 )
                 return
-        try:
-            request.settimeout(0.05)
-            request.sendall(
-                b"HTTP/1.0 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n"
-            )
-        finally:
-            self.shutdown_request(request)
+        if not isinstance(request, ssl.SSLSocket):
+            with suppress(OSError):
+                request.settimeout(0.05)
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n"
+                )
+        self.shutdown_request(request)
 
     def handle_client(self, request, address):
         try:
@@ -571,13 +658,12 @@ class RelayServer(HTTPServer):
         self.server_close()
         with self.lock:
             for request in self.clients:
-                try:
+                with suppress(OSError):
                     request.shutdown(socket.SHUT_RDWR)
-                    if os.name == "nt":
-                        # Wake pending Winsock selects even with makefile references.
+                if os.name == "nt":
+                    # Wake pending Winsock selects even with makefile references.
+                    with suppress(OSError):
                         socket.close(request.detach())
-                except OSError as exc:
-                    logging.debug("Relay socket already disconnected: %s", exc)
         self.pool.shutdown()
 
 
@@ -720,6 +806,14 @@ class Handler(BaseHTTPRequestHandler):
                     with station.condition:
                         if station.capabilities is None:
                             raise offline()
+                        if (
+                            station.online()
+                            and station.expected_capabilities_sha256 is not None
+                            and station.capabilities_sha256 != station.expected_capabilities_sha256
+                        ):
+                            raise Error(
+                                503, "CAPABILITIES_STALE", "Station capabilities update in progress"
+                            )
                         return 200, station.capabilities
                 case ["runs"]:
                     return 200, storage.runs(
@@ -734,21 +828,26 @@ class Handler(BaseHTTPRequestHandler):
                     if not name.lower().endswith(".dat"):
                         raise Error(403, "FILE_FORBIDDEN", "Expected a DAT file")
                     tail = number(query.get("tail", "20"), 0, 200)
-
-                    def read_summary(stream, meta):
-                        return {**meta, **summary(stream, meta["committed_bytes"], tail)}
-
-                    return 200, storage.read((sid, run, name), read_summary)
+                    return 200, storage.read((sid, run, name), self.headers, tail=tail)
                 case ["runs", run, "files", *parts]:
-                    return storage.read((sid, run, "/".join(parts)), self.download)
+                    return self.download((sid, run, "/".join(parts)))
         with station.condition:
             if not station.online():
                 raise offline()
         if self.command == "GET":
             client.require("read")
+
+        def forward(kind, payload):
+            if not self.server.forward_slots.acquire(blocking=False):
+                raise Error(503, "SERVER_BUSY", "Too many in-flight station requests")
+            try:
+                return station.forward(kind, payload)
+            finally:
+                self.server.forward_slots.release()
+
         match self.command, route:
             case "GET", ["jobs", key]:
-                return station.forward("get_job", dict(job_id=key))
+                return forward("get_job", dict(job_id=key))
             case "GET", [("events" | "audit") as kind]:
                 payload = dict(limit=number(query.get("limit", "100"), 1, 500))
                 if kind == "events":
@@ -756,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                     if active not in ("true", "false"):
                         raise Error(400, "INVALID_QUERY", "Invalid active_only")
                     payload["active_only"] = active == "true"
-                return station.forward("get_" + kind, payload)
+                return forward("get_" + kind, payload)
             case "POST", ["jobs", key, ("approve" | "reject") as decision]:
                 client.require("approve")
                 data = self.json_body()
@@ -766,22 +865,22 @@ class Handler(BaseHTTPRequestHandler):
                     decision,
                 ):
                     raise Error(400, "INVALID_JOB", "Approval does not match route")
-                return station.forward("remote_decide", data)
+                return forward("remote_decide", data)
             case "POST", ["jobs"]:
                 data = self.write_body()
                 action = data.get("action")
                 if action not in ("preflight", "stage", "run"):
                     raise Error(400, "INVALID_JOB", "Invalid job action")
                 client.require("write" if action == "run" else action)
-                return station.forward("submit_job", data)
+                return forward("submit_job", data)
             case "POST", ["modules", key, ("enable" | "disable" | "settings") as action]:
                 client.require("write")
-                return station.forward(
+                return forward(
                     "submit_module", dict(module_id=key, action=action, body=self.write_body())
                 )
             case "POST", ["control"]:
                 client.require("control")
-                return station.forward("control", self.write_body())
+                return forward("control", self.write_body())
         raise Error(404, "NOT_FOUND", "Unknown client route")
 
     def write_body(self):
@@ -793,46 +892,32 @@ class Handler(BaseHTTPRequestHandler):
             body["idempotency_key"] = keys[0]
         return body
 
-    def download(self, stream, meta):
-        for key in ("If-Range", "If-Match"):
-            if key in self.headers and self.headers.get_all(key) != [meta["etag"]]:
-                raise Error(412, "STALE_GENERATION", "File has been replaced")
-        size = end = meta["committed_bytes"]
-        start = 0
-        ranges = self.headers.get_all("Range", [])
-        if ranges:
-            match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", ranges[0])
-            if len(ranges) > 1 or not match or not any(match.groups()):
-                raise Error(416, "INVALID_RANGE", "Expected one byte range", size=size)
-            first, last = match.groups()
-            if first:
-                start = int(first)
-                if last:
-                    end = min(end, int(last) + 1)
-            else:
-                start = max(0, size - int(last))
-            if start >= end:
-                raise Error(416, "INVALID_RANGE", "Range outside committed bytes", size=size)
-        stream.seek(start)
-        self.send_response(206 if ranges else 200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(end - start))
-        self.send_header("ETag", meta["etag"])
-        self.send_header("X-File-Generation", str(meta["generation"]))
-        self.send_header("X-Committed-Bytes", str(size))
-        if ranges:
-            self.send_header("Content-Range", f"bytes {start}-{end-1}/{size}")
-        if end < size:
-            self.send_header("X-Next-Offset", str(end))
-        self.end_headers()
-        remaining = end - start
-        while remaining:
-            block = stream.read(min(65536, remaining))
-            if not block:
-                raise ConnectionError("Incomplete committed file")
-            self.wfile.write(block)
-            remaining -= len(block)
+    def download(self, key):
+        meta, start, end, stream = self.server.storage.read(key, self.headers)
+        with stream:
+            if meta["eof"]:
+                stream.seek(start)
+            size = meta["committed_bytes"]
+            partial = "Range" in self.headers or end < size
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start))
+            self.send_header("ETag", meta["etag"])
+            self.send_header("X-File-Generation", str(meta["generation"]))
+            self.send_header("X-Committed-Bytes", str(size))
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end-1}/{size}")
+            if end < size:
+                self.send_header("X-Next-Offset", str(end))
+            self.end_headers()
+            remaining = end - start
+            while remaining:
+                block = stream.read(min(65536, remaining))
+                if not block:
+                    raise ConnectionError("Incomplete committed file")
+                self.wfile.write(block)
+                remaining -= len(block)
 
     def do_GET(self):
         self.body_read = False
@@ -863,9 +948,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.body_read and self.command in ("POST", "PUT"):
             # Send early denials immediately. Closing with unread input can reset
             # the connection on Windows before the client receives the response.
-            self.connection.shutdown(socket.SHUT_WR)
-            self.connection.settimeout(0.05)
-            self.rfile.read1(min(self.server.config.max_body_bytes, 65536))
+            with suppress(OSError):
+                if not isinstance(self.connection, ssl.SSLSocket):
+                    self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(0.05)
+                self.rfile.read1(min(self.server.config.max_body_bytes, 65536))
 
     do_PUT = do_POST = do_DELETE = do_GET
 

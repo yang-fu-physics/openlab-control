@@ -159,13 +159,10 @@ class Bridge:
             or re.search(r"[\s\\]", url)
             or not (
                 self.url.scheme == "https"
-                or (
-                    self.url.scheme == "http"
-                    and self.url.hostname in ("127.0.0.1", "::1", "localhost")
-                )
+                or (self.url.scheme == "http" and self.url.hostname in ("127.0.0.1", "::1"))
             )
         ):
-            raise ValueError("Expected HTTPS or loopback HTTP API URL")
+            raise ValueError("Expected HTTPS or numeric loopback HTTP API URL")
         if not re.fullmatch(r"[!-~]{32,256}", token):
             raise ValueError("Invalid API token")
         if not math.isfinite(timeout) or timeout <= 0:
@@ -228,7 +225,7 @@ class Bridge:
         key = message["id"]
         if self.token in str(key):
             return failure(None, -32600, "Invalid Request")
-        params = message.get("params", {})
+        params = {} if message.get("params") is None else message["params"]
         if not isinstance(params, dict):
             return failure(key, -32602, "Invalid params")
         match message["method"]:
@@ -246,8 +243,9 @@ class Bridge:
             case "tools/list":
                 result = {"tools": TOOLS}
             case "tools/call":
+                arguments = {} if params.get("arguments") is None else params["arguments"]
                 try:
-                    result = self.call(params.get("name"), params.get("arguments", {}))
+                    result = self.call(params.get("name"), arguments)
                 except ValueError:
                     return failure(key, -32602, "Invalid tool name or arguments")
             case _:
@@ -279,8 +277,10 @@ def main(argv=None):
         )
         bridge = Bridge(args.url, token, args.timeout)
     except (ValueError, OSError, KeyError):
-        parser.error("Invalid API URL, timeout or token source")
+        parser.error("Invalid API URL, timeout or token source. HTTP requires 127.0.0.1 or [::1]")
     for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
         try:
             message = json.loads(line.decode())
         except (ValueError, RecursionError):

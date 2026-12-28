@@ -45,7 +45,7 @@ class MCPTests(RelayFixture):
 
     def rpc(self, method, params=None, *, notification=False, error=None):
         self.serial += 1
-        message = dict(jsonrpc="2.0", method=method, params=params or {})
+        message = dict(jsonrpc="2.0", method=method, params=params)
         if not notification:
             message["id"] = self.serial
         self.process.stdin.write(json.dumps(message).encode() + b"\n")
@@ -172,6 +172,27 @@ class MCPTests(RelayFixture):
         self.start(module=True)
         self.connect(f"http://127.0.0.1:{self.relay.server_port}{BASE}", CLIENT, use_file=True)
         self.exercise()
+
+    def test_blank_lines_and_null_parameters(self):
+        self.connect(f"http://127.0.0.1:{self.relay.server_port}{BASE}", CLIENT)
+        self.process.stdin.write(b"\n \t\r\n")
+        self.assertEqual(self.rpc("ping", None), {})
+        result = self.rpc("tools/call", dict(name="openlab_get_status", arguments=None))
+        self.assertFalse(result["isError"])
+        self.assertFalse(json.loads(result["content"][0]["text"])["online"])
+        self.rpc("ping", [], error=-32602)
+        self.rpc("tools/call", dict(name="openlab_get_status", arguments=[]), error=-32602)
+
+    def test_plain_http_rejects_localhost(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(SCRIPT), "--url", "http://localhost:18765/api/v1"],
+            env={**os.environ, "OPENLAB_API_TOKEN": LOCAL},
+            input=b"",
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"127.0.0.1", result.stderr)
 
     def test_redirect_size_parse_and_token_redaction(self):
         paths = []
