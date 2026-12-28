@@ -453,10 +453,11 @@ class Storage:
             else:
                 offset = number(headers.get("X-Offset", ""))
                 eof = headers.get("X-EOF") == "true"
-                if same and (row["deleted"] or row["eof"]):
+                expected = row["offset"] if same else 0
+                if same and (row["deleted"] or (row["eof"] and offset >= expected)):
                     if (
                         row["eof"]
-                        and offset == row["offset"]
+                        and offset == expected
                         and not chunk
                         and eof
                         and headers.get("X-Final-Size") == str(offset)
@@ -470,7 +471,6 @@ class Storage:
                         expected_generation=generation + 1,
                         expected_offset=0,
                     )
-                expected = row["offset"] if same else 0
                 if offset != expected:
                     raise Error(
                         409,
@@ -599,6 +599,7 @@ class RelayServer(HTTPServer):
         self.stations = {sid: Station(sid, config) for sid in config.agent_tokens}
         self.storage = Storage(config.storage_dir)
         self.forward_slots = threading.BoundedSemaphore(16)
+        self.max_clients = max(64, len(self.stations) + 64)
         self.clients = set()
         self.lock = threading.Lock()
         if ":" in config.host:
@@ -613,13 +614,15 @@ class RelayServer(HTTPServer):
             self.socket = context.wrap_socket(
                 self.socket, server_side=True, do_handshake_on_connect=False
             )
-        self.pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="OpenLabRelayHTTP")
+        self.pool = ThreadPoolExecutor(
+            max_workers=max(32, len(self.stations) + 32), thread_name_prefix="OpenLabRelayHTTP"
+        )
         self.thread = threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
 
     def process_request(self, request, address):
         with self.lock:
-            if len(self.clients) < 64:
+            if len(self.clients) < self.max_clients:
                 self.clients.add(request)
                 request.settimeout(35)
                 self.pool.submit(self.handle_client, request, address).add_done_callback(

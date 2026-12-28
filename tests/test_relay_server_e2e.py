@@ -22,6 +22,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from labcontrol.api.relay_client import OpenLabRelayClient
 from labcontrol.config import load_config
 from labcontrol.models import RuntimePhase, Severity
 from labcontrol.runtime import RuntimeService
@@ -435,15 +436,39 @@ class RelayTests(RelayFixture):
         data, headers = self.request(path)
         self.assertEqual((data, headers["ETag"]), (b"old!", '"g3"'))
 
+    def test_restarted_client_confirms_finalized_file_without_rewriting(self):
+        self.start()
+        path = "/runs/run/files/x.dat"
+        data = b"abcdefghi"
+        service = self.runtime.api_service
+        OpenLabRelayClient(service, chunk_bytes=3)._upload("run", "x.dat", 1, data, False)
+
+        restarted = OpenLabRelayClient(service, chunk_bytes=3)
+        with patch.object(restarted, "_request", wraps=restarted._request) as send:
+            restarted._upload("run", "x.dat", 1, data, False)
+        self.assertEqual([call.args[3] for call in send.call_args_list], [data[:3], b""])
+        state = restarted._uploads["run", "x.dat"]
+        self.assertEqual((state.generation, state.offset, state.eof_sent), (1, len(data), True))
+        body, headers = self.request(path)
+        self.assertEqual((body, headers["ETag"]), (data, '"g1"'))
+
+        changed = b"abcdefgHi"
+        OpenLabRelayClient(service, chunk_bytes=3)._upload("run", "x.dat", 1, changed, False)
+        body, headers = self.request(path)
+        self.assertEqual((body, headers["ETag"]), (changed, '"g2"'))
+
     def test_final_generation_only_accepts_matching_confirmation(self):
         path = "/runs/run/files/x.dat"
         final = final_headers(b"abc")
         self.append(path, b"abc", **final)
         self.assertTrue(self.append(path, b"", offset=3, **final)["eof"])
+        result = self.append(path, b"", 1, 2, 409, "OFFSET_MISMATCH", **final)
+        self.assertEqual((result["expected_generation"], result["expected_offset"]), (1, 3))
         for chunk, offset, fields in (
             (b"d", 3, final_headers(b"abcd")),
             (b"", 3, {}),
-            (b"", 2, final),
+            (b"", 4, final),
+            (b"", 3, {**final, "X-Final-Size": "4"}),
             (b"", 3, final_headers(b"xyz")),
         ):
             result = self.append(path, chunk, 1, offset, 409, "STALE_GENERATION", **fields)
@@ -667,6 +692,38 @@ class RelayTests(RelayFixture):
             self.agent("/commands/" + command["command_id"] + "/result", dict(status=200, body={}))
             self.assertEqual(waiting.result(1), {})
 
+    def test_station_long_polls_leave_room_for_heartbeat_and_result(self):
+        self.relay.close()
+        tokens = {"lab_1": AGENT} | {f"lab_{i}": secrets.token_hex(24) for i in range(2, 33)}
+        self.start_relay(agent_tokens=tokens, offline_threshold_seconds=30)
+        stations = self.relay.stations.values()
+        with ThreadPoolExecutor(33) as pool:
+            polls = {
+                sid: pool.submit(
+                    self.request,
+                    "/commands/next?wait=8",
+                    base=f"/agent/v1/stations/{sid}",
+                    token=token,
+                    status=200 if sid == "lab_1" else 204,
+                )
+                for sid, token in tokens.items()
+            }
+            try:
+                self.wait_for(lambda: all(s.poll_epoch for s in stations), timeout=3)
+                start = time.monotonic()
+                self.assertTrue(self.agent("/state", dict(status={}), method="PUT")["ok"])
+                waiting = pool.submit(self.request, "/events")
+                key = polls["lab_1"].result(1)["command"]["command_id"]
+                self.agent(f"/commands/{key}/result", dict(status=200, body={"events": []}))
+                self.assertEqual(waiting.result(1), {"events": []})
+                self.assertLess(time.monotonic() - start, 2)
+            finally:
+                for station in stations:
+                    with station.condition:
+                        station.cancel()
+            for poll in polls.values():
+                poll.result(2)
+
     def test_forward_saturation_leaves_room_for_agent(self):
         self.relay.close()
         self.start_relay(offline_threshold_seconds=30)
@@ -688,7 +745,7 @@ class RelayTests(RelayFixture):
         tls = Mock(spec=ssl.SSLSocket)
         tcp = Mock(spec=socket.socket)
         tcp.sendall.side_effect = OSError("disconnected")
-        with patch.object(self.relay, "clients", set(range(64))):
+        with patch.object(self.relay, "clients", set(range(self.relay.max_clients))):
             self.relay.process_request(tls, None)
             self.relay.process_request(tcp, None)
         tls.sendall.assert_not_called()
