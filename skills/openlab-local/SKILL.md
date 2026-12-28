@@ -5,9 +5,11 @@ description: 在 OpenLab Control 本机 API 上查询仪表与模块能力、预
 
 # OpenLab 本机操作
 
-只用用户指定的本机实例。默认地址为 `http://127.0.0.1:18765/api/v1`。使用 Python 标准库 `http.client.HTTPConnection` 直连，不转发代理或重定向。请求携带 `Authorization: Bearer <token>`。从配置指定的环境变量、独立文件或当前实例的私有会话文件读取令牌，不要输出凭据。
+只用用户指定的实例。本机默认地址为 `http://127.0.0.1:18765/api/v1`。使用 Python 标准库 `http.client.HTTPConnection` 直连，不转发代理或重定向。请求携带 `Authorization: Bearer <token>`。从配置指定的环境变量、独立文件或当前实例的私有会话文件读取令牌，不要输出凭据。
 
-先读 `GET /capabilities` 和 `GET /status`，核对模式、控制面板角色、单位、限值、版本、启用状态和告警。默认只做预检、保存草稿或查询数据。Relay 和可选的轻量 MCP 适配器留待 Phase 2。
+用户指定 Relay 时，使用 `https://<host>/api/v1/stations/{station_id}` 作为基址，使用验证证书的 `HTTPSConnection` 和该站点的客户端令牌，沿用相同的 HTTP 接口。离线时仅查询缓存和同步数据。审批由独立审批人完成，不读取审批密钥。详见 [Relay 与 MCP](../../docs/RELAY_AND_MCP.md)。
+
+先读 `GET /capabilities` 和 `GET /status`，核对模式、控制面板角色、单位、限值、版本、启用状态和告警。默认只做预检、保存草稿或查询数据。
 
 ## 编写 SEQ
 
