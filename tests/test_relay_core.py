@@ -35,7 +35,7 @@ from labcontrol.api.sanitize import (
     sanitize_text,
 )
 from labcontrol.config import load_config
-from labcontrol.models import RunState, RuntimePhase
+from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.runtime import RuntimeService
 from tests.configuration_fixtures import write_simulated_configuration
 
@@ -194,6 +194,67 @@ class RelayServiceTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertIsNone(self.runtime.instruments._control_owner)
         return self.runtime.api_service.job(report["job_id"], "relay")
+
+    def test_remark_is_private_throughout_run(self):
+        service = self.start(relay="auto_run")
+        runtime = self.runtime
+        entered, release = Event(), asyncio.Event()
+        execute = runtime.engine._execute_command
+
+        async def capture_step(command, path):
+            await execute(command, path)
+            if command.type.value == "remark":
+                runtime.logger.write_system_row({}, runtime.progress.step_path)
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+
+        job = dict(JOB, sequence_text="T Remark secret-note\nT Measure\nT End Sequence\n")
+        with patch.object(runtime.engine, "_execute_command", side_effect=capture_step):
+            report = service.submit(job, channel="relay")
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertIn("secret-note", runtime.progress.message)
+                for view in (service.runtime_snapshot(True, "relay"), service.job(report["job_id"], "relay")):
+                    for field in ("message", "step_path"):
+                        self.assertIn("[REDACTED_REMARK]", view["progress"][field])
+                    self.assertNotIn("secret-note", str(view))
+            finally:
+                runtime._loop.call_soon_threadsafe(release.set)
+                result = self.finished(report)
+        self.assertEqual(result["state"], "completed")
+        events = service.events(False, 100, "relay")["events"]
+        self.assertNotIn("secret-note", str(events))
+        self.assertIn("REMARK", {e["code"] for e in events})
+        paths = runtime.logger.paths
+        for path, project in (
+            (paths.event_file, build_events_sanitized_dat),
+            (paths.data_file, sanitize_dat_bytes),
+            (paths.sequence_snapshot, lambda raw: build_sequence_sanitized_seq(raw.decode())),
+        ):
+            raw = path.read_bytes()
+            self.assertIn(b"secret-note", raw)
+            clean = project(raw)
+            self.assertNotIn(b"secret-note", clean)
+            self.assertIn(b"[REDACTED_REMARK]", clean)
+
+    def test_system_address_in_relay_views(self):
+        service = self.start()
+        address = "GPIB0::17"
+        first, *others = service.config.instrument_instances
+        first = replace(first, address=address, panels=tuple(
+            replace(panel, display_name=address) for panel in first.panels
+        ))
+        service.config = replace(service.config, instrument_instances=(first, *others))
+        self.runtime.events.report(Severity.INFO, "test", "MESSAGE", address)
+        self.runtime.progress.message = address
+        self.assertIn(address, str(service.capabilities()[0]["panels"]))
+        for view in (
+            service.events(False, 10, "relay"),
+            service.runtime_snapshot(True, "relay"),
+            service.capabilities("relay")[0],
+        ):
+            self.assertNotIn(address, str(view))
+            self.assertIn("[REDACTED_VISA]", str(view))
 
     def test_relay_only_and_subsequence_privacy(self):
         service = self.start(relay="preflight_only", secret=False)
@@ -380,7 +441,7 @@ class RelayServiceTests(unittest.TestCase):
         for expires_at in (time.time() - 1, report["expires_at"] + 1):
             with self.error(409, "APPROVAL_EXPIRED"):
                 self.decide(self.signed(report, expires_at=expires_at))
-        result = self.decide(signed)
+        result = self.decide(dict(signed, signature=signed["signature"].upper()))
         self.assertEqual(result["state"], "preparing")
         self.assertTrue(result["run_instance_id"])
         self.assertFalse(service._pending_reviews)
@@ -572,6 +633,47 @@ class RelayViewTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(sanitize_text(path, project_root=self.root), "[REDACTED_PATH]")
         self.assertEqual(sanitize_text("Set 5 K/min, COMPACT 3.0"), "Set 5 K/min, COMPACT 3.0")
+
+    def test_quoted_paths_and_calls(self):
+        for path in (
+            r"C:\Lab Data\Project Alpha\John Smith Sample 1.dat",
+            r"\\lab\sample, private notes.dat",
+            "/home/user/John Smith, Sample 1.dat",
+        ):
+            self.assertEqual(sanitize_text(f'read "{path}" at 5 K'), 'read "[REDACTED_PATH]" at 5 K')
+        seq = 'T Call Sequence "../secret.seq"\n' + r'T Call Sequence "C:\Lab\sequences\my sub.seq"'
+        self.assertEqual(
+            build_sequence_sanitized_seq(seq, project_root=Path(r"C:\Lab")),
+            b"T Call Sequence [REDACTED_PATH]\nT Call Sequence sequences/my sub.seq\n",
+        )
+
+    def test_display_text_redaction_preserves_identifiers(self):
+        text = "COM7 /tmp/secret"
+        command = dict(command_id="COM7", label=text, description=text, fields=[
+            dict(name="COM7", label=text, description=text, default=text),
+            dict(name="count", default=12),
+        ])
+        caps = dict(
+            self.caps,
+            panels=[dict(panel_id="COM7", instrument_id="COM7", control_id="COM7",
+                         display_name=text, reading=dict(key="COM7", display_name=text))],
+            instrument_sequence_commands=[command],
+            modules=[dict(id="COM7", template_id="COM7", version="COM7", name=text,
+                          sequence_commands=[command])],
+        )
+        for view in (sanitize_capabilities(caps), sanitize_status(caps)):
+            self.assertNotIn("/tmp/secret", str(view))
+            panel = view["panels"][0]
+            module = view["modules"][0]
+            self.assertEqual(module["name"], "[REDACTED_VISA] [REDACTED_PATH]")
+            for key in ("panel_id", "instrument_id", "control_id"):
+                self.assertEqual(panel[key], "COM7")
+            for key in ("id", "template_id", "version"):
+                self.assertEqual(module[key], "COM7")
+            for row in (module["sequence_commands"][0], view["instrument_sequence_commands"][0]):
+                self.assertEqual(row["command_id"], "COM7")
+                self.assertEqual(row["fields"][0]["name"], "COM7")
+                self.assertEqual(row["fields"][1]["default"], 12)
 
     def test_paths_preserve_units_and_adjacent_readings(self):
         for text, expected in (

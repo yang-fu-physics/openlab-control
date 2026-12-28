@@ -93,6 +93,7 @@ class ModuleWindow(QDialog):
         self.descriptor = descriptor
         self._allow_close = False
         self._dirty = False
+        self._imported = False
         self.ui_api = ModuleUIAPI(self, resources=resources)
         self._has_frontend = (descriptor.path / "frontend.py").is_file()
         frontend_class: type[Any] = _GenericFrontend
@@ -194,7 +195,8 @@ class ModuleWindow(QDialog):
         self.frontend.load(deepcopy(dict(settings)))
         self._baseline_settings = self.settings()
         self._dirty = mark_unapplied
-        if mark_unapplied and unapplied_message is None and not module_settings_equal(
+        self._imported = mark_unapplied and unapplied_message is None
+        if self._imported and not module_settings_equal(
             settings, self._baseline_settings
         ):
             self.message_label.setText("Imported settings changed by frontend — not applied")
@@ -255,9 +257,13 @@ class ModuleWindow(QDialog):
     def has_unapplied_edits(self) -> bool:
         return self._dirty or self.settings() != self._baseline_settings
 
+    def has_user_edits(self) -> bool:
+        return self._imported or self.settings() != self._baseline_settings
+
     def mark_applied(self) -> None:
         self._baseline_settings = self.settings()
         self._dirty = False
+        self._imported = False
         self.message_label.setText("Settings applied")
 
     def update_runtime(

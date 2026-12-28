@@ -360,21 +360,22 @@ class Preflight:
         if issues:
             raise ApiError("INVALID_MODULE_COMMAND", " / ".join(issues))
         limits = spec.point_limits
-        if limits and limits.setting:
+        if limits:
             settings = self.modules[key]["confirmed_settings"]
-            if not self.frozen and any(
-                step["module_id"] == key for step in self.plan["ordered_apply_steps"]
-            ):
-                self.deferred.add(f"limit:{key}.{limits.setting}")
-                return count
-            if not settings or limits.setting not in settings:
-                raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
-            try:
-                cap = float(parse_si_quantity(settings[limits.setting], spec.point_unit))
-            except ValueError as exc:
-                raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting) from exc
-            if not math.isfinite(cap) or cap <= 0:
-                raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
+            if limits.setting:
+                if not self.frozen and any(
+                    step["module_id"] == key for step in self.plan["ordered_apply_steps"]
+                ):
+                    self.deferred.add(f"limit:{key}.{limits.setting}")
+                    return count
+                if not settings or limits.setting not in settings:
+                    raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
+                try:
+                    cap = float(parse_si_quantity(settings[limits.setting], spec.point_unit))
+                except ValueError as exc:
+                    raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting) from exc
+                if not math.isfinite(cap) or cap <= 0:
+                    raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
             low, high, _ = resolve_module_point_bounds(spec, settings)
             if spec.kind != "scan" and limits.field not in p:
                 raise ApiError("SOFTWARE_LIMIT_UNCONFIRMED", limits.setting)
@@ -393,7 +394,8 @@ class Preflight:
     @staticmethod
     def check_points(values, key, unit, low, high):
         for value in values:
-            if not low <= float(parse_si_quantity(value, unit)) <= high:
+            point = float(parse_si_quantity(value, unit))
+            if (low is not None and point < low) or (high is not None and point > high):
                 raise ApiError("SOFTWARE_LIMIT_EXCEEDED", key)
 
     def verify_generated_points(self, plan):

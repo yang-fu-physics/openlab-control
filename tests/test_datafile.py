@@ -1442,6 +1442,23 @@ role = "none"
                 [notice.event.code for notice in safe_notices if not notice.is_resolution],
             )
 
+    def test_external_datafile_under_runs_protects_only_managed_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = load_config(write_simulated_configuration(Path(temp)))
+            logger = DatRunLogger(config, EventManager())
+            root = logger.open_run("live.seq", "T End Sequence\n").directory.parent
+            try:
+                for name in ("sample.dat", "custom/sample.dat", "20260101_000000_old/sample.dat"):
+                    target = root / name
+                    logger.set_datafile(str(target), "create", allow_external=True)
+                    self.assertTrue(target.is_file())
+                old = root / "20260101_000000_old"
+                (old / "sequence.seq").write_text("T End Sequence\n")
+                with self.assertRaisesRegex(ValueError, "another managed run"):
+                    logger.set_datafile(str(old / "experiment.dat"), "create", allow_external=True)
+            finally:
+                logger.close()
+
     def test_invalid_mode_and_schema_mismatch_preserve_existing_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             temp_root = Path(temp)

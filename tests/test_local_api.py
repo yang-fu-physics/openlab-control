@@ -81,6 +81,14 @@ class ApiFixture(unittest.TestCase):
             )
         cls.port = cls.runtime.local_api.server_port
 
+    def fail_missing_subsequence(self):
+        doc = SequenceDocument([Command(CommandType.CALL_SEQUENCE, {"path": "missing.seq"})])
+        self.assertEqual(self.runtime.run_sequence(doc).result(5), RunState.FAULTED)
+        self.assertTrue(any(
+            e.code == "SEQUENCE_NOT_FOUND" and e.resolved_at
+            for e in self.runtime.events.recent_events(10)
+        ))
+
     def request(self, path, body=None, status=200, headers=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=8)
         try:
@@ -207,6 +215,26 @@ class LocalApiTests(ApiFixture):
             self.runtime.disable_module(mid).result(5)
         self.assertIsNone(self.request("capabilities")["modules"][0]["last_applied_request"])
 
+    def test_plain_scan_enforces_hardware_maximum(self):
+        mid = "tutorial_resistance"
+        self.runtime.enable_module(mid).result(10)
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        self.runtime.apply_module_settings(mid, HALL["modules"][mid]).result(5)
+        record = self.runtime.modules.records[mid]
+        specs = tuple(
+            replace(s, point_unit="A", point_limits=ModulePointLimitSpec(maximum=0.1))
+            if s.kind == "scan" else s for s in record.sequence_commands
+        )
+        with patch.object(record, "sequence_commands", specs):
+            job = dict(HALL, sequence_text=(
+                'T Module Scan "tutorial_resistance" "scan_current" '
+                '{"points":[0.1,0.2],"settle_seconds":0}\nT End Scan\nT End Sequence\n'
+            ))
+            error = self.request("jobs", job, 422)["error"]
+            self.assertEqual(error["code"], "SOFTWARE_LIMIT_EXCEEDED")
+            job["sequence_text"] = job["sequence_text"].replace("0.2", "0.05")
+            self.assertEqual(self.request("jobs", job)["scan_points"], 2)
+
     def test_invalid_late_scan_prevents_first_apply(self):
         runtime = self.runtime
         doc = SequenceDocument(
@@ -216,16 +244,21 @@ class LocalApiTests(ApiFixture):
             ]
         )
         with patch.object(runtime.modules, "apply_settings") as apply:
-            try:
-                result = runtime.run_sequence(doc, {"a": {}}, apply_modules=("a",)).result(3)
-                self.assertEqual(result, RunState.FAULTED)
-                apply.assert_not_awaited()
-                self.assertEqual(self.request("status")["phase"], "idle")
-            finally:
-                resolved = runtime.events.resolve(
-                    "sequence", "INVALID_SEQUENCE_PARAMETER", CommandType.SCAN_TEMPERATURE.value
-                )
-                self.assertIsNotNone(resolved)
+            result = runtime.run_sequence(doc, {"a": {}}, apply_modules=("a",)).result(3)
+            self.assertEqual(result, RunState.FAULTED)
+            apply.assert_not_awaited()
+            self.assertEqual(self.request("status")["phase"], "idle")
+            self.assertFalse(any(e.source == "sequence" for e in runtime.events.active_events()))
+
+    def test_apply_and_run_after_invalid_sequence(self):
+        mid = "tutorial_resistance"
+        self.runtime.enable_module(mid).result(10)
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        self.fail_missing_subsequence()
+        result = self.runtime.run_sequence(
+            SequenceDocument([Command(CommandType.MEASURE)]), HALL["modules"], apply_modules=(mid,)
+        ).result(12)
+        self.assertEqual(result, RunState.COMPLETED)
 
     def test_large_scan_executes_from_one_validated_plan(self):
         runtime = self.runtime
@@ -684,6 +717,11 @@ class ApprovalTests(ApiFixture):
         return self.runtime._submit(self.runtime.local_api.service.decide(review, approve)).result(
             12
         )
+
+    def test_approval_after_invalid_sequence(self):
+        self.fail_missing_subsequence()
+        self.request("jobs", dict(self.job, idempotency_key="corrected"), 202)
+        self.assertEqual(self.decide(self.review())["state"], "completed")
 
     def test_control_bound_to_active_run_and_replay(self):
         runtime = self.runtime
@@ -1461,6 +1499,16 @@ class AutoRunTests(ApiFixture):
             time.sleep(0.02)
         self.assertIsNone(self.runtime.instruments._control_owner)
         return self.request("jobs/" + report["job_id"])
+
+    def test_auto_run_after_invalid_sequence_still_checks_instrument_errors(self):
+        self.runtime.events.report(Severity.ERROR, "instrument:meter", "FAULT", "meter fault")
+        job = dict(self.job, idempotency_key="corrected")
+        try:
+            self.fail_missing_subsequence()
+            self.assertEqual(self.request("jobs", job, 409)["error"]["code"], "PREPARATION_ERROR")
+        finally:
+            self.runtime.events.resolve("instrument:meter", "FAULT")
+        self.assertEqual(self.finished(self.request("jobs", job, 202))["state"], "completed")
 
     def test_headless_run_orders_modules_and_rechecks_scan(self):
         runtime = self.runtime

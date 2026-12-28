@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import json
 import os
 import shutil
 import sys
@@ -9,6 +11,7 @@ import time
 import unittest
 from concurrent.futures import Future
 from copy import deepcopy
+from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
@@ -81,6 +84,8 @@ from tests.configuration_fixtures import (  # noqa: E402
 class MainWindowLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        # Collect earlier Qt fixtures on the GUI thread before starting runtime workers.
+        gc.collect()
         cls.application = QApplication.instance() or QApplication([])
         cls.config = load_simulated_config()
         configure_qt_appearance(cls.application, cls.config.ui_scale)
@@ -173,6 +178,56 @@ class MainWindowLayoutTests(unittest.TestCase):
         saved = path.read_bytes()
         self.assertTrue(window.close())
         self.assertEqual(path.read_bytes(), saved)
+
+    def test_api_enable_settings_and_gui_run_preserve_precision_and_guard_edits(self):
+        window = self._api_window("auto_run")
+        self.addCleanup(window.close)
+        mid = "tutorial_resistance"
+        runtime = window.runtime
+
+        def post(action, body, status=202):
+            conn = HTTPConnection("127.0.0.1", runtime.local_api.server_port, timeout=8)
+            try:
+                conn.request(
+                    "POST", f"/api/v1/modules/{mid}/{action}", json.dumps(body),
+                    {"Authorization": "Bearer " + "T" * 48, "Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                result = json.load(response)
+                self.assertEqual(response.status, status, result)
+                return result
+            finally:
+                conn.close()
+
+        report = post("enable", dict(idempotency_key="enable"))
+        self.assertEqual(self._finish_auto_job(window, report)["state"], "completed")
+        module = window.module_windows[mid]
+        self.assertTrue(module.has_unapplied_edits())
+        self.assertFalse(module.has_user_edits())
+        values = {"delay_seconds": 0.1234}
+        report = post("settings", dict(idempotency_key="apply", settings=values))
+        self.assertEqual(self._finish_auto_job(window, report)["state"], "completed")
+        self.assertEqual(module.frontend.delay.value(), 0.123)
+        self.assertEqual(window._collect_sequence_module_settings()[0][mid], values)
+        window._set_document(parse_sequence(
+            "T Set Datafile create sample.dat\nT Measure\nT End Sequence\n", "sample.seq"
+        ).document)
+        window._run_sequence()
+        self.assertEqual(window._pending_run.result(10), RunState.COMPLETED)
+        window._drain_runtime_messages()
+        snapshot = runtime.logger.paths.module_settings_directory / f"{mid}.settings.toml"
+        self.assertEqual(load_settings(snapshot), values)
+        self.assertEqual(load_settings(window._module_settings_path(mid)), values)
+        module.frontend.delay.setValue(0.5)
+        window._drain_runtime_messages()
+        error = post("settings", dict(idempotency_key="edited", settings=values), 409)
+        self.assertEqual(error["error"]["code"], "GUI_UNAPPLIED_EDITS")
+        module.frontend.delay.setValue(0.123)
+        window._set_module_enabled(mid, False)
+        window._pending_module_operations[mid][0].result(5)
+        window._drain_runtime_messages()
+        self.assertNotIn(mid, window._api_applied_settings)
+        self.assertEqual(load_settings(window._module_settings_path(mid)), values)
 
     def test_auto_run_retries_after_gui_apply(self):
         window = self._api_window("auto_run")
@@ -285,13 +340,13 @@ class MainWindowLayoutTests(unittest.TestCase):
         self.assertFalse(module.has_unapplied_edits())
         self.assertIn("not saved", module.message_label.text())
         self.assertIn("display", module.message_label.text())
-        self.assertIn(mid, window._api_applied_modules)
+        self.assertIn(mid, window._api_applied_settings)
         with (
             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
             patch.object(window.runtime, "apply_module_settings"),
         ):
             window._apply_module_settings(mid)
-        self.assertNotIn(mid, window._api_applied_modules)
+        self.assertNotIn(mid, window._api_applied_settings)
 
     def test_api_rejects_unrelated_dirty_module(self):
         window, dialog, report = self._open_api_review(dirty=True)

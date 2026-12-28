@@ -174,7 +174,7 @@ class ControlApiService:
         resources = self.config.resource_payload("measurement")
         if status:
             return sanitize_status(
-                result, resources=resources, project_root=self.config.project_root
+                result, resources=resources, **self._redactions()
             )
         modules, specs = result
         caps = self._relay_capabilities(
@@ -193,7 +193,7 @@ class ControlApiService:
     def _relay_capabilities(self, caps):
         return sanitize_capabilities(
             caps,
-            project_root=self.config.project_root,
+            **self._redactions(),
             upload_raw_module_settings=self.config.api.relay.upload_raw_module_settings,
         )
 
@@ -251,7 +251,11 @@ class ControlApiService:
     def _redactions(self):
         return dict(
             project_root=self.config.project_root,
-            addresses=tuple(r.address for r in self.config.instrument_resources),
+            addresses=tuple(
+                item.address
+                for item in (*self.config.instrument_resources, *self.config.instrument_instances)
+                if item.address
+            ),
         )
 
     def events(self, active_only, limit, channel="local"):
@@ -479,12 +483,15 @@ class ControlApiService:
         if not task.cancelled() and (error := task.exception()) is not None:
             logging.error("Unexpected background API job failure", exc_info=error)
 
-    def submit(self, job, *, module_id=None, module_action=None, channel="local"):
+    def submit(
+        self, job, *, module_id=None, module_action=None, channel="local", received: float | None = None
+    ):
         mode = self.channel_mode(channel)
         auto = mode == "auto_run"
         if module_id is not None:
             job = dict(job, module_id=module_id, action=module_action)
-        received = time.time()
+        if received is None:
+            received = time.time()
         action = job.get("action")
         job_id = uuid4().hex
         running = action == "run" or module_id is not None
@@ -692,7 +699,7 @@ class ControlApiService:
             expected = sign_remote_approval(self.approval_secret, **fields)
         except UnicodeEncodeError as exc:
             raise ApiError("INVALID_JOB", "Invalid approval text") from exc
-        if not hmac.compare_digest(expected, signature):
+        if not hmac.compare_digest(expected, signature.lower()):
             raise ApiError("INVALID_APPROVAL_SIGNATURE", "Invalid approval signature", 403)
         with self._review_lock:
             review = self._pending_reviews.get(job_id)

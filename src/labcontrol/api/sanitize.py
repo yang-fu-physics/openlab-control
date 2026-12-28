@@ -26,9 +26,11 @@ _PATH_TAIL = (
 )
 _HELD = ("active_resources", "failure_retained_resources")
 _SETTINGS = ("saved_settings", "last_applied_request", "confirmed_settings")
+_REMARK = re.compile(r"\b(?:[TF]\s+)?Remark\b.*", re.I | re.S)
+_REDACTED_REMARK = "[REDACTED_REMARK]"
 
 
-def _redactor(project_root, addresses):
+def _redactor(project_root, addresses, *, remarks=False):
     # Compile station-specific literals once per snapshot or file.
     patterns = [_VISA]
     patterns.extend(re.escape(a) for a in sorted(set(addresses), key=len, reverse=True) if a)
@@ -36,12 +38,19 @@ def _redactor(project_root, addresses):
     if project_root:
         root = str(project_root).replace("\\", "/")
         paths.insert(0, re.escape(root).replace("/", r"[/\\]"))
+    start = f"(?:{'|'.join(paths)})"
     pattern = re.compile(
-        rf"(?P<VISA>{'|'.join(patterns)})|(?P<PATH>(?:{'|'.join(paths)}){_PATH_TAIL})", re.I
+        rf'(?P<VISA>{"|".join(patterns)})|(?P<PATH>"{start}[^"\r\n]*"|{start}{_PATH_TAIL})',
+        re.I,
     )
 
     def redact(text):
-        return pattern.sub(lambda m: f"[REDACTED_{m.lastgroup}]", text)
+        if remarks:
+            text = _REMARK.sub(_REDACTED_REMARK, text)
+        return pattern.sub(
+            lambda m: '"[REDACTED_PATH]"' if m[0].startswith('"') else f"[REDACTED_{m.lastgroup}]",
+            text,
+        )
 
     return redact
 
@@ -95,8 +104,23 @@ def _settings(values, schema, upload_raw, redact, ids):
     return _clean(values, redact, ids)
 
 
-def _module_resources(module, ids):
-    row = dict(module)
+def _display_fields(row, redact, *, include_name=False):
+    fields = ("display_name", "label", "description", "default")
+    if include_name:
+        fields += ("name",)
+    result = _clean_fields(row, fields, redact)
+    for key in ("panels", "readings", "instrument_sequence_commands", "sequence_commands", "fields"):
+        if key in row:
+            result[key] = [
+                _display_fields(item, redact, include_name=key == "panels") for item in row[key]
+            ]
+    if isinstance(row.get("reading"), dict):
+        result["reading"] = _display_fields(row["reading"], redact)
+    return result
+
+
+def _module_resources(module, ids, redact):
+    row = _display_fields(module, redact, include_name=True)
     for field in _HELD:
         row[field] = [
             ids.get(address.strip().upper(), "[REDACTED_VISA]") for address in module.get(field, ())
@@ -108,15 +132,16 @@ def sanitize_capabilities(
     caps: dict,
     *,
     upload_raw_module_settings: bool = False,
+    addresses: Iterable[str] = (),
     project_root: Path | None = None,
 ) -> dict:
     resources = {r["id"]: r for r in caps["measurement_resources"]}
     ids = resource_address_map(resources)
-    redact = _redactor(project_root, ids)
+    redact = _redactor(project_root, (*ids, *addresses))
     owners = {}
     modules = []
     for module in caps["modules"]:
-        row = _module_resources(module, ids)
+        row = _module_resources(module, ids, redact)
         for field in _HELD:
             owners.update(dict.fromkeys(row[field], module["id"]))
         for field in _SETTINGS:
@@ -133,7 +158,8 @@ def sanitize_capabilities(
             row["identity"] = redact(row["identity"])
         row["in_use_by"] = owners.get(key)
         inventory.append(row)
-    result = {**caps, "measurement_resources": inventory, "modules": modules}
+    result = _display_fields(caps, redact)
+    result.update(measurement_resources=inventory, modules=modules)
     if "logging" in caps:
         result["logging"] = _clean(caps["logging"], redact)
     return result
@@ -147,12 +173,15 @@ def sanitize_status(
     status: dict,
     *,
     resources: Mapping[str, Mapping[str, Any]] = (),
+    addresses: Iterable[str] = (),
     project_root: Path | None = None,
 ) -> dict:
     ids = resource_address_map(resources)
-    redact = _redactor(project_root, ids)
-    result = _clean_fields(status, ("control_block_reason",), redact)
-    result["modules"] = [_module_resources(m, ids) for m in status.get("modules", ())]
+    redact = _redactor(project_root, (*ids, *addresses), remarks=True)
+    result = _display_fields(status, redact)
+    if status.get("control_block_reason"):
+        result["control_block_reason"] = redact(status["control_block_reason"])
+    result["modules"] = [_module_resources(m, ids, redact) for m in status.get("modules", ())]
     if "progress" in status:
         result["progress"] = _clean_fields(status["progress"], ("message", "step_path"), redact)
     return result
@@ -164,13 +193,25 @@ def sanitize_events(
     addresses: Iterable[str] = (),
     project_root: Path | None = None,
 ) -> list[dict]:
-    redact = _redactor(project_root, addresses)
+    redact = _redactor(project_root, addresses, remarks=True)
     # EventManager includes context in the deduplication key.
-    return [_clean_fields(event, ("message", "context", "key"), redact) for event in events]
+    result = []
+    for event in events:
+        row = _clean_fields(event, ("message", "context", "key"), redact)
+        if event.get("code") == "REMARK":
+            row["message"] = _REDACTED_REMARK
+            if event.get("context") and not _REMARK.search(event["context"]):
+                row["context"] = _REDACTED_REMARK
+            if "key" in row:
+                row["key"] = _REDACTED_REMARK
+        result.append(row)
+    return result
 
 
 def _relative_path(value, project_root):
     # A relay view may be produced on a different OS than the station.
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
     path = PureWindowsPath(value)
     if ".." in path.parts:
         return "[REDACTED_PATH]"
@@ -185,7 +226,7 @@ def sanitize_job_report(
     addresses: Iterable[str] = (),
     project_root: Path | None = None,
 ) -> dict:
-    redact = _redactor(project_root, addresses)
+    redact = _redactor(project_root, addresses, remarks=True)
     result = _clean_fields(report, ("message", "error", "details"), redact)
     if "progress" in report:
         result["progress"] = _clean_fields(report["progress"], ("message", "step_path"), redact)
@@ -199,7 +240,7 @@ def sanitize_run_info(info: dict) -> dict:
     return {key: value for key, value in info.items() if key != "local_directory"}
 
 
-def _dat(raw, sections, redact, clear_messages):
+def _dat(raw, sections, redact, clear_messages, keep_messages=False):
     # Universal newlines also normalize line endings within quoted CSV fields.
     source = io.StringIO(raw.decode("utf-8-sig"), newline=None)
     if source.readline().rstrip("\n") != "[Header]":
@@ -207,6 +248,8 @@ def _dat(raw, sections, redact, clear_messages):
     output = io.StringIO(newline="")
     output.write("[Header]\n")
     for line in source:
+        if line.strip() == "; OpenLab Control Instrument Status Log":
+            clear_messages = True
         if line.rstrip("\n") in sections:
             output.write(line)
             break
@@ -217,13 +260,23 @@ def _dat(raw, sections, redact, clear_messages):
     columns = next(rows, None)
     if not columns:
         raise ValueError("Missing DAT columns")
-    messages = {i for i, col in enumerate(columns) if clear_messages and col.endswith(".Message")}
+    messages = {
+        i for i, col in enumerate(columns)
+        if clear_messages and not keep_messages and col.endswith(".Message")
+    }
+    code = columns.index("Code") if "[Events]" in sections and "Code" in columns else None
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(map(redact, columns))
     for row in rows:
         if len(row) != len(columns):
             raise ValueError("DAT row width differs from column count")
+        remark = code is not None and row[code] == "REMARK"
         for i, cell in enumerate(row):
+            if remark and i == code:
+                continue
+            if remark and columns[i] in ("Message", "Context"):
+                row[i] = _REDACTED_REMARK
+                continue
             if i in messages:
                 row[i] = ""
             else:
@@ -246,8 +299,9 @@ def sanitize_dat_bytes(
     return _dat(
         raw,
         ("[Data]",),
-        _redactor(project_root, addresses),
-        is_instrument_status and not keep_messages,
+        _redactor(project_root, addresses, remarks=True),
+        is_instrument_status,
+        keep_messages,
     )
 
 
@@ -257,7 +311,7 @@ def build_events_sanitized_dat(
     addresses: Iterable[str] = (),
     project_root: Path | None = None,
 ) -> bytes:
-    return _dat(raw, ("[Events]", "[Data]"), _redactor(project_root, addresses), False)
+    return _dat(raw, ("[Events]", "[Data]"), _redactor(project_root, addresses, remarks=True), False)
 
 
 def build_sequence_sanitized_seq(
@@ -285,12 +339,13 @@ def build_module_settings_summary(
     *,
     resources: Mapping[str, Mapping[str, Any]] = (),
     upload_raw_module_settings: bool = False,
+    addresses: Iterable[str] = (),
     project_root: Path | None = None,
 ) -> bytes | None:
     directory = checked(run_dir, run_dir / "module_settings")
     by_id = {m["id"]: m for m in modules}
     ids = resource_address_map(resources)
-    redact = _redactor(project_root, ids)
+    redact = _redactor(project_root, (*ids, *addresses))
     summary = []
     for path in sorted(directory.glob("*.settings.toml")):
         with open_read(run_dir, path) as handle:

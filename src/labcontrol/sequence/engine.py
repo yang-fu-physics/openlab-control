@@ -222,12 +222,16 @@ class SequenceEngine:
             self.state = RunState.FAULTED
             self._fatal_abort = True
             self._abort_message = str(exc)
-            self.events.report(
+            event, raised = self.events.report(
                 Severity.ERROR, "sequence",
                 exc.code if isinstance(exc, InstrumentError) else "INVALID_SEQUENCE_PARAMETER",
                 str(exc),
                 exc.context if isinstance(exc, InstrumentError) else "",
             )
+            # Validation failed for this snapshot only. Keep the notice in history
+            # without blocking admission of the next snapshot.
+            if raised:
+                self.events.resolve(event.source, event.code, event.context)
             self._publish(self._abort_message)
             return None
 

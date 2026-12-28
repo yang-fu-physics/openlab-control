@@ -62,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
             status = server.health
             reply = {"need_capabilities": server.need.is_set()}
             server.need.clear()
+        elif server.file_replies and (self.command == "DELETE" or path.endswith("/append")):
+            status, reply = server.file_replies.pop(0)
         elif path.endswith("/append"):
             server.uploading.set()
             if server.block_upload and not server.release.wait(15):
@@ -95,6 +97,7 @@ class RelayClientTests(unittest.TestCase):
         server.commands, server.results = Queue(), Queue()
         server.health = 200
         server.conflicts = []
+        server.file_replies = []
         server.block_upload = server.block_poll = False
         server.need, server.polling, server.uploading, server.release = (
             Event(),
@@ -196,6 +199,22 @@ class RelayClientTests(unittest.TestCase):
             self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
             self.assertEqual(headers["Content-Length"], str(len(data)))
             self.assertNotIn("Transfer-Encoding", headers)
+
+    def test_heartbeat_failure_during_loop_shutdown(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        with (
+            patch.object(self.client, "_heartbeat", side_effect=OSError("offline")),
+            patch.object(self.client._stop_event, "wait", side_effect=lambda _: self.client._stop_event.set()),
+            patch.object(self.runtime, "_loop") as loop,
+        ):
+            loop.is_running.return_value = True
+            loop.call_soon_threadsafe.side_effect = RuntimeError("Event loop is closed")
+            self.client._work(self.client._heartbeat, 1)
+            loop.call_soon_threadsafe.assert_called_once()
+            self.client._stop_event.clear()
+            self.runtime._loop = None
+            self.client._work(self.client._heartbeat, 1)
 
     def test_reject_redirects_and_bound_reads(self):
         target = self.server()
@@ -346,6 +365,19 @@ class RelayClientTests(unittest.TestCase):
             self.assertEqual(
                 self.command(kind, {"limit": limit}, 400)["error"]["code"], "INVALID_REQUEST"
             )
+
+    def test_queued_writes_expire_but_admitted_keys_replay(self):
+        self.start(module=True)
+        job = dict(action="run", sequence_text=SEQ, idempotency_key="run", ttl_seconds=30)
+        module = dict(module_id=MODULE, action="enable", body=dict(idempotency_key="enable", ttl_seconds=30))
+        for kind, payload in (("submit_job", job), ("submit_module", module)):
+            expired = self.command(kind, payload, 409, age_seconds=60)
+            self.assertEqual(expired["error"]["code"], "APPROVAL_EXPIRED")
+            report = self.command(kind, payload, 202)
+            self.wait_for(lambda: self.runtime.phase is RuntimePhase.IDLE)
+            replay = self.command(kind, payload, age_seconds=60)
+            self.assertEqual(replay["job_id"], report["job_id"])
+            self.assertEqual(replay["state"], "completed")
 
     def test_command_errors_are_sanitized(self):
         self.start()
@@ -529,8 +561,114 @@ class RelayClientTests(unittest.TestCase):
         deleted = [r[1] for r in self.http.requests if r[0] == "DELETE"]
         self.assertEqual(deleted, [f"/runs/{directory.name}/files/{raw}?generation=2"])
 
+    def test_historical_custom_logs_and_unchanged_files(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        run = self.root / "runs/20260101_000000_old"
+        settings = run / "module_settings"
+        settings.mkdir(parents=True)
+        (settings / "demo.settings.toml").write_text("value = 1\n")
+        (run / "sequence.seq").write_text(SEQ)
+        (run / "old-status.dat").write_text(
+            "[Header]\n; OpenLab Control Instrument Status Log\n\n[Data]\n"
+            "Time,Device.Message\n1,private-status\n"
+        )
+        (run / "old-log.dat").write_text(
+            "[Header]\n; OpenLab Control Event Log\n\n[Events]\n"
+            "Code,Context,Message\nREMARK,Remark secret-note,secret-note\n"
+        )
+        self.client._sync()
+        self.assertFalse(self.requests("/old-log.dat/append"))
+        events = self.requests("/events.sanitized.dat/append")[0][3]
+        self.assertIn(b"[REDACTED_REMARK]", events)
+        self.assertNotIn(b"secret-note", events)
+        self.assertTrue(self.requests("/old-status.dat/append")[0][3].endswith(b"1,\n"))
+        self.assertTrue(self.requests("/module_settings.summary.json/append"))
+        with (
+            patch.object(self.client, "_view", wraps=self.client._view) as view,
+            patch.object(self.client, "_upload", wraps=self.client._upload) as upload,
+        ):
+            self.client._sync()
+            view.assert_not_called()
+            upload.assert_not_called()
+            (settings / "demo.settings.toml").write_text("value = 123\n")
+            self.client._sync()
+            view.assert_called_once()
+            self.assertEqual(upload.call_args.args[1], "module_settings.summary.json")
+        (run / "sequence.seq").unlink()
+        self.client._sync()
+        self.assertFalse(self.client._uploads)
+
+    def test_skip_unchanged_live_files_until_close(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        logger = self.runtime.logger
+        logger.open_run("sample.seq", SEQ)
+        try:
+            logger.write_system_row({}, "one")
+            self.client._sync()
+            with patch.object(self.client, "_view", wraps=self.client._view) as view:
+                self.client._sync()
+                view.assert_not_called()
+                logger.write_system_row({}, "two")
+                self.client._sync()
+                view.assert_called_once()
+        finally:
+            logger.close()
+        self.client._sync()
+        chunks = self.requests("/experiment.dat/append")
+        self.assertEqual([r[2]["X-EOF"] for r in chunks], ["false", "false", "true"])
+
+    def test_upload_error_does_not_block_other_files(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        run = self.root / "runs/20260101_000000_old"
+        run.mkdir(parents=True)
+        (run / "sequence.seq").write_text(SEQ)
+        (run / "experiment.dat").write_text("[Header]\n[Data]\nTime\n1\n")
+        self.http.file_replies = [(400, {"code": "INVALID_CHUNK"})]
+        with self.assertLogs(level="WARNING") as logs:
+            self.client._sync()
+        self.assertIn("Relay HTTP 400", str(logs.output))
+        self.assertTrue(self.requests("/sequence.sanitized.seq/append"))
+        self.client._sync()
+        self.assertEqual(len(self.requests("/experiment.dat/append")), 2)
+
+    def test_delete_retries_stale_generation(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        self.http.file_replies = [
+            (409, {"error": {"details": {"expected_generation": 7}}}),
+            (409, {"expected_generation": 7}),
+        ]
+        self.client._upload("test", "old.dat", 1, None, False)
+        self.assertTrue(self.client._uploads["test", "old.dat"].deleted_sent)
+        self.assertEqual([r[1].split("=")[-1] for r in self.http.requests], ["1", "7", "8"])
+
+    def test_restart_append_recovers_generation_and_checksum(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        for key, code, generation, offset, retry in (
+            ("stale", "STALE_GENERATION", 7, 0, 7),
+            ("stale-long", "STALE_GENERATION", 7, 10, 8),
+            ("shorter", "OFFSET_MISMATCH", 1, 10, 2),
+            ("same", "OFFSET_MISMATCH", 1, 5, 2),
+        ):
+            self.http.file_replies = [
+                (409, dict(code=code, expected_generation=generation, expected_offset=offset))
+            ]
+            if key == "same":
+                self.http.file_replies.append((400, {"error": {"code": "FINAL_CHECKSUM_MISMATCH"}}))
+            self.client._upload(key, "experiment.dat", 1, b"other", False)
+            _, _, headers, chunk = self.requests("/append")[-1]
+            self.assertEqual(headers["X-File-Generation"], str(retry))
+            self.assertEqual(headers["X-Offset"], "0")
+            self.assertEqual(chunk, b"other")
+            self.assertEqual(headers["X-Final-Sha256"], hashlib.sha256(chunk).hexdigest())
+
     def test_divergent_view_and_invalid_offset(self):
-        self.start()
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
         self.http.conflicts = [{"expected_offset": 10000, "expected_generation": 3}]
         self.client._upload("test", "experiment.dat", 1, b"first", True)
         self.client._upload("test", "experiment.dat", 1, b"other", True)
@@ -540,9 +678,9 @@ class RelayClientTests(unittest.TestCase):
             [(r[2]["X-File-Generation"], r[2]["X-Offset"], r[3]) for r in self.requests("/append")],
             [
                 ("1", "0", b"first"),
-                ("3", "0", b"first"),
-                ("4", "0", b"other"),
-                ("5", "0", b"oth"),
-                ("5", "3", b"er"),
+                ("4", "0", b"first"),
+                ("5", "0", b"other"),
+                ("6", "0", b"oth"),
+                ("6", "3", b"er"),
             ],
         )

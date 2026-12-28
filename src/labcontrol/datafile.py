@@ -13,6 +13,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -249,11 +250,14 @@ class DatRunLogger:
             raise ValueError("Data file path must name a file")
         destination_resolved = destination.resolve()
         managed_root = self.paths.directory.parent.resolve()
-        if (
-            destination_resolved.is_relative_to(managed_root)
-            and not destination_resolved.is_relative_to(self.paths.directory.resolve())
-        ):
-            raise ValueError("Cannot overwrite another managed run")
+        if managed_root in destination_resolved.parents:
+            child = managed_root / destination_resolved.relative_to(managed_root).parts[0]
+            if (
+                child != self.paths.directory.resolve()
+                and re.fullmatch(r"\d{8}_\d{6}_.+", child.name)
+                and (child / "sequence.seq").is_file()
+            ):
+                raise ValueError("Cannot overwrite another managed run")
         module_settings_resolved = (
             self.paths.module_settings_directory.resolve()
         )

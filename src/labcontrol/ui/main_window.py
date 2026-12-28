@@ -14,6 +14,7 @@ from datetime import datetime
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import qtawesome as qta
 from PySide6.QtCore import QByteArray, QEvent, QMimeData, QObject, QPoint, QRect, QSize, QTimer, Qt, Signal
@@ -359,7 +360,7 @@ class MainWindow(QMainWindow):
         # 启动自动恢复上次启用模块期间的跟踪集合，避免逐个恢复完成时覆盖尚未就绪的模块列表。
         self._session_restore_pending: set[str] = set()
         self._session_restore_unapplied: set[str] = set()
-        self._api_applied_modules: set[str] = set()
+        self._api_applied_settings: dict[str, dict[str, Any]] = {}
         # 模块已有进行中的 Enable/Disable Future 时，记录最新确认的目标启停态，待当前操作结束后收敛。
         self._queued_module_enabled: dict[str, bool] = {}
         self._last_sequence_directory = self.config.project_root
@@ -1893,10 +1894,7 @@ class MainWindow(QMainWindow):
             return deepcopy(self._pending_seq_module_settings[module_id])
         if module_id in self._deferred_sequence_module_settings:
             return deepcopy(self._deferred_sequence_module_settings[module_id])
-        window = self.module_windows.get(module_id)
-        if window is not None:
-            return window.settings()
-        return load_settings(self._module_settings_path(module_id))
+        return self._module_window_settings(module_id)
 
     def _module_display_name(self, module_id: str) -> str:
         try:
@@ -2083,7 +2081,7 @@ class MainWindow(QMainWindow):
                     values = deepcopy(imported.settings[module_id])
                     window = self.module_windows.get(module_id)
                     if window is not None and module_settings_equal(
-                        window.settings(),
+                        self._module_window_settings(module_id),
                         values,
                     ):
                         # 新打开的 SEQ 参数与当前锁定窗口本就一致，取消之前排队的旧延后参数即可。
@@ -2426,7 +2424,7 @@ class MainWindow(QMainWindow):
         if window is None:
             return None
         try:
-            return window.settings()
+            return self._module_window_settings(module_id)
         except Exception:
             return None
 
@@ -2726,7 +2724,11 @@ class MainWindow(QMainWindow):
                 f"The SEQ was not started.\n\n{exc}",
             )
             return
-        dirty = self._sync_gui_dirty_modules()
+        self._sync_gui_dirty_modules()
+        dirty = tuple(
+            key for key, window in self.module_windows.items()
+            if key in self.enabled_modules and window.has_unapplied_edits()
+        )
         if dirty:
             message = QMessageBox(self)
             message.setIcon(QMessageBox.Icon.Warning)
@@ -2804,7 +2806,7 @@ class MainWindow(QMainWindow):
     def _gui_dirty_modules(self) -> tuple[str, ...]:
         return tuple(
             key for key, window in self.module_windows.items()
-            if key in self.enabled_modules and window.has_unapplied_edits()
+            if key in self.enabled_modules and window.has_user_edits()
         )
 
     def _sync_gui_dirty_modules(self) -> tuple[str, ...]:
@@ -2926,7 +2928,7 @@ class MainWindow(QMainWindow):
                 self._handle_module_state(message.payload)
             elif message.kind == "api_settings_applied":
                 key, values, persisted = message.payload
-                self._api_applied_modules.add(key)
+                self._api_applied_settings[key] = deepcopy(dict(values))
                 window = self.module_windows.get(key)
                 if window is None:
                     continue
@@ -3545,16 +3547,7 @@ class MainWindow(QMainWindow):
                     self._pending_seq_module_settings[module_id]
                 )
             else:
-                window = self.module_windows.get(
-                    module_id
-                )
-                values = (
-                    window.settings()
-                    if window is not None
-                    else self._saved_module_settings(
-                        module_id
-                    )
-                )
+                values = self._module_window_settings(module_id)
             settings[module_id] = deepcopy(
                 values
             )
@@ -3565,14 +3558,22 @@ class MainWindow(QMainWindow):
             )
         return settings, versions
 
+    def _module_window_settings(self, module_id: str) -> dict[str, object]:
+        window = self.module_windows.get(module_id)
+        if window is None:
+            return self._saved_module_settings(module_id)
+        # Frontends can round values or fill defaults.
+        if module_id in self._api_applied_settings and not window.has_user_edits():
+            return deepcopy(self._api_applied_settings[module_id])
+        return window.settings()
+
     def _save_module_window(
         self,
         module_id: str,
         *,
         remember_in_sequence: bool = True,
     ) -> dict[str, object]:
-        window = self.module_windows.get(module_id)
-        settings = window.settings() if window is not None else self._saved_module_settings(module_id)
+        settings = self._module_window_settings(module_id)
         save_settings(self._module_settings_path(module_id), settings)
         if remember_in_sequence:
             self._remember_sequence_module_settings(
@@ -3712,7 +3713,7 @@ class MainWindow(QMainWindow):
             self._session_restore_pending.discard(module_id)
         else:
             self.enabled_modules.discard(module_id)
-            self._api_applied_modules.discard(module_id)
+            self._api_applied_settings.pop(module_id, None)
         pending_disable = (
             self._queued_module_enabled.get(module_id) is False
             or (
@@ -3749,6 +3750,8 @@ class MainWindow(QMainWindow):
                 )
                 self.runtime.disable_module(module_id)
                 return
+            if message == "Settings applied":
+                self._api_applied_settings.pop(module_id, None)
             window.update_runtime(state, status, message)
             self._set_module_command_palette(
                 module_id,
@@ -3871,7 +3874,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(window, "Module Settings Save Failed", str(exc))
             return
-        self._api_applied_modules.discard(module_id)
+        self._api_applied_settings.pop(module_id, None)
         self._remember_sequence_module_settings(
             module_id,
             settings,
@@ -4647,12 +4650,6 @@ class MainWindow(QMainWindow):
             if module_id not in self.module_windows:
                 continue
             try:
-                # Frontends can round values or fill defaults. Keep the exact API file.
-                if (
-                    module_id in self._api_applied_modules
-                    and not self.module_windows[module_id].has_unapplied_edits()
-                ):
-                    continue
                 self._save_module_window(module_id, remember_in_sequence=False)
             except Exception as exc:
                 QMessageBox.warning(
