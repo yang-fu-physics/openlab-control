@@ -26,7 +26,12 @@ _PATH_TAIL = (
 )
 _HELD = ("active_resources", "failure_retained_resources")
 _SETTINGS = ("saved_settings", "last_applied_request", "confirmed_settings")
-_REMARK = re.compile(r"\b(?:[TF]\s+)?Remark\b.*", re.I | re.S)
+# Command labels (including numbered step paths) allow text immediately after Remark.
+_REMARK = re.compile(
+    r"(?:^\s*|(?<=\d:)|(?<=> )|(?<=Started: )|(?<=Completed: )"
+    r"|(?<=Disabled: )|(?<=Skipped disabled command: )|\b[TF]\s+)Remark.*|\bRemark\b.*",
+    re.I | re.S,
+)
 _REDACTED_REMARK = "[REDACTED_REMARK]"
 
 
@@ -105,7 +110,7 @@ def _settings(values, schema, upload_raw, redact, ids):
 
 
 def _display_fields(row, redact, *, include_name=False):
-    fields = ("display_name", "label", "description", "default")
+    fields = ("display_name", "label", "description", "default", "choices")
     if include_name:
         fields += ("name",)
     result = _clean_fields(row, fields, redact)
