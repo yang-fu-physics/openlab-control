@@ -673,7 +673,7 @@ class ModuleCommandUITests(unittest.TestCase):
                 def settings(self):
                     return {}
 
-                def has_unapplied_edits(self) -> bool:
+                def has_user_edits(self) -> bool:
                     return False
 
                 def allow_application_close(self):

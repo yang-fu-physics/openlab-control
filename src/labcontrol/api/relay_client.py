@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import socket
 import sqlite3
@@ -22,6 +23,7 @@ from ..instruments.base import InstrumentError
 from ..models import Severity
 from .files import load_secret, open_read
 from .planning import ApiError, digest
+from .policy import checked
 from .runs import allowed
 from .sanitize import (
     build_events_sanitized_dat,
@@ -44,6 +46,13 @@ class _Upload:
     final_sha256: str = ""
     eof_sent: bool = False
     deleted_sent: bool = False
+    signature: tuple | None = None
+    source: str = ""
+
+
+def _file_stat(path):
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
 
 
 def _json(value):
@@ -62,6 +71,21 @@ def _object(raw):
     if not isinstance(value, dict):
         raise ValueError("Expected a relay JSON object")
     return value
+
+
+def _conflict(raw):
+    conflict = _object(raw)
+    error = conflict.get("error", {})
+    if not isinstance(error, dict):
+        raise ValueError("Invalid relay conflict error")
+    details = error.get("details") or {}
+    if not isinstance(details, dict):
+        raise ValueError("Invalid relay conflict details")
+    return (
+        error.get("code", conflict.get("code")),
+        conflict.get("expected_generation", details.get("expected_generation")),
+        conflict.get("expected_offset", details.get("expected_offset")),
+    )
 
 
 class OpenLabRelayClient:
@@ -159,12 +183,24 @@ class OpenLabRelayClient:
                 status = response.status
                 if 300 <= status < 400:
                     raise RelayRedirectError(f"Relay refused redirect (HTTP {status})")
-                if not 200 <= status < 300 and not (status == 409 and path.endswith("/append")):
+                append = method == "POST" and path.endswith("/append")
+                if not (
+                    200 <= status < 300
+                    or (status == 409 and (append or method == "DELETE"))
+                    or (status == 400 and append)
+                ):
                     raise http.client.HTTPException(f"Relay HTTP {status}")
                 limit = 2 * 1024 * 1024
                 raw = response.read(limit + 1)
                 if len(raw) > limit or response.length:
                     raise http.client.HTTPException("Oversized or incomplete relay response")
+                if status == 400:
+                    try:
+                        code, _, _ = _conflict(raw)
+                    except ValueError as exc:
+                        raise http.client.HTTPException("Relay HTTP 400") from exc
+                    if code != "FINAL_CHECKSUM_MISMATCH":
+                        raise http.client.HTTPException("Relay HTTP 400")
                 return status, raw
         finally:
             with self._lock:
@@ -189,14 +225,17 @@ class OpenLabRelayClient:
                 if operation == self._heartbeat:
                     # Event listeners include the run logger, owned by the runtime loop.
                     runtime = self.service.runtime
-                    runtime._loop.call_soon_threadsafe(
-                        runtime.events.report,
-                        Severity.WARNING,
-                        "relay",
-                        "RELAY_UNREACHABLE",
-                        f"Relay heartbeat failed: {exc}",
-                        self.relay.endpoint,
-                    )
+                    loop = runtime._loop
+                    if loop is not None and loop.is_running():
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(
+                                runtime.events.report,
+                                Severity.WARNING,
+                                "relay",
+                                "RELAY_UNREACHABLE",
+                                f"Relay heartbeat failed: {exc}",
+                                self.relay.endpoint,
+                            )
                 else:
                     logging.warning("Relay %s failed: %s", operation.__name__, exc)
                 self._stop_event.wait(interval or 1)
@@ -248,6 +287,10 @@ class OpenLabRelayClient:
             if not any(row["run_id"] == active.name for row in recent):
                 recent.append(runs.info(active.name))
             recent.sort(key=lambda row: row["run_id"] != active.name)
+        keep = {row["run_id"] for row in recent}
+        for key in list(self._uploads):
+            if key[0] not in keep:
+                del self._uploads[key]
         for run in recent:
             if self._stop_event.is_set():
                 return
@@ -256,58 +299,84 @@ class OpenLabRelayClient:
             names = {f["path"] for f in run["files"]}
             # Missing files no longer appear in listing. A sidecar can even be
             # created and deleted between the first two sync passes.
-            names.update(name for rid, name in self._uploads if rid == key)
+            names.update(
+                state.source for (rid, _), state in self._uploads.items() if rid == key and state.source
+            )
             if directory == journal.active:
                 for path in journal.current_paths.copy():
                     if path.is_relative_to(directory):
                         rel = path.relative_to(directory)
                         if allowed(rel):
                             names.add(rel.as_posix())
-            names.update(("sequence.sanitized.seq", "module_settings.summary.json"))
+            names.update(("sequence.seq", "module_settings.summary.json"))
             event_name = self.service.config.logging.event_file_name
-            if event_name in names:
-                names.remove(event_name)
-                names.add("events.sanitized.dat")
-            for name in sorted(names):
+            events = self._uploads.get((key, "events.sanitized.dat"))
+            if events and events.source:
+                event_name = events.source
+            projections = {event_name: "events.sanitized.dat", "sequence.seq": "sequence.sanitized.seq"}
+            for source in sorted(names):
                 if self._stop_event.is_set():
                     return
-                path = Path(name)
-                if path.name.casefold() in ("events.dat", event_name.casefold()):
-                    continue
+                path = directory / source
                 if path.suffix.lower() == ".rawdata" and not self.relay.upload_rawdata:
                     continue
                 live = directory == journal.active
+                name = projections.get(source, source)
+                state = self._uploads.get((key, name))
                 try:
-                    generation, content = self._view(directory, name, live)
+                    # Include live in every signature: closing a run still needs an EOF.
+                    if name == "module_settings.summary.json":
+                        folder = checked(directory, directory / "module_settings")
+                        files = tuple(
+                            (p.name, *_file_stat(p)) for p in sorted(folder.glob("*.settings.toml"))
+                        )
+                        if not files and state is None:
+                            continue
+                        signature = (live, self.relay.upload_raw_module_settings, files)
+                    elif live and (entry := journal.entries.get(path)):
+                        with entry.metadata_lock:
+                            signature = (live, entry.generation, entry.committed_bytes, entry.deleted)
+                    else:
+                        try:
+                            signature = (live, *_file_stat(path))
+                        except FileNotFoundError:
+                            signature = (live, None)
+                    if state and state.signature == signature:
+                        continue
+                    name, generation, content = self._view(directory, source, name, live)
                 except (ValueError, csv.Error, OSError) as exc:
-                    logging.warning("Cannot read relay view %s/%s: %s", key, name, exc)
+                    logging.warning("Cannot read relay view %s/%s: %s", key, source, exc)
                     continue
-                if (
-                    content is None
-                    and name == "module_settings.summary.json"
-                    and (key, name) not in self._uploads
-                ):
+                if name == "events.sanitized.dat":
+                    if source != event_name and event_name in names:
+                        continue
+                    event_name = source
+                try:
+                    self._upload(key, name, generation, content, live)
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    if self._stop_event.is_set():
+                        return
+                    logging.warning("Cannot upload relay view %s/%s: %s", key, name, exc)
                     continue
-                self._upload(key, name, generation, content, live)
+                state = self._uploads[key, name]
+                state.source = source
+                if state.deleted_sent or state.eof_sent or (live and state.offset == len(content)):
+                    state.signature = signature
 
-    def _view(self, directory, name, live):
+    def _view(self, directory, source, name, live):
         config = self.service.config
         runs = self.service.runs
         if name == "module_settings.summary.json":
             # Settings and sequence are immutable snapshots, written before
             # journal.active is published. They have no mutable journal entry.
             modules, _ = self.service.runtime_snapshot(False, "relay")
-            return 1, build_module_settings_summary(
+            return name, 1, build_module_settings_summary(
                 directory,
                 modules,
                 resources=config.resource_payload("measurement"),
                 upload_raw_module_settings=self.relay.upload_raw_module_settings,
-                project_root=config.project_root,
+                **self.service._redactions(),
             )
-        source = {
-            "events.sanitized.dat": config.logging.event_file_name,
-            "sequence.sanitized.seq": "sequence.seq",
-        }.get(name, name)
         path = directory / source
         entry = runs.journal.entries.get(path)
         generation = 1
@@ -321,7 +390,7 @@ class OpenLabRelayClient:
                             entry.committed_bytes,
                         )
                     if deleted:
-                        return generation, None
+                        return name, generation, None
                     with open_read(runs.root, path) as handle:
                         raw = handle.read(size)
                     if len(raw) != size:
@@ -332,13 +401,17 @@ class OpenLabRelayClient:
                 if entry:
                     generation = entry.generation
                     if entry.deleted:
-                        return generation, None
+                        return name, generation, None
                 with open_read(runs.root, path) as handle:
                     raw = handle.read()
         except FileNotFoundError:
-            return generation, None
+            return name, generation, None
 
         redactions = self.service._redactions()
+        if not live and path.suffix.lower() == ".dat" and (
+            b"; OpenLab Control Event Log" in raw[:128].splitlines()
+        ):
+            name = "events.sanitized.dat"
         if name == "events.sanitized.dat":
             content = build_events_sanitized_dat(raw, **redactions)
         elif name == "sequence.sanitized.seq":
@@ -353,7 +426,7 @@ class OpenLabRelayClient:
                 keep_messages=False,
                 **redactions,
             )
-        return generation, content
+        return name, generation, content
 
     def _upload(self, run_id, name, generation, content, live):
         key = run_id, name
@@ -368,10 +441,18 @@ class OpenLabRelayClient:
         path = f"/runs/{quote(run_id, safe='')}/files/{quote(name)}"
         timeout = self.relay.sync_timeout_seconds
         if content is None:
-            if not state.deleted_sent:
-                self._request("DELETE", f"{path}?generation={state.generation}", timeout)
-                state.deleted_sent = True
-            return
+            if state.deleted_sent:
+                return
+            for _ in range(4):
+                status, raw = self._request("DELETE", f"{path}?generation={state.generation}", timeout)
+                if status != 409:
+                    state.deleted_sent = True
+                    return
+                _, expected, _ = _conflict(raw)
+                if type(expected) is not int:
+                    raise http.client.HTTPException("Missing relay delete generation")
+                state.generation = max(state.generation + 1, expected)
+            raise http.client.HTTPException("Repeated relay delete conflicts")
 
         prefix = hashlib.sha256(memoryview(content)[: state.offset])
         if (
@@ -400,24 +481,25 @@ class OpenLabRelayClient:
             if eof:
                 headers.update({"X-Final-Size": str(end), "X-Final-Sha256": prefix.hexdigest()})
             status, raw = self._request("POST", path + "/append", timeout, chunk, headers)
-            if status == 409:
-                conflict = _object(raw)
-                error = conflict.get("error", {})
-                if not isinstance(error, dict):
-                    raise ValueError("Invalid relay conflict error")
-                details = error.get("details") or {}
-                if not isinstance(details, dict):
-                    raise ValueError("Invalid relay conflict details")
-                offset = conflict.get("expected_offset", details.get("expected_offset"))
-                expected = conflict.get("expected_generation", details.get("expected_generation"))
-                if (
-                    error.get("code", conflict.get("code")) == "STALE_GENERATION"
-                    or type(offset) is not int
-                    or not 0 <= offset <= len(content)
-                ):
+            if status in (400, 409):
+                if status == 400:
+                    # _request only returns 400 for a mismatched final checksum.
+                    state.generation += 1
                     offset = 0
-                    if type(expected) is int and expected > state.generation:
-                        state.generation = expected
+                else:
+                    code, expected, offset = _conflict(raw)
+                    if (
+                        code == "STALE_GENERATION"
+                        or type(offset) is not int
+                        or not 0 <= offset <= len(content)
+                    ):
+                        if type(expected) is not int:
+                            expected = state.generation
+                        # A longer remote file cannot be resumed in its generation.
+                        if type(offset) is int and offset > len(content):
+                            expected += 1
+                        state.generation = max(state.generation + 1, expected)
+                        offset = 0
                 prefix = hashlib.sha256(memoryview(content)[:offset])
                 state.offset = offset
                 state.final_sha256 = prefix.hexdigest()
@@ -477,8 +559,14 @@ class OpenLabRelayClient:
             raise ValueError("Expected a command payload object")
         if len(_json(payload)) > service.config.api.max_body_bytes:
             raise ApiError("BODY_TOO_LARGE", "Invalid request size", 413)
+        if kind in ("submit_job", "submit_module", "control"):
+            age = command.get("age_seconds", 0)
+            if type(age) not in (int, float) or not math.isfinite(age):
+                raise ValueError("Invalid command age")
+            now = time.monotonic() if kind == "control" else time.time()
+            received = now - max(0.0, float(age))
         if kind == "submit_job":
-            result = service.submit(payload, channel="relay")
+            result = service.submit(payload, channel="relay", received=received)
         elif kind == "submit_module":
             module_id, action, body = payload["module_id"], payload["action"], payload["body"]
             if (
@@ -490,15 +578,11 @@ class OpenLabRelayClient:
             ):
                 raise ValueError("Invalid module request")
             result = service.submit(
-                body, module_id=module_id, module_action=action, channel="relay"
+                body, module_id=module_id, module_action=action, channel="relay", received=received
             )
         elif kind == "remote_decide":
             result = service.runtime_result(service.remote_decide(payload))
         elif kind == "control":
-            age = command.get("age_seconds")
-            received = time.monotonic()
-            if type(age) in (int, float):
-                received -= max(0.0, float(age))
             return 200, service.runtime_result(service.control(payload, received, channel="relay"))
         elif kind == "get_job":
             if not isinstance(payload["job_id"], str):
