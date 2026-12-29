@@ -36,6 +36,9 @@ OpenLab Control 把实验室里的硬件按“职责”分成两类，目录和�
   - 温度/磁场的上下限与最大速率在配置、界面弹窗和运行时统一生效；手动 Set 弹窗确认成功后自动关闭，失败或未确认时保持打开。
   - **Warning** 记录并继续实验（判稳超时作为 Warning 提示后继续等待，仅驱动明确报告 `moving` 时暂停超时计时），**Error** 立即中止 SEQ；SEQ 结束、Stop 或报错默认不会擅自改写温控/磁体设定值，测量模块则在 `run_end` 中按约定收尾输出。
   - 可选异步 HTTP/QQ 报警通知：在顶部 **Settings → Alarm Notifications…** 配置设备名、服务地址、Token 与接收 QQ（留空即关闭，凭据独立保存不入运行归档）；通知正文按 `[设备名][级别][来源]：错误内容` 发送，支持异步发送测试 Warning。
+- **可选外部控制 API、跨网中转与 AI 工具链（默认关闭，零新增依赖）**：
+  - 支持本机回环 HTTP/JSON API（`off` / `preflight_only` / `approval_required` / `auto_run`）：可进行只读状态/能力查询、无副作用 SEQ 与模块预检、保存自包含草稿包、按幂等键与审批流触发运行/模块设置/暂停停止，以及带 `Range`/`If-Range` 的强一致 DAT 摘要与分片下载（详见 [本机 API](docs/LOCAL_API.md)）。
+  - 支持实验机**纯主动出站**的独立 Relay 中转服务（`tools/relay_server.py`）与可选外部薄 MCP stdio 适配器（`tools/openlab_mcp.py`）：实验机不开放入站端口，离线写操作快失败、默认仅上传脱敏投影（可选开启 `upload_rawdata` / `upload_raw_module_settings`）、支持独立 HMAC-SHA256 远程审批；随源码提供配套 AI Skill（`skills/openlab-local/SKILL.md`，详见 [Relay 与 MCP](docs/RELAY_AND_MCP.md)）。
 - **高分屏与统一浅色界面**：界面固定使用高对比度浅色主题，不随 Windows 深色模式或系统配色变化；在 **View → Appearance** 中可分别调整整体缩放与文字大小，并自由选择窗口启动策略。
 
 ## 快速开始
@@ -123,15 +126,17 @@ module_data/<id>/            各模块保存的界面设置
 examples/                    示例 SEQ / DAT / PLT 文件
 runs/                        每次实验的完整数据、日志与配置快照
 docs/                        中文使用与开发教程（MkDocs 站点源码）
+skills/                      可选 AI 助手 Skill（openlab-local，随源码提供，不自动全局安装）
 src/labcontrol/              核心框架源码
 tests/                       核心自动化测试
-tools/                       扫描器与打包辅助脚本（发布包中不保留此目录）
+tools/                       扫描器、打包辅助脚本，以及独立零依赖 Relay 服务与可选 MCP 适配器（发布包中不保留此目录）
 ```
 
 ## 文档导航
 
 - [在线中文文档](https://yang-fu-physics.github.io/openlab-control/)
 - [操作手册](docs/OPERATIONS.md) · [仪表扫描与配置](docs/guides/instrument-scanner.md) · [Data Browser](docs/guides/data-browser.md) · [系统仪表 Log](docs/guides/system-log.md)
+- [本机 API](docs/LOCAL_API.md) · [Relay 与 MCP](docs/RELAY_AND_MCP.md) · [AI Skill](skills/openlab-local/SKILL.md)
 - [Measurement Module 开发教程](docs/development/index.md) · [System Instrument 开发教程](docs/development/system-instrument.md)
 - [配置参考](docs/CONFIGURATION.md) · [SEQ 格式](docs/SEQUENCE_FORMAT.md) · [DAT 与事件格式](docs/DAT_FORMAT.md)
 - [系统架构](docs/ARCHITECTURE.md) · [完整开发规范](docs/DEVELOPMENT_REFERENCE.md)

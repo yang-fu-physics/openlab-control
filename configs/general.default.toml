@@ -51,3 +51,39 @@ directory = "system_instruments"
 startup_timeout_seconds = 10.0
 reconnect_timeout_seconds = 60.0
 reconnect_interval_seconds = 2.0
+
+# Optional external HTTP API & outbound Relay (disabled by default; uncomment to configure).
+# See docs/LOCAL_API.md and docs/RELAY_AND_MCP.md.
+#
+# [api]
+# inbox_directory = "sequences/inbox"
+# sequence_directories = ["sequences", "examples"]
+# state_directory = ".openlab_api"
+# max_body_bytes = 1048576
+# allow_external_seq_paths = false
+# job_ttl_seconds = 300
+# approval_ttl_seconds = 900
+#
+# [api.local]
+# mode = "off" # off | preflight_only | approval_required | auto_run
+# host = "127.0.0.1" # Numeric loopback only: 127.0.0.1 or ::1
+# port = 18765
+# token_env = "OPENLAB_LOCAL_API_TOKEN"
+# token_file = ""
+#
+# [api.relay]
+# mode = "off" # off | preflight_only | approval_required | auto_run
+# endpoint = ""
+# station_id = ""
+# token_env = "OPENLAB_RELAY_TOKEN"
+# token_file = ""
+# approval_secret_env = ""
+# approval_secret_file = ""
+# heartbeat_interval_seconds = 5.0
+# heartbeat_timeout_seconds = 5.0
+# sync_interval_seconds = 5.0
+# sync_timeout_seconds = 10.0
+# command_poll_wait_seconds = 20.0
+# command_poll_timeout_seconds = 30.0
+# upload_rawdata = false
+# upload_raw_module_settings = false

@@ -5,17 +5,17 @@
 ## 1. 线程与进程拓扑
 
 ```text
-GUI 主线程（PySide6）
-├─ MainWindow / SEQ Editor / Data Browser / Live Trend
-├─ Modules Manager 与各模块 Frontend（普通 QWidget）
-└─ RuntimeService（线程安全异步桥）
-            │
-            ▼
-后台 asyncio 运行时线程（唯一事件循环）
-├─ InstrumentManager      系统仪表调度、限值校验、判稳、重连与事件响应
-├─ SequenceEngine         SEQ 树解析执行、Pause / Stop / Fault 收尾
+GUI 主线程（PySide6）                    外部调用方（本机脚本 / AI / 远端客户端 / 薄 MCP）
+├─ MainWindow / SEQ / Data Browser       ├─ 本机 HTTP（127.0.0.1）→ OpenLabLocalAPI（有界线程池）
+├─ Modules Manager 与模块 Frontend       └─ 独立 Relay Server（tools/relay_server.py，HTTPS）
+└─ RuntimeService（线程安全异步桥）               ▲ 仅主动出站 HTTPS（三线程 OpenLabRelayClient）
+            │                                     │
+            ▼                                     │
+后台 asyncio 运行时线程（唯一事件循环）  ◄── ControlApiService（预检 / 权限 / SQLite WAL 幂等与审计）
+├─ InstrumentManager      系统仪表调度、统一控制租约、限值校验、判稳、重连与事件响应
+├─ SequenceEngine         SEQ 树解析执行、预验证扫描计划、Pause / Stop / Fault 收尾
 ├─ MeasurementModuleService 模块生命周期、并行测量与结果校验
-├─ DatRunLogger           所有数据与日志文件的唯一写入者
+├─ DatRunLogger           所有数据与日志文件的唯一写入者 + 跨 Run RunFileJournal 账本
 └─ EventManager / AlarmReporter
             │ 严格 JSON IPC（单帧 ≤ 1 MiB，禁止 pickle 与 NaN）
             ├─ 每个物理 System Instrument 实例 → 独立 spawn 子进程
@@ -76,6 +76,15 @@ Disable → close(api) → 有界回收子进程
 - 系统仪表读链路普通失联后进入自动重连窗（默认 60 秒）并在恢复后核对状态；写命令超时属于结果不确定，直接进入 Faulted，绝不重发；
 - 同一 `Source + Code + Context` 活动事件自动去重，Warning 继续、Error 中止 SEQ。
 
-## 5. 硬件安全边界
+## 5. 外部控制、中转与可选 MCP 分层（默认关闭）
+
+外部控制以统一 HTTP/JSON API 为唯一核心协议，零新增第三方依赖（全部基于 Python 3.11+ 标准库）：
+
+- **本机通道（`OpenLabLocalAPI`）**：有界线程池回环 HTTP 服务，强制数字回环 `Host`、禁 CORS、ASCII Bearer Token 校验与 Windows 创建时私有 DACL，支持 `preflight_only` / `approval_required` / `auto_run` 三档在线模式（详见 [本机 API](LOCAL_API.md)）。
+- **核心编排与强一致读取（`ControlApiService` + `RunFileJournal`）**：所有写操作（SEQ 运行、独立模块启停/设置、`Pause`/`Resume`/`Stop`）共享 `RuntimeService` 统一控制租约与 `RuntimePhase` 原子互斥；硬件写前必须先在 SQLite WAL（`.openlab_api/journal.sqlite`）提交 `DISPATCHED`，进程重启后绝不自动重放遗留写操作。活动 DAT 读取通过跨 Run 规范路径账本（代际锁 + 200 行尾部环形缓存）提供 O(1) 摘要和 `<= 1 MiB` 原子切片。
+- **出站中转与脱敏边界（`OpenLabRelayClient` + `tools/relay_server.py`）**：主进程内拆分为独立的心跳、同步与指令长轮询三线程，实验机绝不开放入站端口；默认配置下（`upload_rawdata = false`、`upload_raw_module_settings = false`）所有同步投影均经 `sanitize.py` 脱敏（`Remark`、VISA 地址、绝对路径、状态 `*.Message` 列及衍生脱敏视图），若显式开启这两个选项则会分别原样上传 `rawdata` 字节或保留原始模块设置字段（可能包含敏感字段）。独立 `RelayServer` 不持有站点审批密钥；远程审批采用站点与独立审批人共享的 HMAC-SHA256 签名与 SQLite `nonce` 防重放。
+- **可选薄 MCP 适配层（`tools/openlab_mcp.py`）**：独立于主进程的纯标准库 stdio 桥接器，映射 11 个只读/预检/草稿/运行/控制工具，不暴露审批与无界大文件下载（详见 [Relay 与 MCP](RELAY_AND_MCP.md)）。
+
+## 6. 硬件安全边界
 
 2026-11-05 已现场确认完成 Lake Shore 340 温控、ZLAN 压缩机控制和 Keithley 6221 + 2182A Delta 测量的实机测试（仅覆盖已测接线与配置）。软件隔离和限值不能替代仪表本机保护、硬件联锁和人工急停。

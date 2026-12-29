@@ -29,7 +29,7 @@ token_env = ""
 token_file = ""
 ```
 
-从项目根目录用 `python run.py` 启动。Windows 上会话文件保存在 `%LOCALAPPDATA%\OpenLab\local-api-<pid>.json`，正常退出时删除。已有目录的所有者或 ACL 不符合要求会阻止接口启动。也可以设置 `token_env = "OPENLAB_LOCAL_API_TOKEN"`，在启动前提供 32 到 256 个无空白的可打印 ASCII 字符，或通过独立的 `token_file` 指定密钥文件。不要把令牌放入项目配置、运行目录或脚本。
+从项目根目录用 `python run.py` 启动。本机接口仅接受与监听地址一致的数字回环 `Host` 头（`127.0.0.1:<port>` 或 `[::1]:<port>`，不接受 `localhost`），并拒绝带 `Origin` 或 `Sec-Fetch-Site: cross-site` 的请求。Windows 上会话文件保存在 `%LOCALAPPDATA%\OpenLab\local-api-<pid>.json`，正常退出时删除。已有目录的所有者或 ACL 不符合要求会阻止接口启动。也可以设置 `token_env = "OPENLAB_LOCAL_API_TOKEN"`，在启动前提供 32 到 256 个无空白的可打印 ASCII 字符，或通过独立的 `token_file` 指定密钥文件。不要把令牌放入项目配置、运行目录或脚本。
 
 下例在只有一个会话文件时读取该实例的能力并预检一份 SEQ。多实例时按 PID 选取会话文件。示例不会启动测量。
 
@@ -81,7 +81,7 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 通过预检和实时就绪检查后直接返回 `202 preparing`，此时已取得独占控制权。可立即用响应中的 `run_instance_id` 停止作业。无需 GUI 确认，两种模式都禁止通过 HTTP 批准或拒绝作业。
 
-任一启用模块有未应用的 GUI 编辑时，运行请求返回 `409 GUI_UNAPPLIED_EDITS`，详见 `error.details.modules`。独立写入只检查目标模块。先在 GUI 处理编辑。受理前因编辑、控制繁忙（`RUNTIME_BUSY`）或就绪检查失败而拒绝时，原键仍可使用。
+任一启用模块有用户手动修改或导入 SEQ 产生的未应用 GUI 编辑时，运行请求返回 `409 GUI_UNAPPLIED_EDITS`，详见 `error.details.modules`。独立写入只检查目标模块；刚通过 API 启用但未在 GUI 修改的模块不会阻断 `auto_run` 继续提交设置。经 API 应用的精确模块设置在用户未改动窗口时会在后续 GUI 运行、停用和关闭保存中保持原值，避免控件精度舍入覆盖。受理前因编辑、控制繁忙（`RUNTIME_BUSY`）或就绪检查失败而拒绝时，原键仍可使用。
 
 ### 执行、查询和重试
 
@@ -117,12 +117,12 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 | POST /jobs、GET /jobs/{job_id} | 预检、草稿、提交运行及查询作业 |
 | GET /audit?limit=100 | SQLite WAL 保存最近 5,000 条作业记录，含预检失败 |
 | GET /runs?limit=50、GET /runs/{run_id} | 运行目录与可下载文件，后续页传入 cursor |
-| GET /runs/{run_id}/data/summary?file=sample.dat&tail=20 | DAT 表头、列名、已提交行数与最多 200 行末尾记录 |
+| GET /runs/{run_id}/data/summary?file=sample.dat&tail=20 | DAT 表头、列名、已提交行数与最多 200 行末尾记录；支持 If-Range 和 If-Match（代际失配返 412） |
 | GET /runs/{run_id}/files/{rel_path} | DAT、events.dat 和 rawdata 的字节下载，支持单段 Range、If-Range 和 If-Match |
 
 `GET /status` 的 `phase` 可能为 `idle`、`preparing`、`starting`、`running`、`paused` 或 `stopping`。GUI 的 Apply and Run 从准备到结束独占控制权。手动写入尚未完成时不能启动，在准备期间按 Stop 会等待当前调用结束并跳过后续步骤，已生效的设置不会回滚。准备失败的事件保留在事件历史中，不会写入下一次实验的 events.dat。
 
-本机操作员每次启动时，引擎在后台检查当前 SEQ 和子序列，生成仅供本次运行使用的扫描计划。GUI 的 Apply and Run 会先完成这一步，再应用模块设置。预检失败或在校验扫描点时停止，不会执行后续 Apply 和移动目标。相同的子序列只读取一次，场扫描的两种候选极性路径预先校验，运行到该步时根据新鲜读数选取路径。HTTP 预检结果不能直接用于启动。
+本机操作员每次启动时，引擎在后台检查当前 SEQ 和子序列，生成仅供本次运行使用的扫描计划。GUI 的 Apply and Run 会先完成这一步，再应用模块设置。预检失败或在校验扫描点时停止，不会执行后续 Apply 和移动目标；这类序列校验错误记入事件历史后不会永久锁死后续已修正的运行（真实仪表和模块故障仍保持锁存）。相同的子序列只读取一次，场扫描的两种候选极性路径预先校验，运行到该步时根据新鲜读数选取路径。HTTP 预检结果不能直接用于启动。GUI 运行的 `Set Datafile` 仅禁止覆写 `runs/` 下其他已存在的历史受管运行目录，仍可写入 `runs/` 根目录或普通自定义子目录；API 提交的 SEQ 仍限定写入当次运行目录内的 `.dat` 文件。
 
 模块扫描默认仍向旧模块发送完整的点列表。模块声明 `omit_scan_points_on_execute = true` 后，逐点调用会去掉 `points_field` 指定的列表，保留当前点和其他参数，包括通道列表。此声明只适用于不依赖完整列表的模块。
 
@@ -133,4 +133,4 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 - 可选的 `[api]` 字段包括 `sequence_directories`、`inbox_directory`、`state_directory`、`max_body_bytes` 和固定为 false 的 `allow_external_seq_paths`。默认目录依次为 sequences 与 examples、sequences/inbox、.openlab_api。请求上限 1 MiB，最多 16 个子文件、8 层调用、10 万扫描点、20 万步。预检在 HTTP 工作线程检查 5 秒预算，无法强制中断单次阻塞的文件操作。
 - 只在可信本机目录试用。Windows 对下载及子序列读取核对最终句柄，对会话凭据使用创建时私有 DACL。草稿和 SQLite 目录依赖本机文件系统权限，尚未完成所有并发路径替换攻击场景的验证。
 - Phase 2 已支持 [Relay、独立远程审批和可选 MCP 适配器](RELAY_AND_MCP.md)。本机和 Relay 模式独立配置，关闭相应通道时设为 `mode = "off"` 后重启。
-- 配套 [OpenLab Skill](../skills/openlab-local/SKILL.md) 随源码提供，不会安装到用户全局目录。
+- 配套 OpenLab Skill 位于仓库的 `skills/openlab-local/SKILL.md`（[GitHub 查看](https://github.com/yang-fu-physics/openlab-control/blob/main/skills/openlab-local/SKILL.md)），随源码提供，不会自动安装到用户全局目录。

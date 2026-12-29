@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 补全外部控制 API / Relay / MCP 文档、MkDocs 导航、`configs/general.default.toml` 默认配置模板与 `skills/openlab-local/SKILL.md`（修复在线文档站严格校验链接问题）。
+
+- 完成本机 API、Relay 客户端与 Relay/MCP 服务端全量审计加固：修复 `Set Datafile` 仅拦截已有历史受管运行目录、序列预检错误不再永久锁死后续运行、纯列表模块扫描补齐硬件上下限校验、`auto_run` 区分 GUI 用户编辑并保留 API 高精度模块设置；补齐无空格 `Remark` 与系统仪表地址/引号路径/模块选项全通道脱敏、历史 Run 同步缓存跳过与重启代际/删除冲突自愈、Relay 增量哈希与无锁分代下载、多站点长轮询线程池余量、旧长轮询淘汰及 MCP `null` 参数与空行兼容。
+
 - 新增独立的 [Relay 服务与可选 MCP 适配器](docs/RELAY_AND_MCP.md)，支持按站点授权、独立签名审批、脱敏文件同步和离线读取。两个工具只需 Python 标准库。
 
 - 本机 API 新增 `auto_run`，支持无 GUI 运行 SEQ、写入模块和通过 `POST /control` 执行 `resume`。未应用的 GUI 编辑会阻止相关写入并返回 `409 GUI_UNAPPLIED_EDITS`。`[api]` 可配置 `job_ttl_seconds`（默认 300）和 `approval_ttl_seconds`（默认 900），范围均为 1 至 900 秒。
