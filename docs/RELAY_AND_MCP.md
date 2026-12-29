@@ -51,7 +51,7 @@ upload_rawdata = false
 upload_raw_module_settings = false
 ```
 
-模式独立于 `[api.local]`，默认 `off`。建议先用 `preflight_only`。在 `auto_run` 下，具备写权限的调用方可以直接操作仪表。原始数据和原始模块设置默认不上传。站点清空状态文件的 Message 列，脱敏事件和 SEQ，生成模块设置摘要。
+模式独立于 `[api.local]`，默认 `off`。建议先用 `preflight_only`。在 `auto_run` 下，具备写权限的调用方可以直接操作仪表。原始数据和原始模块设置默认不上传。站点出站前统一清空状态文件的 `*.Message` 列（历史运行即便修改过状态文件名也会按文件头识别），全通道脱敏 SEQ `Remark` 原文（覆盖 `sequence.sanitized.seq`、事件、`events.sanitized.dat`、运行进度及宽表 DAT `SequenceStep`）、系统与测量仪表 VISA 地址、带引号路径及模块命令选项/显示文本，并生成模块设置摘要 `module_settings.summary.json`。
 
 ## 远程 HTTP
 
@@ -65,9 +65,9 @@ upload_raw_module_settings = false
 | control | 暂停、恢复和停止指定运行 |
 | approve | 转发独立签名的批准或拒绝 |
 
-心跳超时后 `/status` 返回最后状态和 `online: false`。状态和能力缓存在内存中。在线站点的能力摘要变化后，`/capabilities` 在新快照到达前返回 `503 CAPABILITIES_STALE`。离线时仍可查看最后的快照。其余实时请求离线返回 `503 STATION_OFFLINE`，不会等待重连后补发。
+心跳超时后 `/status` 返回最后状态和 `online: false`。状态和能力缓存在内存中。在线站点的能力摘要变化后，`/capabilities` 在新快照到达前返回 `503 CAPABILITIES_STALE`。离线时仍可查看最后的快照。并发转发到站点的请求超过服务端配额时快速返回 `503 SERVER_BUSY`（保留心跳与指令回传余量）；其余实时请求离线返回 `503 STATION_OFFLINE`，不会等待重连后补发。提交运行、模块写入与控制指令均会扣除在 Relay 的排队时长计入 `ttl_seconds`。
 
-同步文件和删除记录保存在磁盘及 `relay.sqlite`，离线仍可查询 `/runs`、DAT 摘要及按代际续传文件。Relay 首次访问旧版存储中的文件时，会按数据库中的代际为磁盘文件名添加 `.g<generation>` 后缀。API 路径保持不变。
+同步文件和删除记录保存在磁盘及 `relay.sqlite`，离线仍可查询 `/runs`、DAT 摘要及按代际续传文件。Relay 按代际分文件存储并在提交 SQLite 后再清理旧代；首次访问旧版存储中的文件时，会按数据库中的代际为磁盘文件名添加 `.g<generation>` 后缀，API 路径保持不变。站点重启后，客户端先发首个分块探测已提交偏移，对未变化的已封口历史文件随后以 0 字节终态确认复用原代际与 ETag，避免重传剩余分块；投影内容缩短或变化时自动升代同步。
 
 尚未上传完毕的文件每次最多下载 1 MiB。收到 `206` 和 `X-Next-Offset` 时，用该偏移量设置 `Range: bytes=<offset>-`，并将原 ETag 作为 `If-Range` 续传。下载或 DAT 摘要返回 412 时，重新读取新一代文件。
 
@@ -102,4 +102,4 @@ python tools/openlab_mcp.py --url http://127.0.0.1:18765/api/v1 --token-env OPEN
 python tools/openlab_mcp.py --url https://relay.example.org/api/v1/stations/lab_1 --token-file operator.token --timeout 35
 ```
 
-每行一条 UTF-8 JSON-RPC 消息。11 个工具覆盖状态、能力、事件、运行列表、DAT 摘要（最多 200 行）、预检、保存、运行、作业查询、模块写入及控制。无审批和原始文件下载工具。适配器拒绝重定向及超过 2 MiB 的响应。
+每行一条 UTF-8 JSON-RPC 消息（自动忽略空行，兼容显式 `"params": null` 和 `"arguments": null`）。11 个工具覆盖状态、能力、事件、运行列表、DAT 摘要（最多 200 行）、预检、保存、运行、作业查询、模块写入及控制。无审批和原始文件下载工具。适配器拒绝重定向及超过 2 MiB 的响应。

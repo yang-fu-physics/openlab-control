@@ -109,6 +109,8 @@ nav:
       - 操作手册: OPERATIONS.md
       - Data Browser: guides/data-browser.md
       - 系统仪表 Log: guides/system-log.md
+      - 本机 API: LOCAL_API.md
+      - Relay 与 MCP: RELAY_AND_MCP.md
       - 常见问题: guides/troubleshooting.md
   - Measurement Module:
       - 从这里开始: development/index.md

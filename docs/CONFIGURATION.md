@@ -107,6 +107,49 @@ reconnect_interval_seconds = 2.0
 
 - 普通读取断线后，按 `reconnect_interval_seconds` 自动重试直至 `reconnect_timeout_seconds`；连回后核对实际目标/速率，绝不自动重发写命令。写入超时属于结果不确定，会立即停机。
 
+### `[api]`、`[api.local]` 与 `[api.relay]`（外部控制与数据接口，默认关闭）
+
+本机 HTTP API 与出站 Relay 通道均默认 `mode = "off"`，彼此独立配置四档权限：`off`、`preflight_only`、`approval_required`、`auto_run`。所有凭据必须通过环境变量（`*_env`）或项目数据目录外的独立文件（`*_file`）提供，严禁把令牌写入 `general.toml` 或运行目录。
+
+```toml
+[api]
+inbox_directory = "sequences/inbox"
+sequence_directories = ["sequences", "examples"]
+state_directory = ".openlab_api"
+max_body_bytes = 1048576
+allow_external_seq_paths = false
+job_ttl_seconds = 300
+approval_ttl_seconds = 900
+
+[api.local]
+mode = "off"
+host = "127.0.0.1"
+port = 18765
+token_env = "OPENLAB_LOCAL_API_TOKEN"
+token_file = ""
+
+[api.relay]
+mode = "off"
+endpoint = ""
+station_id = ""
+token_env = "OPENLAB_RELAY_TOKEN"
+token_file = ""
+approval_secret_env = ""
+approval_secret_file = ""
+heartbeat_interval_seconds = 5.0
+heartbeat_timeout_seconds = 5.0
+sync_interval_seconds = 5.0
+sync_timeout_seconds = 10.0
+command_poll_wait_seconds = 20.0
+command_poll_timeout_seconds = 30.0
+upload_rawdata = false
+upload_raw_module_settings = false
+```
+
+- **`[api]` 通用护栏**：`inbox_directory` 为草稿包目录；`sequence_directories` 为 API `Call Sequence` 允许读取的相对 `.seq` 目录白名单；`state_directory` 保存本地 SQLite WAL 幂等/审计/防重放库（不进入 `runs/*/configuration/`）；`max_body_bytes` 上限 1 MiB；`allow_external_seq_paths` 固定为 `false`；`job_ttl_seconds` 与 `approval_ttl_seconds` 为 1–900 秒整数。
+- **`[api.local]` 本机回环接口**：`host` 仅允许数字回环 `127.0.0.1` 或 `::1`；`token_env` 与 `token_file` 均留空时每次启动自动生成随机令牌，并在 Windows 上以创建时私有 DACL 写入 `%LOCALAPPDATA%\OpenLab\local-api-<pid>.json`。详见 [本机 API](LOCAL_API.md)。
+- **`[api.relay]` 出站中转通道**：站点主动出站连接独立 Relay 服务，无需开放入站端口；生产环境强制 `https://`（仅回环地址允许 `http://` 联调），`command_poll_timeout_seconds` 须严格大于 `command_poll_wait_seconds`。`upload_rawdata` 与 `upload_raw_module_settings` 默认 `false`。详见 [Relay 与 MCP](RELAY_AND_MCP.md)。
+
 ---
 
 ## 2. 测量模块 VISA 资源表：`configs/visa.resources.toml`
