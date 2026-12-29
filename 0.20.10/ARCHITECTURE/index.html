@@ -610,6 +610,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -782,6 +786,62 @@
     
   
     系统仪表 Log
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../LOCAL_API/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    本机 API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../RELAY_AND_MCP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Relay 与 MCP
   
 
     
@@ -1798,10 +1858,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5" class="md-nav__link">
+  <a href="#5-mcp" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. 硬件安全边界
+        5. 外部控制、中转与可选 MCP 分层（默认关闭）
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. 硬件安全边界
       
     </span>
   </a>
@@ -1951,10 +2022,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#5" class="md-nav__link">
+  <a href="#5-mcp" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. 硬件安全边界
+        5. 外部控制、中转与可选 MCP 分层（默认关闭）
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. 硬件安全边界
       
     </span>
   </a>
@@ -1984,17 +2066,17 @@
 <h1 id="_1">系统架构<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h1>
 <p>本文概览 OpenLab Control <code>0.20.10</code> 的进程结构、边界划分与核心运行机制，供系统维护者与核心贡献者参考。</p>
 <h2 id="1">1. 线程与进程拓扑<a class="headerlink" href="#1" title="Permanent link">&para;</a></h2>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>GUI 主线程（PySide6）
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>├─ MainWindow / SEQ Editor / Data Browser / Live Trend
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>├─ Modules Manager 与各模块 Frontend（普通 QWidget）
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>└─ RuntimeService（线程安全异步桥）
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>            │
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>            ▼
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>后台 asyncio 运行时线程（唯一事件循环）
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>├─ InstrumentManager      系统仪表调度、限值校验、判稳、重连与事件响应
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>├─ SequenceEngine         SEQ 树解析执行、Pause / Stop / Fault 收尾
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>GUI 主线程（PySide6）                    外部调用方（本机脚本 / AI / 远端客户端 / 薄 MCP）
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>├─ MainWindow / SEQ / Data Browser       ├─ 本机 HTTP（127.0.0.1）→ OpenLabLocalAPI（有界线程池）
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>├─ Modules Manager 与模块 Frontend       └─ 独立 Relay Server（tools/relay_server.py，HTTPS）
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>└─ RuntimeService（线程安全异步桥）               ▲ 仅主动出站 HTTPS（三线程 OpenLabRelayClient）
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>            │                                     │
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>            ▼                                     │
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>后台 asyncio 运行时线程（唯一事件循环）  ◄── ControlApiService（预检 / 权限 / SQLite WAL 幂等与审计）
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>├─ InstrumentManager      系统仪表调度、统一控制租约、限值校验、判稳、重连与事件响应
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>├─ SequenceEngine         SEQ 树解析执行、预验证扫描计划、Pause / Stop / Fault 收尾
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>├─ MeasurementModuleService 模块生命周期、并行测量与结果校验
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>├─ DatRunLogger           所有数据与日志文件的唯一写入者
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>├─ DatRunLogger           所有数据与日志文件的唯一写入者 + 跨 Run RunFileJournal 账本
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>└─ EventManager / AlarmReporter
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>            │ 严格 JSON IPC（单帧 ≤ 1 MiB，禁止 pickle 与 NaN）
 </span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>            ├─ 每个物理 System Instrument 实例 → 独立 spawn 子进程
@@ -2048,7 +2130,15 @@
 <li>系统仪表读链路普通失联后进入自动重连窗（默认 60 秒）并在恢复后核对状态；写命令超时属于结果不确定，直接进入 Faulted，绝不重发；</li>
 <li>同一 <code>Source + Code + Context</code> 活动事件自动去重，Warning 继续、Error 中止 SEQ。</li>
 </ul>
-<h2 id="5">5. 硬件安全边界<a class="headerlink" href="#5" title="Permanent link">&para;</a></h2>
+<h2 id="5-mcp">5. 外部控制、中转与可选 MCP 分层（默认关闭）<a class="headerlink" href="#5-mcp" title="Permanent link">&para;</a></h2>
+<p>外部控制以统一 HTTP/JSON API 为唯一核心协议，零新增第三方依赖（全部基于 Python 3.11+ 标准库）：</p>
+<ul>
+<li><strong>本机通道（<code>OpenLabLocalAPI</code>）</strong>：有界线程池回环 HTTP 服务，强制数字回环 <code>Host</code>、禁 CORS、ASCII Bearer Token 校验与 Windows 创建时私有 DACL，支持 <code>preflight_only</code> / <code>approval_required</code> / <code>auto_run</code> 三档在线模式（详见 <a href="../LOCAL_API/">本机 API</a>）。</li>
+<li><strong>核心编排与强一致读取（<code>ControlApiService</code> + <code>RunFileJournal</code>）</strong>：所有写操作（SEQ 运行、独立模块启停/设置、<code>Pause</code>/<code>Resume</code>/<code>Stop</code>）共享 <code>RuntimeService</code> 统一控制租约与 <code>RuntimePhase</code> 原子互斥；硬件写前必须先在 SQLite WAL（<code>.openlab_api/journal.sqlite</code>）提交 <code>DISPATCHED</code>，进程重启后绝不自动重放遗留写操作。活动 DAT 读取通过跨 Run 规范路径账本（代际锁 + 200 行尾部环形缓存）提供 O(1) 摘要和 <code>&lt;= 1 MiB</code> 原子切片。</li>
+<li><strong>出站中转与脱敏边界（<code>OpenLabRelayClient</code> + <code>tools/relay_server.py</code>）</strong>：主进程内拆分为独立的心跳、同步与指令长轮询三线程，实验机绝不开放入站端口；默认配置下（<code>upload_rawdata = false</code>、<code>upload_raw_module_settings = false</code>）所有同步投影均经 <code>sanitize.py</code> 脱敏（<code>Remark</code>、VISA 地址、绝对路径、状态 <code>*.Message</code> 列及衍生脱敏视图），若显式开启这两个选项则会分别原样上传 <code>rawdata</code> 字节或保留原始模块设置字段（可能包含敏感字段）。独立 <code>RelayServer</code> 不持有站点审批密钥；远程审批采用站点与独立审批人共享的 HMAC-SHA256 签名与 SQLite <code>nonce</code> 防重放。</li>
+<li><strong>可选薄 MCP 适配层（<code>tools/openlab_mcp.py</code>）</strong>：独立于主进程的纯标准库 stdio 桥接器，映射 11 个只读/预检/草稿/运行/控制工具，不暴露审批与无界大文件下载（详见 <a href="../RELAY_AND_MCP/">Relay 与 MCP</a>）。</li>
+</ul>
+<h2 id="6">6. 硬件安全边界<a class="headerlink" href="#6" title="Permanent link">&para;</a></h2>
 <p>2026-11-05 已现场确认完成 Lake Shore 340 温控、ZLAN 压缩机控制和 Keithley 6221 + 2182A Delta 测量的实机测试（仅覆盖已测接线与配置）。软件隔离和限值不能替代仪表本机保护、硬件联锁和人工急停。</p>
 
 
