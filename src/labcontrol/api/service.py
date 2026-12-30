@@ -250,14 +250,16 @@ class ControlApiService:
             if path.exists():
                 with open_read(path.parent.parent, path) as handle:
                     try:
-                        m["saved_settings"] = tomllib.load(handle)
-                    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+                        saved = tomllib.load(handle)
+                        digest(saved)
+                    except (tomllib.TOMLDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
                         raise ApiError(
                             "INVALID_SAVED_SETTINGS",
                             f"Invalid settings.toml for {m['id']}",
                             500,
                             {"module_id": m["id"]},
                         ) from exc
+                m["saved_settings"] = saved
             else:
                 m["saved_settings"] = {}
         return {**static, "mode": mode, "static_config_sha256": sha, "modules": modules}
@@ -678,7 +680,7 @@ class ControlApiService:
         if review is None or report["state"] != "awaiting_approval":
             raise invalid
         relay = self.config.api.relay
-        return dict(
+        review_body = dict(
             station_id=relay.station_id,
             job_id=job_id,
             state=report["state"],
@@ -698,6 +700,20 @@ class ControlApiService:
                 **self._redactions(),
             ),
         )
+        envelope = json.dumps(
+            {"status": 200, "body": review_body},
+            allow_nan=False,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        if len(envelope) > self.config.api.max_body_bytes:
+            raise ApiError(
+                "REVIEW_TOO_LARGE",
+                "Approval review exceeds relay payload limit; review locally",
+                413,
+            )
+        return review_body
 
     def recheck(self, review):
         review.check_time()

@@ -112,6 +112,7 @@ class OpenLabRelayClient:
         self._capabilities_sha = None
         self._uploads: dict[tuple[str, str], _Upload] = {}
         self._backfilled_runs: set[str] = set()
+        self._backfill_cursor: str | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         # Keep the socket even when getresponse detaches it for Connection: close.
@@ -292,7 +293,7 @@ class OpenLabRelayClient:
     def _sync(self):
         runs = self.service.runs
         journal = runs.journal
-        page = runs.listing(20, None)
+        page = runs.listing(20, None, skip_errors=True)
         recent = page["runs"]
         active = journal.active
         if active:
@@ -303,11 +304,17 @@ class OpenLabRelayClient:
         self._backfilled_runs.difference_update(keep)
         self._sync_runs(recent, journal, historical=False)
         if page["next_cursor"] and not self._stop_event.is_set():
-            # Filter before Runs.info walks the directory. Failed runs remain on the next page.
-            older = runs.listing(20, page["next_cursor"], exclude=self._backfilled_runs)
+            # Filter before Runs.info walks the directory and advance cursor across pages.
+            cursor = self._backfill_cursor
+            if cursor is None or cursor > page["next_cursor"]:
+                cursor = page["next_cursor"]
+            older = runs.listing(20, cursor, exclude=self._backfilled_runs, skip_errors=True)
             history = [row for row in older["runs"] if row["run_id"] not in keep]
             self._sync_runs(history, journal, historical=True)
+            self._backfill_cursor = older["next_cursor"]
             keep.update(row["run_id"] for row in history if row["run_id"] not in self._backfilled_runs)
+        else:
+            self._backfill_cursor = None
         for key in list(self._uploads):
             if key[0] not in keep:
                 del self._uploads[key]

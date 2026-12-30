@@ -491,10 +491,12 @@ class LocalApiTests(ApiFixture):
             self.addCleanup(path.write_bytes, path.read_bytes())
         else:
             self.addCleanup(path.unlink)
-        path.write_text("invalid = [")
-        error = self.request("capabilities", status=500)["error"]
-        self.assertEqual(error["code"], "INVALID_SAVED_SETTINGS")
-        self.assertEqual(error["details"]["module_id"], "tutorial_resistance")
+        for content in ("invalid = [", "last_calibration = 2026-05-01\n", "bad = nan\n"):
+            with self.subTest(content=content.strip()):
+                path.write_text(content)
+                error = self.request("capabilities", status=500)["error"]
+                self.assertEqual(error["code"], "INVALID_SAVED_SETTINGS")
+                self.assertEqual(error["details"]["module_id"], "tutorial_resistance")
 
     def test_ttl_and_datafile_extension(self):
         for ttl in (0, -1, "1", True, 1.5, None):
@@ -1580,6 +1582,32 @@ class AutoRunTests(ApiFixture):
             self.assertEqual(summary["committed_rows"], 1)
         error = self.request(route + "/files/configuration/general.toml", status=403)["error"]
         self.assertEqual(error["code"], "FILE_FORBIDDEN")
+
+    def test_first_enable_validates_deferred_settings_schema_before_apply(self):
+        mid = "tutorial_resistance"
+        cfg = self.runtime.config
+        settings_path = cfg.resolve_project_path(cfg.modules.data_directory) / mid / "settings.toml"
+        settings_path.unlink(missing_ok=True)
+        self.assertFalse(self.runtime.modules.records[mid].enabled)
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        result = self.finished(
+            self.request(
+                "jobs",
+                dict(
+                    self.job,
+                    sequence_text="T Measure\nT End Sequence",
+                    modules={mid: {"base_resistance": 200.0}},
+                    idempotency_key="first-enable-typo",
+                ),
+                202,
+            )
+        )
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["code"], "INVALID_MODULE_SETTINGS")
+        self.assertEqual(result["failed_step"]["action"], "required_apply")
+        self.assertIsNone(result["run_id"])
+        self.assertEqual(self.runtime.modules.records[mid].settings_state, "unapplied")
+        self.assertFalse(settings_path.exists())
 
     def test_auto_run_after_invalid_sequence_still_checks_instrument_errors(self):
         self.runtime.events.report(Severity.ERROR, "instrument:meter", "FAULT", "meter fault")

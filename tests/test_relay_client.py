@@ -598,6 +598,8 @@ class RelayClientTests(unittest.TestCase):
         self.assertEqual(self.requests("/sequence.sanitized.seq/append")[0][1],
                          f"/runs/{ids[-1]}/files/sequence.sanitized.seq/append")
         self.client._sync()
+        self.assertEqual(self.client._backfilled_runs, set(ids[:24]))
+        self.client._sync()
         self.assertEqual(self.client._backfilled_runs, set(ids[:25]))
         self.assertEqual({key for key, _ in self.client._uploads}, set(ids[25:]))
         self.assertEqual(len(self.requests("/sequence.sanitized.seq/append")), 46)
@@ -605,6 +607,30 @@ class RelayClientTests(unittest.TestCase):
             self.client._sync()
             self.assertEqual(info.call_count, 20)
         self.assertEqual(len(self.requests("/sequence.sanitized.seq/append")), 46)
+
+    def test_backfill_survives_unreadable_dir_and_full_failing_page(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        ids = [f"20260101_000000_{i:02d}" for i in range(45)]
+        runs = self.runtime.api_service.runs
+        for idx, key in enumerate(ids):
+            folder = runs.root / key
+            folder.mkdir(parents=True)
+            (folder / "sequence.seq").write_text(SEQ)
+            if 5 <= idx < 25:
+                (folder / "bad.dat").write_text("not a valid dat\n")
+        original_info = runs.info
+
+        def flaky_info(key):
+            if key == ids[4]:
+                raise PermissionError("access denied")
+            return original_info(key)
+
+        with patch.object(runs, "info", side_effect=flaky_info), self.assertLogs(level="WARNING"):
+            self.client._sync()
+            self.assertEqual(self.client._backfilled_runs, set())
+            self.client._sync()
+        self.assertEqual(self.client._backfilled_runs, set(ids[:4]))
 
     def test_historical_custom_logs_and_unchanged_files(self):
         with patch.object(OpenLabRelayClient, "start"):

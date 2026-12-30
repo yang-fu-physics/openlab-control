@@ -79,7 +79,7 @@ upload_raw_module_settings = false
 
 ## 独立审批
 
-使用仅有 `approve` 权限的令牌请求 `GET /jobs/{job_id}/review`，无需 `read`。只可查看本站仍待审批的 Relay 作业。响应包含指纹、到期时间、计划、待检查项、警告和 `previews` 中的脱敏主序列、子序列及模块设置摘要。序列作业还包含 `expected_columns` 和 `scan_points`。设置默认仅展示声明为非敏感的字段，开启原始设置上传后审批预览仍隐藏已标记的敏感值。未知作业返回 404，已处理或过期返回 409。普通作业查询和状态查询仍需 `read`。
+使用仅有 `approve` 权限的令牌请求 `GET /jobs/{job_id}/review`，无需 `read`。只可查看本站仍待审批的 Relay 作业。响应包含指纹、到期时间、计划、待检查项、警告和 `previews` 中的脱敏主序列、子序列及模块设置摘要。序列作业还包含 `expected_columns` 和 `scan_points`。设置默认仅展示声明为非敏感的字段，开启原始设置上传后审批预览仍隐藏已标记的敏感值。未知作业返回 404，已处理或过期返回 409，预览超过请求体上限返回 `413 REVIEW_TOO_LARGE`（需在本机审阅）。普通作业查询和状态查询仍需 `read`。
 
 仅站点和独立审批程序持有相同的 `LAB1_APPROVAL_SECRET`，与所有令牌分开生成。Relay 和 MCP 均不持有此密钥。审批人核对目标站点、作业、完整 SEQ、执行计划和指纹后，由独立程序使用已审阅的 `awaiting_approval` 响应 `job` 生成签名。保持时间戳原始数值类型和精度，每次使用新 nonce。
 

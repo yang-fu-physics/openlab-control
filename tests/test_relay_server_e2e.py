@@ -309,18 +309,46 @@ class RelayTests(RelayFixture):
         cfg = self.runtime.config
         path = cfg.resolve_project_path(cfg.modules.data_directory) / MODULE / "settings.toml"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("bad = [")
         station = self.relay.stations["lab_1"]
+        for bad in ("bad = [", "last_calibration = 2026-05-01\n"):
+            path.write_text(bad)
+            self.wait_for(lambda: "capabilities_sha256" not in station.state)
+            time.sleep(self.config.offline_threshold_seconds)
+            status = self.request("/status")
+            self.assertTrue(status["online"])
+            self.assertEqual(status["run_instance_id"], report["run_instance_id"])
+            path.unlink()
+            self.wait_for(lambda: "capabilities_sha256" in station.state)
+        path.write_text("last_calibration = 2026-05-01\n")
         self.wait_for(lambda: "capabilities_sha256" not in station.state)
-        time.sleep(self.config.offline_threshold_seconds)
         status = self.request("/status")
-        self.assertTrue(status["online"])
-        self.assertEqual(status["run_instance_id"], report["run_instance_id"])
         self.request("/control", dict(action="stop", run_instance_id=status["run_instance_id"],
                                       ttl_seconds=5, idempotency_key="stop"))
         self.wait_for(lambda: self.runtime.phase is RuntimePhase.IDLE)
         path.unlink()
         self.wait_for(lambda: "capabilities_sha256" in station.state)
+
+    def test_oversized_approval_review_returns_413(self):
+        self.start("approval_required")
+        seq_dir = self.root / "sequences"
+        seq_dir.mkdir(exist_ok=True)
+        body = "T Set Temperature 300.000 K at 5.000 K/min\n" * 4000 + "T End Sequence\n"
+        lines = []
+        for idx in range(7):
+            (seq_dir / f"big_{idx}.seq").write_text(body, encoding="utf8")
+            lines.append(f"T Call Sequence sequences/big_{idx}.seq")
+        lines.append("T End Sequence")
+        report = self.request(
+            "/jobs",
+            dict(action="run", sequence_text="\n".join(lines), idempotency_key="oversize-review"),
+            202,
+        )
+        self.request(
+            f"/jobs/{report['job_id']}/review",
+            status=413,
+            token=APPROVER,
+            code="REVIEW_TOO_LARGE",
+        )
 
     def test_auto_control_and_recovery(self):
         self.start()

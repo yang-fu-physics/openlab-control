@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from contextlib import nullcontext
@@ -54,7 +55,7 @@ class Runs:
             raise ApiError("RUN_NOT_FOUND", key, 404)
         return path
 
-    def listing(self, limit, cursor, *, exclude=()):
+    def listing(self, limit, cursor, *, exclude=(), skip_errors=False):
         if not self.root.exists():
             return {"runs": [], "next_cursor": None}
         keys = sorted(
@@ -69,8 +70,17 @@ class Runs:
             ),
             reverse=True,
         )
+        runs = []
+        for key in keys[:limit]:
+            if not skip_errors:
+                runs.append(self.info(key))
+                continue
+            try:
+                runs.append(self.info(key))
+            except (OSError, ValueError, ApiError) as exc:
+                logging.warning("Cannot list run %s: %s", key, exc)
         return {
-            "runs": [self.info(key) for key in keys[:limit]],
+            "runs": runs,
             "next_cursor": keys[limit - 1] if len(keys) > limit else None,
         }
 
