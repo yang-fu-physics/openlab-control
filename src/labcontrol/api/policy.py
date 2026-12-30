@@ -78,6 +78,12 @@ def relative(value: str) -> Path:
     return Path(*parts)
 
 
+def run_dat(path: Path) -> bool:
+    return path.suffix.lower() == ".dat" and path.parts[0].casefold() not in (
+        "configuration", "module_settings", "rawdata"
+    )
+
+
 def checked(root: Path, path: Path) -> Path:
     current = root
     for part in path.relative_to(root).parts:

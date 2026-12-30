@@ -50,6 +50,7 @@ class ModuleRuntimeRecord:
     sequence_commands: tuple[ModuleCommandSpec, ...] = ()
     resource_addresses: frozenset[str] = frozenset()
     configurable: bool | None = None
+    settings_schema: dict[str, Any] | None = None
     settings_revision: int = 0
     settings_state: str = "disabled"
     settings_confirmation: str = "none"
@@ -570,6 +571,7 @@ class MeasurementModuleService:
             # 会让后续 Measure 误以为模块仍可用，因此必须转为 faulted/Disabled。
             record.client = None
             record.enabled = False
+            record.settings_schema = None
             record.state = "faulted"
             record.reset_settings("unknown")
             record.sequence_commands = ()
@@ -616,6 +618,7 @@ class MeasurementModuleService:
         record.enabled = False
         record.state = "disabled"
         record.sequence_commands = ()
+        record.settings_schema = None
         record.reset_settings("unknown")
         self._publish(record, message)
 
@@ -701,6 +704,7 @@ class MeasurementModuleService:
         record.status.update(result)
         record.enabled = True
         record.configurable = client.configurable
+        record.settings_schema = client.settings_schema
         record.reset_settings("unapplied" if record.configurable else "not_configurable")
         record.state = "enabled"
         self.events.resolve_source(f"module:{module_id}")
@@ -743,6 +747,7 @@ class MeasurementModuleService:
         )
         record.client = None
         record.enabled = False
+        record.settings_schema = None
         record.state = "disabled"
         record.sequence_commands = ()
         record.reset_settings("disabled" if failure is None else "unknown")
@@ -1573,6 +1578,7 @@ class MeasurementModuleService:
             await asyncio.to_thread(client.close, remaining)
             record.client = None
             record.enabled = False
+            record.settings_schema = None
             record.state = "disabled"
             record.sequence_commands = ()
             self._publish(record, "Application closing")

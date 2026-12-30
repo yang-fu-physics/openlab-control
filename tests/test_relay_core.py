@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -15,6 +16,7 @@ from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from labcontrol.api.approvals import sign_remote_approval
@@ -30,6 +32,7 @@ from labcontrol.api.sanitize import (
     sanitize_dat_bytes,
     sanitize_events,
     sanitize_job_report,
+    sanitize_review_previews,
     sanitize_run_info,
     sanitize_status,
     sanitize_text,
@@ -37,7 +40,7 @@ from labcontrol.api.sanitize import (
 from labcontrol.config import load_config
 from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.runtime import RuntimeService
-from tests.configuration_fixtures import write_simulated_configuration
+from tests.configuration_fixtures import ROOT, write_simulated_configuration
 
 SECRET = "S" * 48
 TOKEN = "T" * 48
@@ -372,6 +375,61 @@ class RelayServiceTests(unittest.TestCase):
         self.assertEqual(service.submit(JOB, channel="relay")["state"], "completed")
         self.assertFalse(service._pending_reviews)
 
+    def test_review_uses_pending_bundle_and_expires(self):
+        service = self.start()
+        with self.error(404, "JOB_NOT_FOUND"):
+            service.approval_review("missing")
+        sub = self.root / "sequences/sub.seq"
+        sub.parent.mkdir(exist_ok=True)
+        sub.write_text("T Remark hidden-sub\nT Measure\nT End Sequence")
+        seq = "T Remark hidden-main\nT Call Sequence sequences/sub.seq\nT End Sequence"
+        report = service.submit(dict(JOB, sequence_text=seq), channel="relay")
+        key = report["job_id"]
+        sub.write_text("T End Sequence")
+        review = service.approval_review(key)
+        previews = {row["title"]: row["content"] for row in review["previews"]}
+        for title in ("Submitted SEQ", "sequences/sub.seq"):
+            self.assertIn("[REDACTED_REMARK]", previews[title])
+        self.assertIn("T Measure", previews["sequences/sub.seq"])
+        self.assertEqual(review["warnings"][0]["code"], "NO_ENABLED_MODULES")
+        self.assertEqual(review["expected_columns"], report["expected_columns"])
+        self.assertEqual(review["scan_points"], report["scan_points"])
+        self.assertEqual(json.loads(previews["Execution plan"])["ordered_execution_plan"],
+                         report["ordered_execution_plan"])
+        with closing(sqlite3.connect(service.db)) as db:
+            self.assertNotIn("hidden-", " ".join(db.iterdump()))
+        with patch("time.time", return_value=report["expires_at"]):
+            with self.error(409, "APPROVAL_EXPIRED"):
+                service.approval_review(key)
+        self.assertNotIn(key, service._pending_reviews)
+        self.assertEqual(service.job(key)["state"], "expired")
+
+    def test_settings_review_keeps_submission_schema_and_redacts_secrets(self):
+        mid = "tutorial_resistance"
+        shutil.copytree(ROOT / "modules" / mid, self.root / "modules" / mid)
+        service = self.start()
+        values = dict(bus="GPIB0::7::INSTR", path="/home/alice/private", secret="hidden")
+        schema = {"fields": [dict(name=k, type="string", sensitive=k == "secret") for k in values]}
+        with patch.multiple(self.runtime.modules.records[mid], enabled=True, configurable=True,
+                            settings_schema=schema, settings_state="unapplied"):
+            report = service.submit(dict(settings=values, idempotency_key="settings"),
+                                    module_id=mid, module_action="settings", channel="relay")
+        resources = {"meter": {"id": "meter", "address": values["bus"]}}
+        for upload in (False, True):
+            relay = replace(service.config.api.relay, upload_raw_module_settings=upload)
+            api = replace(service.config.api, relay=relay)
+            with (
+                patch.object(service, "config", replace(service.config, api=api)),
+                patch.object(type(service.config), "resource_payload", return_value=resources),
+            ):
+                review = service.approval_review(report["job_id"])
+            self.assertEqual((review["module_id"], review["action"]), (mid, "settings"))
+            previews = {row["title"]: row["content"] for row in review["previews"]}
+            row = json.loads(previews["Active modules"])[mid]
+            self.assertEqual(row["settings_sha256"], digest(values))
+            self.assertEqual(row["settings"], dict(bus="meter", path="[REDACTED_PATH]"))
+            self.assertNotIn("hidden", json.dumps(review))
+
     def test_headless_review_expires(self):
         service = self.start()
         report = service.submit(dict(JOB, ttl_seconds=1), channel="relay")
@@ -379,6 +437,8 @@ class RelayServiceTests(unittest.TestCase):
         while service._pending_reviews:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
+        with self.error(409, "APPROVAL_EXPIRED"):
+            service.approval_review(report["job_id"])
         self.assertEqual(service.job(report["job_id"], "relay")["state"], "expired")
 
     def test_loop_closes_while_scheduling_review_expiry(self):
@@ -396,12 +456,31 @@ class RelayServiceTests(unittest.TestCase):
         self.assertEqual(report["state"], "awaiting_approval")
         self.assertEqual(service.job(report["job_id"], "relay"), report)
 
+    def test_relay_review_cannot_expire_local_approval(self):
+        service = self.start(local="approval_required")
+        self.runtime.approval_ui = True
+        report = service.submit(JOB)
+        key = report["job_id"]
+        with patch("time.time", return_value=report["expires_at"]):
+            with patch.object(service, "_stored_job", side_effect=AssertionError("unexpected lookup")):
+                with self.error(409, "APPROVAL_INVALID"):
+                    service.approval_review(key)
+                with self.error(409, "APPROVAL_INVALID"):
+                    service.approval_review("missing", channel="local")
+            self.assertIn(key, service._pending_reviews)
+            service._resolve_review(key)
+            with self.error(409, "APPROVAL_INVALID"):
+                service.approval_review(key)
+        self.assertEqual(service.job(key), report)
+
     def test_local_review_cannot_be_approved_remotely_or_over_http(self):
         service = self.start(local="approval_required")
         with self.error(403, "APPROVAL_UI_REQUIRED"):
             service.submit(JOB)
         self.runtime.approval_ui = True
         report = service.submit(JOB)
+        with self.error(409, "APPROVAL_INVALID"):
+            service.approval_review(report["job_id"])
         with self.error(409, "APPROVAL_INVALID"):
             self.decide(self.signed(report))
         for route in ("approve", "reject"):
@@ -739,10 +818,11 @@ class RelayViewTests(unittest.TestCase):
             "fields": [
                 {"name": "resource"},
                 {"name": "label"},
-                {"name": "secret", "sensitive": True},
+                {"name": "secret", "sensitive": True, "default": "hidden"},
             ]
         }
         filtered = sanitize_capabilities(self.caps)["modules"][0]
+        self.assertNotIn("hidden", json.dumps(filtered))
         self.assertEqual(
             filtered["confirmed_settings"], dict(resource="meter", label="[REDACTED_PATH]")
         )
@@ -752,6 +832,33 @@ class RelayViewTests(unittest.TestCase):
             dict(filtered["confirmed_settings"], secret="hidden"),
         )
         self.assertNotIn("custom-bus", json.dumps(raw).lower())
+
+    def test_review_redacts_resource_addresses_and_dict_schema_secrets(self):
+        schema = {"fields": {
+            "resource": {},
+            "secret": dict(sensitive=True, default="hidden", choices=["hidden"]),
+        }}
+        self.module["settings_schema"] = schema
+        filtered = sanitize_capabilities(self.caps)["modules"][0]
+        self.assertEqual(filtered["settings_schema"]["fields"]["secret"], {"sensitive": True})
+        self.assertEqual(filtered["saved_settings"], {"resource": "meter"})
+        review = SimpleNamespace(
+            settings_schemas={"demo": schema},
+            previews=(
+                ("Submitted SEQ", "T Set custom-bus"),
+                ("sub.seq", "T Set Custom-Bus"),
+                ("Execution plan", "CUSTOM-BUS"),
+                ("Active modules", json.dumps({"demo": {"settings": self.values}})),
+            ),
+        )
+        previews = sanitize_review_previews(
+            review, resources=self.resources, addresses=(), project_root=self.root,
+            upload_raw_module_settings=True,
+        )
+        for row in previews[:3]:
+            self.assertIn("[REDACTED_VISA]", row["content"])
+        settings = json.loads(previews[-1]["content"])["demo"]["settings"]
+        self.assertEqual(settings, dict(resource="meter", label="[REDACTED_PATH]"))
 
     def test_status_events_reports_and_info(self):
         message = "CUSTOM-bus disconnected at /var/private/log"

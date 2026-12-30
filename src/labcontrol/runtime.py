@@ -29,7 +29,7 @@ from .api.server import OpenLabLocalAPI
 from .api.relay_client import OpenLabRelayClient
 from .api.service import ControlApiService
 from .api.approvals import Review
-from .api.planning import ApiError
+from .api.planning import ApiError, validate_settings
 from .api.preflight import module_digest
 from .api.journal import RunFileJournal
 from .system_log import SystemLogRecorder
@@ -560,15 +560,29 @@ class RuntimeService:
         if already_preparing:
             service.check_gui_edits(approval.module_id)
         execution = verified.plan
-        steps = [
+        lifecycle_steps = [
             *(dict(action="disable", module_id=k) for k in execution["to_disable"]),
             *(dict(action="enable", module_id=k) for k in execution["to_enable"]),
-            *execution["ordered_apply_steps"],
         ]
+        apply_steps = execution["ordered_apply_steps"]
+        steps = [*lifecycle_steps, *apply_steps]
         if steps:
             details["failed_step"] = {"action": "dispatch"}
             await asyncio.to_thread(change, approval, "dispatched")
-            for step in steps:
+            for step in lifecycle_steps:
+                if self.phase is RuntimePhase.STOPPING:
+                    return RunState.STOPPED
+                details["failed_step"] = step
+                await self._finish_write(self._approved_step, approval, verified, step, details)
+            if self.phase is RuntimePhase.STOPPING:
+                return RunState.STOPPED
+            for step in apply_steps:
+                key = step["module_id"]
+                record = self.modules.records[key]
+                if record.configurable is not False and record.settings_schema is not None:
+                    details["failed_step"] = step
+                    validate_settings(key, verified.settings[key], record.settings_schema)
+            for step in apply_steps:
                 if self.phase is RuntimePhase.STOPPING:
                     return RunState.STOPPED
                 details["failed_step"] = step

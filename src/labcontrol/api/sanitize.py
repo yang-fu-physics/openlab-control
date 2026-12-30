@@ -87,18 +87,23 @@ def _clean(value, redact, ids=None):
     return value
 
 
+def _settings_fields(schema):
+    fields = schema.get("fields") if isinstance(schema, dict) else None
+    if isinstance(fields, list):
+        return {
+            field.get("name", field.get("key", field.get("id"))): field
+            for field in fields
+            if isinstance(field, dict)
+        }
+    return fields if isinstance(fields, dict) else None
+
+
 def _settings(values, schema, upload_raw, redact, ids):
     if not isinstance(values, dict):
         return None
     if not upload_raw:
-        fields = schema.get("fields") if isinstance(schema, dict) else None
-        if isinstance(fields, list):
-            fields = {
-                field.get("name", field.get("key", field.get("id"))): field
-                for field in fields
-                if isinstance(field, dict)
-            }
-        if not isinstance(fields, dict):
+        fields = _settings_fields(schema)
+        if fields is None:
             return None
         allowed = {
             key
@@ -147,14 +152,20 @@ def sanitize_capabilities(
     modules = []
     for module in caps["modules"]:
         row = _module_resources(module, ids, redact)
+        schema = module.get("settings_schema")
+        if schema:
+            clean_schema = _clean(schema, redact, ids)
+            for field in _settings_fields(clean_schema).values():
+                if field.get("sensitive"):
+                    field.pop("default", None)
+                    field.pop("choices", None)
+            row["settings_schema"] = clean_schema
         for field in _HELD:
             owners.update(dict.fromkeys(row[field], module["id"]))
         for field in _SETTINGS:
             values = module.get(field)
             row[field + "_sha256"] = digest(values) if isinstance(values, dict) else None
-            row[field] = _settings(
-                values, module.get("settings_schema"), upload_raw_module_settings, redact, ids
-            )
+            row[field] = _settings(values, schema, upload_raw_module_settings, redact, ids)
         modules.append(row)
     inventory = []
     for key, resource in resources.items():
@@ -232,7 +243,7 @@ def sanitize_job_report(
     project_root: Path | None = None,
 ) -> dict:
     redact = _redactor(project_root, addresses, remarks=True)
-    result = _clean_fields(report, ("message", "error", "details"), redact)
+    result = _clean_fields(report, ("message", "error", "details", "expected_columns"), redact)
     if "progress" in report:
         result["progress"] = _clean_fields(report["progress"], ("message", "step_path"), redact)
     for key in ("bundle_directory", "sequence_path"):
@@ -336,6 +347,35 @@ def build_sequence_sanitized_seq(
             line = call[1] + _relative_path(call[2].strip(), project_root)
         lines.append(redact(line))
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def sanitize_review_previews(review, *, resources, upload_raw_module_settings, addresses, project_root):
+    ids = resource_address_map(resources)
+    addresses = (*ids, *addresses)
+    redact = _redactor(project_root, addresses)
+    previews = []
+    for title, content in review.previews:
+        if title == "Active modules":
+            modules = json.loads(content)
+            for key, row in modules.items():
+                values = row["settings"]
+                row["settings_sha256"] = digest(values) if values is not None else None
+                schema = review.settings_schemas.get(key)
+                # Even an opted-in reviewer must not receive explicitly sensitive values.
+                if schema and values is not None:
+                    for name, field in _settings_fields(schema).items():
+                        if field.get("sensitive"):
+                            values.pop(name, None)
+                row["settings"] = _settings(values, schema, upload_raw_module_settings, redact, ids)
+            content = json.dumps(modules, ensure_ascii=False, indent=2)
+        elif title == "Execution plan":
+            content = redact(content)
+        else:
+            content = build_sequence_sanitized_seq(
+                content, addresses=addresses, project_root=project_root
+            ).decode()
+        previews.append(dict(title=redact(title), content=content))
+    return previews
 
 
 def build_module_settings_summary(

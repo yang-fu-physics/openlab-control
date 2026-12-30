@@ -13,6 +13,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -993,6 +994,23 @@ class ModuleWorkerTimeoutTests(unittest.TestCase):
                 "OpenLabModule-timeout_module",
                 [child.name for child in multiprocessing.active_children()],
             )
+
+    def test_parent_rejects_invalid_settings_handshake(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            client = ModuleWorkerClient(self._descriptor(Path(temp)))
+            self.assertIsNone(client.settings_schema)
+            for metadata in (dict(configurable=True), dict(configurable=True, settings_schema={}),
+                             dict(configurable=1, settings_schema=None)):
+                hello = dict(type="ready", columns=[dict(name="Value")], **metadata)
+                with (
+                    self.subTest(metadata=metadata),
+                    patch("labcontrol.measurement.worker._receive_message", return_value=hello),
+                    self.assertRaises(WorkerRequestError) as error,
+                ):
+                    client.start()
+                self.assertEqual(error.exception.code, "MODULE_WORKER_START_FAILED")
+                self.assertIsNone(client._process)
+                self.assertIsNone(client._connection)
 
     def test_worker_validates_optional_display_columns(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

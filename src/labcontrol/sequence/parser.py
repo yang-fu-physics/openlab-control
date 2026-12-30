@@ -746,6 +746,11 @@ def parse_sequence(
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
         if not raw_line.strip():
             continue
+        if saw_end_sequence:
+            issues.append(SequenceIssue(
+                line_number, "error", "Unexpected content after End Sequence", raw_line
+            ))
+            continue
         prefix_match = re.match(
             r"^\s*(?P<flag>[TF])(?:\s|$)(?P<payload>.*)$",
             raw_line,
@@ -763,7 +768,7 @@ def parse_sequence(
                 issues.append(SequenceIssue(
                     line_number, "error", "A Scan remains open before End Sequence", raw_line
                 ))
-            break
+            continue
         if lowered == "end scan":
             if len(stack) == 1:
                 issues.append(SequenceIssue(line_number, "error", "Unexpected End Scan", raw_line))

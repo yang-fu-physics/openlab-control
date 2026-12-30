@@ -85,6 +85,8 @@ class MCPTests(RelayFixture):
             "get_status",
             "get_capabilities",
             "get_events",
+            "get_audit",
+            "get_run",
             "list_runs",
             "get_run_summary",
             "preflight_job",
@@ -94,13 +96,16 @@ class MCPTests(RelayFixture):
             "module_write",
             "control_run",
         }
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 13)
         self.assertEqual({t["name"] for t in tools}, {"openlab_" + name for name in names})
         self.assertTrue(all(t["inputSchema"]["additionalProperties"] is False for t in tools))
         self.rpc("unknown", error=-32601)
         for name, args in (
             ("approve", {}),
             ("reject", {}),
+            ("get_run", dict(run_id="../x")),
+            ("get_audit", dict(limit=0)),
+            ("get_audit", dict(limit=501)),
             ("submit_run", {"sequence_text": WAIT}),
             ("preflight_job", dict(sequence_text=WAIT, action="run")),
             ("get_run_summary", dict(run_id="x", file="test.dat", tail=201)),
@@ -146,6 +151,11 @@ class MCPTests(RelayFixture):
             )
 
         self.wait_for(synced)
+        run = self.call("get_run", run_id=paths.directory.name)
+        self.assertEqual(run["run_id"], paths.directory.name)
+        self.assertIn("experiment.dat", [file["path"] for file in run["files"]])
+        self.assertEqual(len(self.call("get_audit", limit=1)["records"]), 1)
+        self.assertGreater(len(self.call("get_audit")["records"]), 1)
         summary = self.call(
             "get_run_summary", run_id=paths.directory.name, file="experiment.dat", tail=1
         )

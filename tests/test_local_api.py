@@ -22,15 +22,18 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from tests.configuration_fixtures import write_simulated_configuration
 from labcontrol.config import load_config, ConfigurationError
+from labcontrol.datafile import DatRunLogger
 from labcontrol.runtime import RuntimeService
+from labcontrol.measurement.manifest import ModuleColumn
 from labcontrol.measurement.service import ModuleRuntimeRecord
+from labcontrol.measurement.worker import _normalize_settings_schema
 from labcontrol.module_commands import ModulePointLimitSpec, resolve_module_scan_points
 from labcontrol.instruments.base import InstrumentError
 from labcontrol.models import RunState, RuntimePhase, Severity
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.sequence.parser import load_sequence
 from labcontrol.sequence.module_settings import load_sequence_module_settings
-from labcontrol.api.planning import ApiError, digest, plan_modules
+from labcontrol.api.planning import ApiError, digest, plan_modules, validate_settings
 from labcontrol.api.approvals import Review, RunApprovals
 from labcontrol.api.service import ControlApiService
 from labcontrol.api.server import OpenLabLocalAPI
@@ -145,6 +148,8 @@ class LocalApiTests(ApiFixture):
         self.assertEqual(report["scan_points"], 21)
         self.assertEqual(report["ordered_execution_plan"]["to_enable"], ["tutorial_resistance"])
         self.assertTrue(report["deferred_checks"])
+        self.assertIsNone(report["expected_columns"])
+        self.assertEqual(report["warnings"], [])
         self.assertEqual(report, self.request("jobs/" + report["job_id"]))
         staged = self.request("jobs", {**HALL, "action": "stage"})
         self.assertEqual(staged["approval_fingerprint"], report["approval_fingerprint"])
@@ -155,6 +160,11 @@ class LocalApiTests(ApiFixture):
         self.assertIn(staged["job_id"], [r["job_id"] for r in self.request("audit")["records"]])
 
     def test_invalid(self):
+        error = self.request("jobs", dict(
+            action="preflight", sequence_text="T Remark sample\nT End Sequence\nT Measure"
+        ), 422)["error"]
+        self.assertEqual(error["code"], "SEQUENCE_PARSE_ERROR")
+        self.assertIn("Line 3", error["message"])
         for line in [
             "T Set Temperature 900 K at 1 K/min",
             "T Unrecognized",
@@ -177,12 +187,39 @@ class LocalApiTests(ApiFixture):
         self.request("jobs", {**HALL, "modules": {"tutorial_resistance": {"bad": None}}}, 422)
         self.request("jobs", {**HALL, "module_versions": {"tutorial_resistance": "9"}}, 422)
 
+    def test_preflight_columns_use_runtime_snapshot(self):
+        service = self.runtime.api_service
+        record = self.runtime.modules.records["tutorial_resistance"]
+        metric_schemas = DatRunLogger.metric_schemas
+
+        def capture(readings):
+            self.assertIs(asyncio.get_running_loop(), self.runtime._loop)
+            return metric_schemas(readings)
+
+        with (
+            patch.multiple(record, enabled=True, settings_state="not_configurable"),
+            patch.object(record.descriptor, "columns", (ModuleColumn("Captured"),)),
+            patch.object(DatRunLogger, "metric_schemas", side_effect=capture) as metrics,
+        ):
+            plan = service._preflight()
+        metrics.assert_called_once()
+        report = plan.validate(dict(action="preflight", sequence_text="T Measure\nT End Sequence"))
+        self.assertTrue(report["expected_columns"][-1].endswith("Captured"))
+
     def test_module_state_and_measurement(self):
         mid = "tutorial_resistance"
         static = self.request("capabilities")["static_config_sha256"]
         self.runtime.enable_module(mid).result(10)
         try:
             before = self.request("capabilities")["modules"][0]
+            fields = before["settings_schema"]["fields"]
+            self.assertEqual({f["name"] for f in fields}, HALL["modules"][mid].keys())
+            self.assertFalse(any(f["required"] for f in fields))
+            for values in ({"delay_seconds": -1}, {"delay_seconds": 61}, {"noise_ohm": True},
+                           {"base_resistance_ohm": 0}, {"unexpected": 1}):
+                error = self.request("jobs", dict(HALL, modules={mid: values}), 422)["error"]
+                self.assertEqual(error["code"], "INVALID_MODULE_SETTINGS")
+            self.assertFalse(self.request("jobs", dict(HALL, modules={mid: {}}))["deferred_checks"])
             self.assertTrue(before["configurable"])
             self.assertEqual(before["settings_state"], "unapplied")
             self.runtime.apply_module_settings(mid, HALL["modules"][mid]).result(5)
@@ -209,11 +246,13 @@ class LocalApiTests(ApiFixture):
             )
             key = self.runtime.logger.paths.directory.name
             summary = self.request("runs/" + key + "/data/summary?file=hall.dat&tail=2")
+            self.assertEqual(report["expected_columns"], summary["columns"])
             self.assertEqual(summary["committed_rows"], 4)
             self.assertEqual(len(summary["tail"]), 2)
         finally:
             self.runtime.disable_module(mid).result(5)
         self.assertIsNone(self.request("capabilities")["modules"][0]["last_applied_request"])
+        self.assertIsNone(self.request("capabilities")["modules"][0]["settings_schema"])
 
     def test_plain_scan_enforces_hardware_maximum(self):
         mid = "tutorial_resistance"
@@ -452,10 +491,12 @@ class LocalApiTests(ApiFixture):
             self.addCleanup(path.write_bytes, path.read_bytes())
         else:
             self.addCleanup(path.unlink)
-        path.write_text("invalid = [")
-        error = self.request("capabilities", status=500)["error"]
-        self.assertEqual(error["code"], "INVALID_SAVED_SETTINGS")
-        self.assertEqual(error["details"]["module_id"], "tutorial_resistance")
+        for content in ("invalid = [", "last_calibration = 2026-05-01\n", "bad = nan\n"):
+            with self.subTest(content=content.strip()):
+                path.write_text(content)
+                error = self.request("capabilities", status=500)["error"]
+                self.assertEqual(error["code"], "INVALID_SAVED_SETTINGS")
+                self.assertEqual(error["details"]["module_id"], "tutorial_resistance")
 
     def test_ttl_and_datafile_extension(self):
         for ttl in (0, -1, "1", True, 1.5, None):
@@ -583,7 +624,7 @@ class LocalApiTests(ApiFixture):
         self.assertEqual(len(list(inbox.glob("*_retry_*"))), 1)
         keyed = {**job, "idempotency_key": "stage-test-1"}
         service = ControlApiService(self.runtime)
-        with patch.object(service, "capabilities", side_effect=AssertionError("must replay")):
+        with patch.object(service, "_preflight", side_effect=AssertionError("must replay")):
             self.assertEqual(service.submit(keyed), results[0])
         conflict = self.request("jobs", {**keyed, "name": "other"}, 409)
         self.assertEqual(conflict["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT")
@@ -855,6 +896,10 @@ class ApprovalTests(ApiFixture):
             job = dict(module_version="0.1.1", ttl_seconds=60)
             if action == "settings":
                 job["settings"] = HALL["modules"][mid]
+                error = self.request(path + action, dict(
+                    idempotency_key="invalid-delay", settings={"delay_seconds": -1}
+                ), 422)["error"]
+                self.assertEqual(error["code"], "INVALID_MODULE_SETTINGS")
             headers = {"Idempotency-Key": "module-" + action}
             with patch.object(runtime, "approval_ui", False):
                 self.request(path + action, job, 403, headers)
@@ -882,6 +927,17 @@ class ApprovalTests(ApiFixture):
                 self.assertEqual(
                     self.request("capabilities")["modules"][0]["saved_settings"], job["settings"]
                 )
+
+    def test_missing_settings_schema_defers_both_writes(self):
+        mid = "tutorial_resistance"
+        with patch.multiple(self.runtime.modules.records[mid], enabled=True, configurable=True,
+                            settings_state="unapplied", settings_schema=None):
+            report = self.request("jobs", dict(self.job, action="preflight", modules={mid: {}}))
+            self.assertEqual(report["deferred_checks"], ["settings:" + mid])
+            report = self.request(f"modules/{mid}/settings",
+                                  dict(idempotency_key="no-schema", settings={}), 202)
+            self.assertEqual(report["deferred_checks"], ["settings:" + mid])
+            self.decide(self.review(), False)
 
     def test_module_guardrails(self):
         mid = "tutorial_resistance"
@@ -1500,6 +1556,59 @@ class AutoRunTests(ApiFixture):
         self.assertIsNone(self.runtime.instruments._control_owner)
         return self.request("jobs/" + report["job_id"])
 
+    def test_system_columns_and_nested_datafiles(self):
+        job = dict(self.job, action="preflight", sequence_text="F Measure\nT End Sequence")
+        self.assertFalse(self.request("jobs", job)["warnings"])
+        for path in ("rawdata/test.dat", "configuration/x.dat", "module_settings/x.dat", "events.dat"):
+            seq = f"T Set Datafile create {path}\nT End Sequence"
+            error = self.request("jobs", dict(job, sequence_text=seq), 422)["error"]
+            self.assertEqual(error["code"], "DATAFILE_FORBIDDEN")
+        names = [f"day1/{folder}/hall.dat" for folder in ("rawdata", "configuration", "module_settings")]
+        seq = "".join(f"T Set Datafile create {name}\nT Measure\n" for name in names) + "T End Sequence"
+        report = self.request("jobs", dict(job, sequence_text=seq))
+        self.assertEqual([w["code"] for w in report["warnings"]], ["NO_ENABLED_MODULES"])
+        result = self.finished(self.request("jobs", dict(
+            self.job, sequence_text=seq, idempotency_key="nested-dat"
+        ), 202))
+        self.assertEqual(result["state"], "completed")
+        route = "runs/" + result["run_id"]
+        files = {f["path"] for f in self.request(route)["files"]}
+        for name in names:
+            self.assertIn(name, files)
+            data, _ = self.request(route + "/files/" + name)
+            self.assertIn(b"[Data]", data)
+            summary = self.request(route + "/data/summary?file=" + name)
+            self.assertEqual(summary["columns"], report["expected_columns"])
+            self.assertEqual(summary["committed_rows"], 1)
+        error = self.request(route + "/files/configuration/general.toml", status=403)["error"]
+        self.assertEqual(error["code"], "FILE_FORBIDDEN")
+
+    def test_first_enable_validates_deferred_settings_schema_before_apply(self):
+        mid = "tutorial_resistance"
+        cfg = self.runtime.config
+        settings_path = cfg.resolve_project_path(cfg.modules.data_directory) / mid / "settings.toml"
+        settings_path.unlink(missing_ok=True)
+        self.assertFalse(self.runtime.modules.records[mid].enabled)
+        self.addCleanup(lambda: self.runtime.disable_module(mid).result(5))
+        result = self.finished(
+            self.request(
+                "jobs",
+                dict(
+                    self.job,
+                    sequence_text="T Measure\nT End Sequence",
+                    modules={mid: {"base_resistance": 200.0}},
+                    idempotency_key="first-enable-typo",
+                ),
+                202,
+            )
+        )
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["code"], "INVALID_MODULE_SETTINGS")
+        self.assertEqual(result["failed_step"]["action"], "required_apply")
+        self.assertIsNone(result["run_id"])
+        self.assertEqual(self.runtime.modules.records[mid].settings_state, "unapplied")
+        self.assertFalse(settings_path.exists())
+
     def test_auto_run_after_invalid_sequence_still_checks_instrument_errors(self):
         self.runtime.events.report(Severity.ERROR, "instrument:meter", "FAULT", "meter fault")
         job = dict(self.job, idempotency_key="corrected")
@@ -1804,6 +1913,29 @@ class AutoRunTests(ApiFixture):
 
 
 class ApiPolicyTests(unittest.TestCase):
+    def test_settings_schema_types_bounds_and_choices(self):
+        fields = [
+            dict(name="n", type="int", required=True, minimum=1, exclusive_maximum=3),
+            dict(name="mode", type="choice", choices=["a", "b"]),
+            dict(name="on", type="bool"), dict(name="label", type="string", choices=["test"]),
+            dict(name="x", type="float", exclusive_minimum=0, maximum=1, choices=[0.5, 1.0]),
+        ]
+        schema = _normalize_settings_schema(dict(fields=fields))
+        validate_settings("demo", dict(n=1, mode="a", on=False, label="test", x=1), schema)
+        for values in ({}, dict(n=True), dict(n=1.0), dict(n=3), dict(n=1, mode="c"),
+                       dict(n=2, on=1), dict(n=2, label="other"), dict(n=2, x=True),
+                       dict(n=2, x=0.75), dict(n=2, x=float("nan"))):
+            with self.assertRaises(ApiError) as exc:
+                validate_settings("demo", values, schema)
+            self.assertEqual(exc.exception.code, "INVALID_MODULE_SETTINGS")
+        for field in (fields[0], dict(name="y", type="bad"), dict(name="z", type="choice"),
+                      dict(name="a", type="int", default=True),
+                      dict(name="a", type="int", choices=["abc"]),
+                      dict(name="a", type="float", maximum=10, choices=[99])):
+            with self.assertRaises(TypeError):
+                _normalize_settings_schema(dict(fields=fields + [field]))
+        with self.assertRaises(TypeError):
+            _normalize_settings_schema(dict(fields=fields, extra=True))
 
     def test_review_preserves_non_ascii_module_settings(self):
         plan = Mock(

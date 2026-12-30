@@ -63,7 +63,11 @@ upload_raw_module_settings = false
 | preflight / stage | 分别允许 POST /jobs 的预检和保存草稿 |
 | write | 提交运行、启停模块和写入设置 |
 | control | 暂停、恢复和停止指定运行 |
-| approve | 转发独立签名的批准或拒绝 |
+| approve | GET /jobs/{job_id}/review，转发独立签名的批准或拒绝 |
+
+模块设置损坏或能力上传失败会触发 `RELAY_CAPABILITIES_UNAVAILABLE` 警告，状态心跳和远程停止仍可用。此时缓存的能力可能过时。每轮同步优先处理活动运行和最新 20 次运行，再补传最多 20 次较早的运行，失败项会重试。
+
+预检沿用[本机规则](LOCAL_API.md)，包括已启用模块的可选 `settings_schema`、`warnings`、`expected_columns` 和仅在运行目录顶层生效的保留目录限制。
 
 心跳超时后 `/status` 返回最后状态和 `online: false`。状态和能力缓存在内存中。在线站点的能力摘要变化后，`/capabilities` 在新快照到达前返回 `503 CAPABILITIES_STALE`。离线时仍可查看最后的快照。并发转发到站点的请求超过服务端配额时快速返回 `503 SERVER_BUSY`（保留心跳与指令回传余量）；其余实时请求离线返回 `503 STATION_OFFLINE`，不会等待重连后补发。提交运行、模块写入与控制指令均会扣除在 Relay 的排队时长计入 `ttl_seconds`。
 
@@ -74,6 +78,8 @@ upload_raw_module_settings = false
 收到 504 或连接中断时，操作可能已派发。核对作业，仅用原请求和原幂等键重试。遇到 `409 COMMAND_RESULT_UNKNOWN` 时停止自动重试，现场核实。
 
 ## 独立审批
+
+使用仅有 `approve` 权限的令牌请求 `GET /jobs/{job_id}/review`，无需 `read`。只可查看本站仍待审批的 Relay 作业。响应包含指纹、到期时间、计划、待检查项、警告和 `previews` 中的脱敏主序列、子序列及模块设置摘要。序列作业还包含 `expected_columns` 和 `scan_points`。设置默认仅展示声明为非敏感的字段，开启原始设置上传后审批预览仍隐藏已标记的敏感值。未知作业返回 404，已处理或过期返回 409，预览超过请求体上限返回 `413 REVIEW_TOO_LARGE`（需在本机审阅）。普通作业查询和状态查询仍需 `read`。
 
 仅站点和独立审批程序持有相同的 `LAB1_APPROVAL_SECRET`，与所有令牌分开生成。Relay 和 MCP 均不持有此密钥。审批人核对目标站点、作业、完整 SEQ、执行计划和指纹后，由独立程序使用已审阅的 `awaiting_approval` 响应 `job` 生成签名。保持时间戳原始数值类型和精度，每次使用新 nonce。
 
@@ -102,4 +108,4 @@ python tools/openlab_mcp.py --url http://127.0.0.1:18765/api/v1 --token-env OPEN
 python tools/openlab_mcp.py --url https://relay.example.org/api/v1/stations/lab_1 --token-file operator.token --timeout 35
 ```
 
-每行一条 UTF-8 JSON-RPC 消息（自动忽略空行，兼容显式 `"params": null` 和 `"arguments": null`）。11 个工具覆盖状态、能力、事件、运行列表、DAT 摘要（最多 200 行）、预检、保存、运行、作业查询、模块写入及控制。无审批和原始文件下载工具。适配器拒绝重定向及超过 2 MiB 的响应。
+每行一条 UTF-8 JSON-RPC 消息（自动忽略空行，兼容显式 `"params": null` 和 `"arguments": null`）。13 个工具覆盖状态、能力、事件、审计（`openlab_get_audit`，可选 `limit` 为 1–500）、运行列表、运行详情（`openlab_get_run`，传 `run_id`）、DAT 摘要（最多 200 行）、预检、保存、运行、作业查询、模块写入及控制。无审批和原始文件下载工具。适配器拒绝重定向及超过 2 MiB 的响应。

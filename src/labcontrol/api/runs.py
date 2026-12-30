@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from contextlib import nullcontext
 from pathlib import Path
 
-from .policy import checked, relative
+from .policy import checked, relative, run_dat
 from .planning import ApiError
 from .files import open_read
 from .journal import historical_summary
@@ -34,12 +35,10 @@ def byte_range(value, size, active):
 
 
 def allowed(path):
-    parts = [part.casefold() for part in path.parts]
-    if len(parts) == 2 and parts[0] == "rawdata":
-        return path.suffix.lower() == ".rawdata"
-    return (
-        not ({"configuration", "module_settings", "rawdata"} & set(parts))
-        and path.suffix.lower() == ".dat"
+    return run_dat(path) or (
+        len(path.parts) == 2
+        and path.parts[0].casefold() == "rawdata"
+        and path.suffix.lower() == ".rawdata"
     )
 
 
@@ -56,22 +55,38 @@ class Runs:
             raise ApiError("RUN_NOT_FOUND", key, 404)
         return path
 
-    def listing(self, limit, cursor):
+    def listing(self, limit, cursor, *, exclude=(), skip_errors=False):
         if not self.root.exists():
             return {"runs": [], "next_cursor": None}
-        keys = sorted(
-            (
-                p.name
-                for p in self.root.iterdir()
-                if re.fullmatch(r"\d{8}_\d{6}_.+", p.name)
-                and (not cursor or p.name < cursor)
-                and p.is_dir()
-                and (p / "sequence.seq").is_file()
-            ),
-            reverse=True,
-        )
+        keys = []
+        for p in self.root.iterdir():
+            if (
+                not re.fullmatch(r"\d{8}_\d{6}_.+", p.name)
+                or (cursor and p.name >= cursor)
+                or p.name in exclude
+            ):
+                continue
+            try:
+                valid = p.is_dir() and (p / "sequence.seq").is_file()
+            except OSError as exc:
+                if not skip_errors:
+                    raise
+                logging.warning("Cannot inspect run %s: %s", p.name, exc)
+                continue
+            if valid:
+                keys.append(p.name)
+        keys.sort(reverse=True)
+        runs = []
+        for key in keys[:limit]:
+            if not skip_errors:
+                runs.append(self.info(key))
+                continue
+            try:
+                runs.append(self.info(key))
+            except (OSError, ValueError, ApiError) as exc:
+                logging.warning("Cannot list run %s: %s", key, exc)
         return {
-            "runs": [self.info(key) for key in keys[:limit]],
+            "runs": runs,
             "next_cursor": keys[limit - 1] if len(keys) > limit else None,
         }
 
@@ -82,7 +97,7 @@ class Runs:
             dirs[:] = [
                 d
                 for d in dirs
-                if d.casefold() not in ("configuration", "module_settings")
+                if (Path(parent) != directory or d.casefold() not in ("configuration", "module_settings"))
                 and checked(directory, Path(parent) / d)
             ]
             for name in sorted(names):

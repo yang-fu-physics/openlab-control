@@ -16,7 +16,7 @@ import math
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, TextIO
@@ -140,24 +140,7 @@ class DatRunLogger:
             for source_file in sorted(source_directory.glob("*.toml")):
                 shutil.copy2(source_file, destination_directory / source_file.name)
         self._module_descriptors = tuple(module_descriptors)
-        initial_snapshots = instrument_snapshots or {}
-        self._instrument_metric_schemas = {}
-        for instrument in self.config.instrument_instances:
-            snapshot = initial_snapshots.get(instrument.id)
-            self._instrument_metric_schemas[instrument.id] = tuple(
-                (
-                    metric_key,
-                    InstrumentMetric(
-                        display_name=metric.display_name,
-                        value=None,
-                        unit=metric.unit,
-                        decimals=metric.decimals,
-                    ),
-                )
-                for metric_key, metric in (
-                    () if snapshot is None else snapshot.metrics.items()
-                )
-            )
+        self._instrument_metric_schemas = self.metric_schemas(instrument_snapshots or {})
         desired = module_settings or {}
         actual = module_status or {}
         for descriptor in self._module_descriptors:
@@ -481,16 +464,18 @@ class DatRunLogger:
                     return suffix
         return module.id
 
+    @classmethod
     def _build_compact_module_columns(
-        self,
+        cls,
+        modules: tuple[ModuleDescriptor, ...],
         reserved: frozenset[str],
     ) -> list[str]:
         """构造紧凑 DAT 模块列：复用实例带实例名前缀，其余仅在冲突时用模块 ID 消歧。"""
 
-        enabled_ids = {module.id for module in self._module_descriptors}
+        enabled_ids = {module.id for module in modules}
         raw_tags = {
-            module.id: self._compact_instance_tag(module)
-            for module in self._module_descriptors
+            module.id: cls._compact_instance_tag(module)
+            for module in modules
             if module.is_instance
         }
         tag_counts: dict[str, int] = {}
@@ -507,7 +492,7 @@ class DatRunLogger:
         }
 
         entries: list[tuple[str, str, str]] = []
-        for module in self._module_descriptors:
+        for module in modules:
             tag = instance_tags.get(module.id)
             for column in module.columns:
                 raw_label = column.label
@@ -533,32 +518,43 @@ class DatRunLogger:
 
         return [label for _, _, label in entries]
 
+    @staticmethod
+    def metric_schemas(snapshots: Mapping[str, InstrumentSnapshot]):
+        return {
+            key: tuple((name, replace(metric, value=None)) for name, metric in snapshot.metrics.items())
+            for key, snapshot in snapshots.items()
+        }
+
     def _build_columns(self) -> list[str]:
+        return self.build_columns(self.config, self._module_descriptors, self._instrument_metric_schemas)
+
+    @classmethod
+    def build_columns(cls, config: AppConfig, modules: tuple[ModuleDescriptor, ...], schemas) -> list[str]:
         """按仪表配置和模块清单确定本次运行固定的 DAT 列顺序。"""
 
-        if self.config.logging.compact_measurement_data:
+        if config.logging.compact_measurement_data:
             columns = ["Timestamp"]
             columns.extend(
                 "Temp"
-                for instrument in self.config.instrument_instances
+                for instrument in config.instrument_instances
                 for panel in instrument.panels
                 if panel.enabled and panel.role == "sample_temp"
             )
             columns.extend(
-                self._build_compact_module_columns(frozenset(columns))
+                cls._build_compact_module_columns(modules, frozenset(columns))
             )
             return columns
 
         columns = ["Timestamp(s)", "Time(s)", "SequenceStep"]
         temperature_count = sum(
             item.kind is InstrumentKind.TEMPERATURE
-            for item in self.config.instrument_instances
+            for item in config.instrument_instances
         )
         field_count = sum(
             item.kind is InstrumentKind.FIELD
-            for item in self.config.instrument_instances
+            for item in config.instrument_instances
         )
-        for instrument in self.config.instrument_instances:
+        for instrument in config.instrument_instances:
             if instrument.kind is InstrumentKind.TEMPERATURE:
                 prefix = "Temp" if temperature_count == 1 else f"{instrument.id}.Temp"
                 columns.extend([f"{prefix}({instrument.unit})", f"{prefix}Target({instrument.unit})"])
@@ -567,10 +563,8 @@ class DatRunLogger:
                 columns.extend([f"{prefix}({instrument.unit})", f"{prefix}Target({instrument.unit})"])
             elif instrument.kind is InstrumentKind.MONITOR:
                 columns.append(f"{instrument.id}({instrument.unit})" if instrument.unit else instrument.id)
-            columns.extend(
-                self._metric_columns(instrument.id)
-            )
-        for module in self._module_descriptors:
+            columns.extend(cls._metric_columns(instrument.id, schemas))
+        for module in modules:
             columns.extend(f"{module.id}.{column.label}" for column in module.columns)
         return columns
 
@@ -669,10 +663,11 @@ class DatRunLogger:
                     f"{instrument.id}.Message",
                 ]
             )
-            columns.extend(self._metric_columns(instrument.id))
+            columns.extend(self._metric_columns(instrument.id, self._instrument_metric_schemas))
         return columns
 
-    def _metric_columns(self, instrument_id: str) -> list[str]:
+    @staticmethod
+    def _metric_columns(instrument_id: str, schemas) -> list[str]:
         """按 Run 开始时冻结的附加读数 Schema 构造列名。"""
 
         return [
@@ -681,10 +676,7 @@ class DatRunLogger:
                 if metric.unit
                 else f"{instrument_id}.{metric_key}"
             )
-            for metric_key, metric in self._instrument_metric_schemas.get(
-                instrument_id,
-                (),
-            )
+            for metric_key, metric in schemas.get(instrument_id, ())
         ]
 
     def _metric_values(
