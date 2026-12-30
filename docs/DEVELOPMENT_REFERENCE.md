@@ -33,6 +33,7 @@ version = "0.1.0"
 | `display_columns` | 否 | 最多 8 个已有列名，用于主窗口左侧实时监视卡（不额外访问仪表） |
 | `slots` | 否 | 正整数（如 `4` → `(1,2,3,4)`）、正整数序列或动态 `property` |
 | `configure(settings, api)` | 否 | 用户明确点击 **Apply Settings** 时调用；校验边界、写仪表并回读 |
+| `settings_schema` | 否 | 声明可配置模块参数的轻量元数据字典 `{"fields": [...]}`，Enable 握手时由子进程与父进程双向校验，供外部 API 预检与 Relay 脱敏使用 |
 | `on_event(event, data, api)` | 否 | 统一处理 `run_start` (`{}`)、`run_end` (`{"reason": "completed"|"stopped"|"error"}`)、`status`、`action` (`{"name": str, "payload": dict}`) |
 | `sequence_commands` | 否 | 声明可注册到右侧指令栏的模块自定义指令列表 |
 | `execute_sequence_command(command_id, parameters, api)` | 有指令时**是** | 执行普通动作或逐点扫描动作，仅返回状态字典或 `None`（不写 DAT） |
@@ -70,6 +71,24 @@ sequence_commands = [
 - 数值字段可配 `minimum`、`maximum`、`unit`、`decimals`；若需自定义编辑弹窗可设 `custom_editor = True` 并在前端实现 `edit_sequence_command(command_id, parameters)`。
 - 扫描指令（`kind = "scan"`）还可声明 `scan_modes`（如 `["Linear", "Log", "List"]`）、`point_unit`（如 `"A"`、`"V"`）、`point_decimals`（生成点按基础单位量化的小数位）与 `point_limits`（如 `{"setting": "max_current", "symmetric": True, "minimum": ..., "maximum": ...}`，在通用参数窗口中自动同步模块 Settings 上限；非扫描命令也可通过 `point_limits.field` 绑定单个文本字段）；声明 `scan_modes` 的扫描在 SEQ 中显式携带 `point_mode`。
 - 禁止提供“任意 SCPI 透传”指令。
+
+### `settings_schema` 声明格式（可选）
+
+```python
+settings_schema = {
+    "fields": [
+        {"name": "delay_seconds", "type": "float", "unit": "s", "minimum": 0, "maximum": 60, "default": 0.02},
+        {"name": "base_resistance_ohm", "type": "float", "unit": "Ohm", "exclusive_minimum": 0, "default": 100.0},
+        {"name": "mode", "type": "choice", "choices": ["dc", "ac"], "default": "dc"},
+        {"name": "api_secret", "type": "string", "sensitive": True},
+    ]
+}
+```
+
+- 顶层仅允许 `fields` 列表；模块未启用时主进程不会导入 `backend.py`，`settings_schema` 仅在 Enable 握手成功后生效并在 Disable / 故障时清空。
+- 每个字段仅允许键：`name`（必填且不重复）、`type`（必填，支持 `float`、`int`、`bool`、`string`、`choice`），以及可选的 `unit`、`label`、`description`、`minimum`、`maximum`、`exclusive_minimum`、`exclusive_maximum`、`choices`、`default`、`required`（默认 `False`）、`sensitive`（默认 `False`）。
+- 数值上下界仅允许用于 `float` / `int` 且必须为有限数字；`choice` 类型必须提供非空 `choices`，所有 `choices` 元素与 `default` 均须满足字段自身的类型与上下界（`float` 接受等值 `int`，但拒绝 `bool`）。
+- 标记 `sensitive: True` 的字段在 Relay 能力快照中会剥离 `default` 与 `choices`，且在默认设置投影与远程审批预览中均隐藏其值。
 
 ### `ModuleAPI` 常用方法
 
