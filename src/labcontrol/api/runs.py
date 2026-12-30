@@ -58,18 +58,24 @@ class Runs:
     def listing(self, limit, cursor, *, exclude=(), skip_errors=False):
         if not self.root.exists():
             return {"runs": [], "next_cursor": None}
-        keys = sorted(
-            (
-                p.name
-                for p in self.root.iterdir()
-                if re.fullmatch(r"\d{8}_\d{6}_.+", p.name)
-                and (not cursor or p.name < cursor)
-                and p.name not in exclude
-                and p.is_dir()
-                and (p / "sequence.seq").is_file()
-            ),
-            reverse=True,
-        )
+        keys = []
+        for p in self.root.iterdir():
+            if (
+                not re.fullmatch(r"\d{8}_\d{6}_.+", p.name)
+                or (cursor and p.name >= cursor)
+                or p.name in exclude
+            ):
+                continue
+            try:
+                valid = p.is_dir() and (p / "sequence.seq").is_file()
+            except OSError as exc:
+                if not skip_errors:
+                    raise
+                logging.warning("Cannot inspect run %s: %s", p.name, exc)
+                continue
+            if valid:
+                keys.append(p.name)
+        keys.sort(reverse=True)
         runs = []
         for key in keys[:limit]:
             if not skip_errors:

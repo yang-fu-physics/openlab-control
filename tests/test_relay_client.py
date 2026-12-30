@@ -620,17 +620,27 @@ class RelayClientTests(unittest.TestCase):
             if 5 <= idx < 25:
                 (folder / "bad.dat").write_text("not a valid dat\n")
         original_info = runs.info
+        original_is_file = Path.is_file
 
         def flaky_info(key):
             if key == ids[4]:
                 raise PermissionError("access denied")
             return original_info(key)
 
-        with patch.object(runs, "info", side_effect=flaky_info), self.assertLogs(level="WARNING"):
+        def flaky_is_file(path):
+            if path.parent.name == ids[3] and path.name == "sequence.seq":
+                raise PermissionError("access denied")
+            return original_is_file(path)
+
+        with (
+            patch.object(runs, "info", side_effect=flaky_info),
+            patch.object(Path, "is_file", autospec=True, side_effect=flaky_is_file),
+            self.assertLogs(level="WARNING"),
+        ):
             self.client._sync()
             self.assertEqual(self.client._backfilled_runs, set())
             self.client._sync()
-        self.assertEqual(self.client._backfilled_runs, set(ids[:4]))
+        self.assertEqual(self.client._backfilled_runs, set(ids[:3]))
 
     def test_historical_custom_logs_and_unchanged_files(self):
         with patch.object(OpenLabRelayClient, "start"):
