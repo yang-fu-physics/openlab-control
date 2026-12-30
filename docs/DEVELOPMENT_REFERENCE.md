@@ -88,7 +88,7 @@ settings_schema = {
 - 顶层仅允许 `fields` 列表；模块未启用时主进程不会导入 `backend.py`，`settings_schema` 仅在 Enable 握手成功后生效并在 Disable / 故障时清空。
 - 每个字段仅允许键：`name`（必填且不重复）、`type`（必填，支持 `float`、`int`、`bool`、`string`、`choice`），以及可选的 `unit`、`label`、`description`、`minimum`、`maximum`、`exclusive_minimum`、`exclusive_maximum`、`choices`、`default`、`required`（默认 `False`）、`sensitive`（默认 `False`）。
 - 数值上下界仅允许用于 `float` / `int` 且必须为有限数字；`choice` 类型必须提供非空 `choices`，所有 `choices` 元素与 `default` 均须满足字段自身的类型与上下界（`float` 接受等值 `int`，但拒绝 `bool`）。
-- 标记 `sensitive: True` 的字段在 Relay 能力快照中会剥离 `default` 与 `choices`，且在默认设置投影与远程审批预览中均隐藏其值。
+- 标记 `sensitive: True` 的字段在 Relay 能力快照中会剥离 `default` 与 `choices`，在默认设置投影及创建审批时已加载 schema 的远程审批预览中均隐藏其值（若显式开启 `upload_raw_module_settings` 并对尚未启用的模块提交审批，因当时尚未加载 schema，无法自动识别并剔除 `sensitive` 字段）。
 
 ### `ModuleAPI` 常用方法
 
