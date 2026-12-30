@@ -13,7 +13,7 @@ description: 通过 OpenLab Control 本机 HTTP API 或远程 Relay 站点查询
 
 先读 `GET /capabilities` 和 `GET /status`，核对模式、在线态、控制面板角色、单位、限值、模块版本、启用状态和告警。默认只做只读查询、预检或保存草稿。
 
-- Relay 常见 `503` 处理：`503 STATION_OFFLINE` 时停止写/控/实时查询，仅查询离线缓存的 `/status`、`/capabilities`、`/runs`、`/runs/{run_id}`、`/runs/{run_id}/data/summary` 和 `/runs/{run_id}/files/{rel_path}`；`503 CAPABILITIES_STALE` 说明站点模式或能力正在刷新，稍等重试 `GET /capabilities`；`503 SERVER_BUSY` 表示并发转发已满，退避重试（写操作必须沿用原幂等键）。
+- Relay 常见 `503` 与告警处理：`503 STATION_OFFLINE` 时停止写/控/实时查询，仅查询离线缓存的 `/status`、`/capabilities`、`/runs`、`/runs/{run_id}`、`/runs/{run_id}/data/summary` 和 `/runs/{run_id}/files/{rel_path}`；`503 CAPABILITIES_STALE` 说明站点模式或能力正在刷新，稍等重试 `GET /capabilities`；`503 SERVER_BUSY` 表示并发转发已满，退避重试（写操作必须沿用原幂等键）。若出现 `RELAY_CAPABILITIES_UNAVAILABLE` 告警，说明模块配置损坏或能力上传失败导致缓存能力可能过时，但 `/status` 心跳和远程 `stop` 仍可用。
 
 ## 编写与预检 SEQ
 
@@ -33,7 +33,7 @@ description: 通过 OpenLab Control 本机 HTTP API 或远程 Relay 站点查询
 
 ## 提交运行与模块写入
 
-独立审批人可用 `approve` 权限访问 Relay 的 `GET /jobs/{job_id}/review`，核对待审批作业的脱敏预览和指纹。禁止代审批。
+独立审批人可用 `approve` 权限访问 Relay 的 `GET /jobs/{job_id}/review`，核对待审批作业的脱敏预览和指纹（预览超过请求体上限时返回 `413 REVIEW_TOO_LARGE`，须切回本机审阅，不做截断）。禁止代审批。
 
 仅在用户明确要求且 `GET /capabilities` 显示 `approval_required` 或 `auto_run` 时执行。将已预检的请求改为 `action: "run"`，或调用独立端点 `POST /modules/{id}/enable`、`/disable`、`/settings`（可带 `module_version`；启用不自动 Apply；`/settings` 需针对已启用模块传完整 `settings` 对象）。
 

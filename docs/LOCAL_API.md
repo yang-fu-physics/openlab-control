@@ -52,11 +52,11 @@ Invoke-RestMethod "$url/jobs" -Method Post -ContentType "application/json" -Head
 
 `End Sequence` 后只允许空行。预检报告的 `expected_columns` 给出预计 DAT 列名，尚有模块待启用时为 `null`。若有效的 `Measure` 没有启用的测量模块，`warnings` 会列出 `NO_ENABLED_MODULES`，运行仍写入系统列。
 
-模块启用后，`GET /capabilities` 可返回后端声明的 `settings_schema.fields`。字段按 `name` 和 `type`（`float`、`int`、`bool`、`string`、`choice`）校验，可声明必填、上下界、选项、默认值、单位、标签、说明与敏感标记。序列和独立设置写入遇到未知字段、类型或范围错误时返回 `422 INVALID_MODULE_SETTINGS`。无声明时，待应用的设置在 `deferred_checks` 中标为 `settings:<模块ID>`，已有 `configure:<模块ID>` 时不重复标记。
+模块启用后，`GET /capabilities` 可返回后端声明的 `settings_schema.fields`。字段按 `name` 和 `type`（`float`、`int`、`bool`、`string`、`choice`）校验，可声明必填、上下界、选项、默认值、单位、标签、说明与敏感标记。提交时已加载 schema 的序列或独立设置写入遇到未知字段、类型或范围错误会同步返回 `422 INVALID_MODULE_SETTINGS`；对首次启用才加载 schema 的模块，运行受理后（先返回 `202`）会在所有 `enable` 完成后、任意 `Apply` 和写入 `settings.toml` 前补做校验，失败时通过 `GET /jobs/{job_id}` 返回 `failed` 及错误码 `INVALID_MODULE_SETTINGS`。无声明时，待应用的设置在 `deferred_checks` 中标为 `settings:<模块ID>`，已有 `configure:<模块ID>` 时不重复标记。
 
 `Set Datafile` 仅可写入当次运行目录内的相对 `.dat` 路径，禁止 Custom folder 和顶层序列、事件及仪表状态文件名。写入和下载都只在顶层保留 `configuration/`、`module_settings/` 和 `rawdata/`，例如 `day1/rawdata/hall.dat` 可写可下载。顶层 `rawdata/*.rawdata` 只供下载。
 
-可选的 `ttl_seconds` 必须是正整数，当前同步预检和保存草稿只检查这个字段的格式。若本地模块设置文件损坏，`GET /capabilities` 返回 `500 INVALID_SAVED_SETTINGS`，可根据 `error.details.module_id` 定位需要修复的 `settings.toml`。
+可选的 `ttl_seconds` 必须是正整数，当前同步预检和保存草稿只检查这个字段的格式。若本地模块设置文件损坏或包含不支持的 TOML 值（如日期或 `NaN`/`Inf`），`GET /capabilities` 返回 `500 INVALID_SAVED_SETTINGS`，可根据 `error.details.module_id` 定位需要修复的 `settings.toml`。
 
 ## 保存草稿与重试
 
