@@ -2183,7 +2183,7 @@
 <li><code>T</code>：启用该行；</li>
 <li><code>F</code>：禁用该行（如果是 <code>Scan</code>，整个扫描子树都会跳过，但子行自身的 <code>T/F</code> 状态保留）；</li>
 <li>缩进只为了方便人眼阅读，真正的嵌套层级由 <code>Scan ...</code> 和对应的 <code>End Scan</code> 决定；</li>
-<li>文件以 <code>End Sequence</code> 结束；</li>
+<li>文件以 <code>End Sequence</code> 结束（其后仅允许空行，非空行将报 Error 并阻止运行）；</li>
 <li>遇到未知厂商行会保留并提示 Warning；结构错误或带参数的旧格式 <code>Measure</code> 会报 Error 并阻止运行。</li>
 </ul>
 <p>多层嵌套示例：</p>

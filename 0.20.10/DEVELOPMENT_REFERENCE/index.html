@@ -1857,6 +1857,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#settings_schema" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        settings_schema 声明格式（可选）
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#moduleapi" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2004,6 +2015,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#settings_schema" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        settings_schema 声明格式（可选）
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#moduleapi" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2143,6 +2165,11 @@
 <td>用户明确点击 <strong>Apply Settings</strong> 时调用；校验边界、写仪表并回读</td>
 </tr>
 <tr>
+<td><code>settings_schema</code></td>
+<td>否</td>
+<td>声明可配置模块参数的轻量元数据字典 <code>{"fields": [...]}</code>，Enable 握手时由子进程与父进程双向校验，供外部 API 预检与 Relay 脱敏使用</td>
+</tr>
+<tr>
 <td><code>on_event(event, data, api)</code></td>
 <td>否</td>
 <td>统一处理 <code>run_start</code> (<code>{}</code>)、<code>run_end</code> (<code>{"reason": "completed"|"stopped"|"error"}</code>)、<code>status</code>、<code>action</code> (<code>{"name": str, "payload": dict}</code>)</td>
@@ -2192,6 +2219,22 @@
 <li>扫描指令（<code>kind = "scan"</code>）还可声明 <code>scan_modes</code>（如 <code>["Linear", "Log", "List"]</code>）、<code>point_unit</code>（如 <code>"A"</code>、<code>"V"</code>）、<code>point_decimals</code>（生成点按基础单位量化的小数位）与 <code>point_limits</code>（如 <code>{"setting": "max_current", "symmetric": True, "minimum": ..., "maximum": ...}</code>，在通用参数窗口中自动同步模块 Settings 上限；非扫描命令也可通过 <code>point_limits.field</code> 绑定单个文本字段）；声明 <code>scan_modes</code> 的扫描在 SEQ 中显式携带 <code>point_mode</code>。</li>
 <li>禁止提供“任意 SCPI 透传”指令。</li>
 </ul>
+<h3 id="settings_schema"><code>settings_schema</code> 声明格式（可选）<a class="headerlink" href="#settings_schema" title="Permanent link">&para;</a></h3>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">settings_schema</span> <span class="o">=</span> <span class="p">{</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="s2">"fields"</span><span class="p">:</span> <span class="p">[</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>        <span class="p">{</span><span class="s2">"name"</span><span class="p">:</span> <span class="s2">"delay_seconds"</span><span class="p">,</span> <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"float"</span><span class="p">,</span> <span class="s2">"unit"</span><span class="p">:</span> <span class="s2">"s"</span><span class="p">,</span> <span class="s2">"minimum"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">"maximum"</span><span class="p">:</span> <span class="mi">60</span><span class="p">,</span> <span class="s2">"default"</span><span class="p">:</span> <span class="mf">0.02</span><span class="p">},</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>        <span class="p">{</span><span class="s2">"name"</span><span class="p">:</span> <span class="s2">"base_resistance_ohm"</span><span class="p">,</span> <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"float"</span><span class="p">,</span> <span class="s2">"unit"</span><span class="p">:</span> <span class="s2">"Ohm"</span><span class="p">,</span> <span class="s2">"exclusive_minimum"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">"default"</span><span class="p">:</span> <span class="mf">100.0</span><span class="p">},</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>        <span class="p">{</span><span class="s2">"name"</span><span class="p">:</span> <span class="s2">"mode"</span><span class="p">,</span> <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"choice"</span><span class="p">,</span> <span class="s2">"choices"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"dc"</span><span class="p">,</span> <span class="s2">"ac"</span><span class="p">],</span> <span class="s2">"default"</span><span class="p">:</span> <span class="s2">"dc"</span><span class="p">},</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>        <span class="p">{</span><span class="s2">"name"</span><span class="p">:</span> <span class="s2">"api_secret"</span><span class="p">,</span> <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"string"</span><span class="p">,</span> <span class="s2">"sensitive"</span><span class="p">:</span> <span class="kc">True</span><span class="p">},</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>    <span class="p">]</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="p">}</span>
+</span></code></pre></div>
+<ul>
+<li>顶层仅允许 <code>fields</code> 列表；模块未启用时主进程不会导入 <code>backend.py</code>，<code>settings_schema</code> 仅在 Enable 握手成功后生效并在 Disable / 故障时清空。</li>
+<li>每个字段仅允许键：<code>name</code>（必填且不重复）、<code>type</code>（必填，支持 <code>float</code>、<code>int</code>、<code>bool</code>、<code>string</code>、<code>choice</code>），以及可选的 <code>unit</code>、<code>label</code>、<code>description</code>、<code>minimum</code>、<code>maximum</code>、<code>exclusive_minimum</code>、<code>exclusive_maximum</code>、<code>choices</code>、<code>default</code>、<code>required</code>（默认 <code>False</code>）、<code>sensitive</code>（默认 <code>False</code>）。</li>
+<li>数值上下界仅允许用于 <code>float</code> / <code>int</code> 且必须为有限数字；<code>choice</code> 类型必须提供非空 <code>choices</code>，所有 <code>choices</code> 元素与 <code>default</code> 均须满足字段自身的类型与上下界（<code>float</code> 接受等值 <code>int</code>，但拒绝 <code>bool</code>）。</li>
+<li>标记 <code>sensitive: True</code> 的字段在 Relay 能力快照中会剥离 <code>default</code> 与 <code>choices</code>，在默认设置投影及创建审批时已加载 schema 的远程审批预览中均隐藏其值（若显式开启 <code>upload_raw_module_settings</code> 并对尚未启用的模块提交审批，因当时尚未加载 schema，无法自动识别并剔除 <code>sensitive</code> 字段）。</li>
+</ul>
 <h3 id="moduleapi"><code>ModuleAPI</code> 常用方法<a class="headerlink" href="#moduleapi" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>api.sleep(seconds)</code>：Pause 冻结计时、Stop 可打断；</li>
@@ -2204,41 +2247,41 @@
 <li>异常分级：数据异常写整数状态码并 <code>api.warn()</code> 或抛 <code>ModuleWarning</code>（SEQ 继续）；通信、协议或安全状态不明抛 <code>ModuleError</code>（SEQ 中止）。</li>
 </ul>
 <h3 id="frontendpy">可选前端 <code>frontend.py</code><a class="headerlink" href="#frontendpy" title="Permanent link">&para;</a></h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">PySide6.QtWidgets</span><span class="w"> </span><span class="kn">import</span> <span class="n">QWidget</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="k">class</span><span class="w"> </span><span class="nc">Frontend</span><span class="p">(</span><span class="n">QWidget</span><span class="p">):</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">api</span><span class="p">):</span>
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>        <span class="bp">self</span><span class="o">.</span><span class="n">api</span> <span class="o">=</span> <span class="n">api</span>
-</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>
-</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">load</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">settings</span><span class="p">):</span> <span class="o">...</span>          <span class="c1"># 填回界面控件；不得连仪表或自动 Apply</span>
-</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">dump</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="k">return</span> <span class="p">{}</span>              <span class="c1"># 收集当前控件设置</span>
-</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>    <span class="c1"># 可选：self.status_widget、show_status(mapping)、api.action(name, payload)、api.refresh()</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">PySide6.QtWidgets</span><span class="w"> </span><span class="kn">import</span> <span class="n">QWidget</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="k">class</span><span class="w"> </span><span class="nc">Frontend</span><span class="p">(</span><span class="n">QWidget</span><span class="p">):</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">api</span><span class="p">):</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>        <span class="bp">self</span><span class="o">.</span><span class="n">api</span> <span class="o">=</span> <span class="n">api</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">load</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">settings</span><span class="p">):</span> <span class="o">...</span>          <span class="c1"># 填回界面控件；不得连仪表或自动 Apply</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">dump</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="k">return</span> <span class="p">{}</span>              <span class="c1"># 收集当前控件设置</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>    <span class="c1"># 可选：self.status_widget、show_status(mapping)、api.action(name, payload)、api.refresh()</span>
 </span></code></pre></div>
 <h3 id="visa">共享 VISA 会话<a class="headerlink" href="#visa" title="Permanent link">&para;</a></h3>
 <p>模块应直接使用框架提供的 <code>labcontrol.measurement.visa.VisaSession</code>，只需传入终止符和串口参数，关闭时只释放本仪表句柄而不关闭进程共享的 VISA ResourceManager。设置中表示仪表的键建议使用 <code>resource</code>、<code>resource_*</code> 或 <code>*_resource</code>，值存稳定资源 ID，便于核心在 Apply 时做跨模块地址冲突保护。</p>
 <hr />
 <h2 id="system-instrument">二、System Instrument 契约<a class="headerlink" href="#system-instrument" title="Permanent link">&para;</a></h2>
 <p>目录位于 <code>system_instruments/&lt;id&gt;/</code>，包含 <code>instrument.toml</code>（API v4）与继承 <code>labcontrol.instruments.base.SystemInstrument</code> 的同步后端类：</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyController</span><span class="p">(</span><span class="n">SystemInstrument</span><span class="p">):</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="o">...</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_status</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>        <span class="k">return</span> <span class="p">{</span>
-</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>            <span class="s2">"value"</span><span class="p">:</span> <span class="mf">4.2</span><span class="p">,</span>
-</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>            <span class="s2">"target"</span><span class="p">:</span> <span class="mf">4.0</span><span class="p">,</span>
-</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>            <span class="s2">"rate"</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
-</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>            <span class="s2">"moving"</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>            <span class="s2">"ready"</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
-</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>            <span class="s2">"auxiliary"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"temp_a"</span><span class="p">:</span> <span class="mf">25.0</span><span class="p">},</span>
-</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>        <span class="p">}</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_measurement</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>            <span class="c1"># 可选；默认调用 read_status()</span>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>        <span class="k">return</span> <span class="p">{</span><span class="s2">"value"</span><span class="p">:</span> <span class="mf">4.2</span><span class="p">}</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">set_target</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">value</span><span class="p">,</span> <span class="n">rate_per_minute</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"Settle"</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">control</span><span class="p">):</span> <span class="o">...</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">hold</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">control</span><span class="p">):</span> <span class="o">...</span>
-</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">execute_sequence_command</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">command_id</span><span class="p">):</span> <span class="o">...</span>
-</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">event_responses</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="k">return</span> <span class="p">()</span>   <span class="c1"># 可选：返回 EventResponseSpec 元组</span>
-</span><span id="__span-4-18"><a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="o">...</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyController</span><span class="p">(</span><span class="n">SystemInstrument</span><span class="p">):</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">open</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="o">...</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_status</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>        <span class="k">return</span> <span class="p">{</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>            <span class="s2">"value"</span><span class="p">:</span> <span class="mf">4.2</span><span class="p">,</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>            <span class="s2">"target"</span><span class="p">:</span> <span class="mf">4.0</span><span class="p">,</span>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>            <span class="s2">"rate"</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>            <span class="s2">"moving"</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>            <span class="s2">"ready"</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>            <span class="s2">"auxiliary"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"temp_a"</span><span class="p">:</span> <span class="mf">25.0</span><span class="p">},</span>
+</span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>        <span class="p">}</span>
+</span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">read_measurement</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>            <span class="c1"># 可选；默认调用 read_status()</span>
+</span><span id="__span-5-13"><a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a>        <span class="k">return</span> <span class="p">{</span><span class="s2">"value"</span><span class="p">:</span> <span class="mf">4.2</span><span class="p">}</span>
+</span><span id="__span-5-14"><a id="__codelineno-5-14" name="__codelineno-5-14" href="#__codelineno-5-14"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">set_target</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">value</span><span class="p">,</span> <span class="n">rate_per_minute</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"Settle"</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">control</span><span class="p">):</span> <span class="o">...</span>
+</span><span id="__span-5-15"><a id="__codelineno-5-15" name="__codelineno-5-15" href="#__codelineno-5-15"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">hold</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">control</span><span class="p">):</span> <span class="o">...</span>
+</span><span id="__span-5-16"><a id="__codelineno-5-16" name="__codelineno-5-16" href="#__codelineno-5-16"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">execute_sequence_command</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">command_id</span><span class="p">):</span> <span class="o">...</span>
+</span><span id="__span-5-17"><a id="__codelineno-5-17" name="__codelineno-5-17" href="#__codelineno-5-17"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">event_responses</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="k">return</span> <span class="p">()</span>   <span class="c1"># 可选：返回 EventResponseSpec 元组</span>
+</span><span id="__span-5-18"><a id="__codelineno-5-18" name="__codelineno-5-18" href="#__codelineno-5-18"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> <span class="o">...</span>
 </span></code></pre></div>
 <p>关键约定：</p>
 <ul>
