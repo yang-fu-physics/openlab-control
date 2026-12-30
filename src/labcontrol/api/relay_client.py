@@ -111,6 +111,7 @@ class OpenLabRelayClient:
         self.chunk_bytes = chunk_bytes
         self._capabilities_sha = None
         self._uploads: dict[tuple[str, str], _Upload] = {}
+        self._backfilled_runs: set[str] = set()
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         # Keep the socket even when getresponse detaches it for Connection: close.
@@ -223,37 +224,40 @@ class OpenLabRelayClient:
                 if self._stop_event.is_set():
                     return
                 if operation == self._heartbeat:
-                    # Event listeners include the run logger, owned by the runtime loop.
-                    runtime = self.service.runtime
-                    loop = runtime._loop
-                    if loop is not None and loop.is_running():
-                        with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(
-                                runtime.events.report,
-                                Severity.WARNING,
-                                "relay",
-                                "RELAY_UNREACHABLE",
-                                f"Relay heartbeat failed: {exc}",
-                                self.relay.endpoint,
-                            )
+                    self._warn("RELAY_UNREACHABLE", f"Relay heartbeat failed: {exc}")
                 else:
                     logging.warning("Relay %s failed: %s", operation.__name__, exc)
                 self._stop_event.wait(interval or 1)
             else:
                 self._stop_event.wait(interval)
 
+    def _warn(self, code, message):
+        # Event listeners include the run logger, owned by the runtime loop.
+        runtime = self.service.runtime
+        loop = runtime._loop
+        if loop is not None and loop.is_running():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(
+                    runtime.events.report, Severity.WARNING, "relay", code, message, self.relay.endpoint
+                )
+
     def _heartbeat(self):
         status = self.service.runtime_snapshot(True, channel="relay")
-        caps = self.service.capabilities("relay")[0]
-        sha = digest(caps)
         state = dict(
             station_id=self.relay.station_id,
             mode=self.relay.mode,
-            static_config_sha256=caps["static_config_sha256"],
-            capabilities_sha256=sha,
             status=status,
             active_run_id=status["run_id"],
         )
+        warning = "RELAY_CAPABILITIES_UNAVAILABLE"
+        try:
+            caps = self.service.capabilities("relay")[0]
+            sha = digest(caps)
+        except (ApiError, OSError, ValueError) as exc:
+            self._warn(warning, f"Cannot build relay capabilities: {exc}")
+            sha = None
+        else:
+            state.update(static_config_sha256=caps["static_config_sha256"], capabilities_sha256=sha)
         data = _json(state)
         if len(data) >= 65536:
             state["status"] = {
@@ -271,29 +275,48 @@ class OpenLabRelayClient:
             data = _json(state)
         timeout = self.relay.heartbeat_timeout_seconds
         _, raw = self._request("PUT", "/state", timeout, data)
-        if raw and _object(raw).get("need_capabilities") is True:
-            self._capabilities_sha = None
-        if sha != self._capabilities_sha:
-            self._request("PUT", "/capabilities", timeout, _json(caps))
-            self._capabilities_sha = sha
         self.service.runtime.resolve_event("relay", "RELAY_UNREACHABLE", self.relay.endpoint)
+        if sha is None:
+            return
+        try:
+            if raw and _object(raw).get("need_capabilities") is True:
+                self._capabilities_sha = None
+            if sha != self._capabilities_sha:
+                self._request("PUT", "/capabilities", timeout, _json(caps))
+                self._capabilities_sha = sha
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            self._warn(warning, f"Cannot upload relay capabilities: {exc}")
+        else:
+            self.service.runtime.resolve_event("relay", warning, self.relay.endpoint)
 
     def _sync(self):
         runs = self.service.runs
         journal = runs.journal
-        recent = runs.listing(20, None)["runs"]
+        page = runs.listing(20, None)
+        recent = page["runs"]
         active = journal.active
         if active:
             if not any(row["run_id"] == active.name for row in recent):
                 recent.append(runs.info(active.name))
             recent.sort(key=lambda row: row["run_id"] != active.name)
         keep = {row["run_id"] for row in recent}
+        self._backfilled_runs.difference_update(keep)
+        self._sync_runs(recent, journal, historical=False)
+        if page["next_cursor"] and not self._stop_event.is_set():
+            # Filter before Runs.info walks the directory. Failed runs remain on the next page.
+            older = runs.listing(20, page["next_cursor"], exclude=self._backfilled_runs)
+            history = [row for row in older["runs"] if row["run_id"] not in keep]
+            self._sync_runs(history, journal, historical=True)
+            keep.update(row["run_id"] for row in history if row["run_id"] not in self._backfilled_runs)
         for key in list(self._uploads):
             if key[0] not in keep:
                 del self._uploads[key]
-        for run in recent:
+
+    def _sync_runs(self, rows, journal, *, historical):
+        for run in rows:
             if self._stop_event.is_set():
                 return
+            complete = True
             directory = Path(run["local_directory"])
             key = run["run_id"]
             names = {f["path"] for f in run["files"]}
@@ -346,6 +369,7 @@ class OpenLabRelayClient:
                     name, generation, content = self._view(directory, source, name, live)
                 except (ValueError, csv.Error, OSError) as exc:
                     logging.warning("Cannot read relay view %s/%s: %s", key, source, exc)
+                    complete = False
                     continue
                 if name == "events.sanitized.dat":
                     if source != event_name and event_name in names:
@@ -357,11 +381,16 @@ class OpenLabRelayClient:
                     if self._stop_event.is_set():
                         return
                     logging.warning("Cannot upload relay view %s/%s: %s", key, name, exc)
+                    complete = False
                     continue
                 state = self._uploads[key, name]
                 state.source = source
+                if not (state.deleted_sent or state.eof_sent):
+                    complete = False
                 if state.deleted_sent or state.eof_sent or (live and state.offset == len(content)):
                     state.signature = signature
+            if historical and complete and directory != journal.active:
+                self._backfilled_runs.add(key)
 
     def _view(self, directory, source, name, live):
         config = self.service.config
@@ -584,9 +613,11 @@ class OpenLabRelayClient:
             result = service.runtime_result(service.remote_decide(payload))
         elif kind == "control":
             return 200, service.runtime_result(service.control(payload, received, channel="relay"))
-        elif kind == "get_job":
+        elif kind in ("get_job", "get_approval_review"):
             if not isinstance(payload["job_id"], str):
                 raise ValueError("Expected a job ID")
+            if kind == "get_approval_review":
+                return 200, service.approval_review(payload["job_id"], channel="relay")
             return 200, service.job(payload["job_id"], channel="relay")
         elif kind in ("get_events", "get_audit"):
             limit = int(payload.get("limit", 100))

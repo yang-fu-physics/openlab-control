@@ -12,10 +12,11 @@ import sqlite3
 import time
 import tomllib
 from contextlib import closing, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from threading import Lock
 from uuid import uuid4
 
+from ..datafile import DatRunLogger
 from ..models import RunProgress, RunState, RuntimeMessage, RuntimePhase
 from ..instruments.base import InstrumentError
 from .approvals import Review, RunApprovals, sign_remote_approval
@@ -28,6 +29,7 @@ from .sanitize import (
     sanitize_capabilities,
     sanitize_events,
     sanitize_job_report,
+    sanitize_review_previews,
     sanitize_run_info,
     sanitize_status,
 )
@@ -102,7 +104,7 @@ class ControlApiService:
             if self._pending_reviews.pop(job_id, None) is not None:
                 self.runtime.messages.put(RuntimeMessage("approval_resolved", job_id))
 
-    async def snapshot(self, status):
+    async def snapshot(self, status, *, for_preflight=False):
         runtime = self.runtime
         modules = []
         specs = {}
@@ -129,7 +131,7 @@ class ControlApiService:
                     last_applied_request=r.last_applied_request,
                     confirmed_settings=r.confirmed_settings,
                     requires_apply_before_run=r.configurable,
-                    settings_schema=None,
+                    settings_schema=r.settings_schema,
                     columns=[asdict(col) for col in d.columns] if r.enabled else [],
                     display_columns=d.display_columns if r.enabled else [],
                     sequence_commands_available=r.enabled,
@@ -139,6 +141,10 @@ class ControlApiService:
                     specs[key, spec.command_id] = spec
             modules.append(row)
         if not status:
+            if for_preflight:
+                descriptors = tuple(replace(d) for d in runtime.modules.enabled_descriptors())
+                schemas = DatRunLogger.metric_schemas(runtime.instruments.latest)
+                return modules, specs, (descriptors, schemas)
             return modules, specs
         reason = runtime.instruments.control_block_reason()
         directory = runtime.logger.journal.active
@@ -198,9 +204,18 @@ class ControlApiService:
         )
 
     def capabilities(self, channel="local"):
-        cfg = self.config
         mode = self.channel_mode(channel)
         modules, specs = self.runtime_snapshot(False)
+        caps = self._capabilities(modules, mode)
+        return (self._relay_capabilities(caps) if channel == "relay" else caps), specs
+
+    def _preflight(self):
+        modules, specs, columns = self.runtime_result(self.snapshot(False, for_preflight=True))
+        caps = self._capabilities(modules, self.config.api.local.mode)
+        return Preflight(self.runtime.engine, caps, specs, columns)
+
+    def _capabilities(self, modules, mode):
+        cfg = self.config
         panels = []
         for p in cfg.panels:
             data = asdict(p)
@@ -245,8 +260,7 @@ class ControlApiService:
                         ) from exc
             else:
                 m["saved_settings"] = {}
-        caps = {**static, "mode": mode, "static_config_sha256": sha, "modules": modules}
-        return (self._relay_capabilities(caps) if channel == "relay" else caps), specs
+        return {**static, "mode": mode, "static_config_sha256": sha, "modules": modules}
 
     def _redactions(self):
         return dict(
@@ -517,8 +531,7 @@ class ControlApiService:
                 if previous is not None:
                     return self._report(self._current(previous), channel)
 
-            caps, specs = self.capabilities()
-            plan = Preflight(self.runtime.engine, caps, specs)
+            plan = self._preflight()
             result = plan.validate(job, channel=channel)
             result["job_id"] = job_id
             review = None
@@ -621,16 +634,19 @@ class ControlApiService:
 
     def job(self, key, channel="local"):
         self.channel_mode(channel)
+        _, result = self._stored_job(key)
+        return self._report(self._current(result), channel)
+
+    def _stored_job(self, key):
         with closing(sqlite3.connect(self.db)) as db:
-            row = db.execute("SELECT result FROM stage_keys WHERE job_id=?", (key,)).fetchone()
+            row = db.execute("SELECT channel,result FROM stage_keys WHERE job_id=?", (key,)).fetchone()
             if not row:
-                row = db.execute("SELECT result FROM audit WHERE job_id=?", (key,)).fetchone()
+                row = db.execute("SELECT channel,result FROM audit WHERE job_id=?", (key,)).fetchone()
             if not row:
                 raise ApiError("JOB_NOT_FOUND", key, 404)
-            if row[0] is None:
-                return {"job_id": key, "state": "result_unknown"}
-            result = json.loads(row[0])
-        return self._report(self._current(result), channel)
+            if row[1] is None:
+                return row[0], {"job_id": key, "state": "result_unknown"}
+            return row[0], json.loads(row[1])
 
     def _current(self, result):
         if result["state"] == "awaiting_approval" and time.time() >= result["expires_at"]:
@@ -645,10 +661,48 @@ class ControlApiService:
                 )
         return result
 
+    def approval_review(self, job_id, channel="relay"):
+        invalid = ApiError("APPROVAL_INVALID", "Approval request is no longer pending", 409)
+        if channel != "relay":
+            raise invalid
+        with self._review_lock:
+            review = self._pending_reviews.get(job_id)
+        if review is not None and review.channel != "relay":
+            raise invalid
+        owner, result = self._stored_job(job_id)
+        if owner != "relay":
+            raise invalid
+        report = self._report(self._current(result), channel)
+        if report["state"] == "expired":
+            raise ApiError("APPROVAL_EXPIRED", "Approval request expired", 409)
+        if review is None or report["state"] != "awaiting_approval":
+            raise invalid
+        relay = self.config.api.relay
+        return dict(
+            station_id=relay.station_id,
+            job_id=job_id,
+            state=report["state"],
+            action=review.action,
+            module_id=review.module_id,
+            approval_fingerprint=review.fingerprint,
+            expires_at=review.expires_at,
+            sequence_bundle_sha256=report["sequence_bundle_sha256"],
+            total_steps=review.steps,
+            **{k: report[k] for k in ("expected_columns", "scan_points") if k in report},
+            ordered_execution_plan=report["ordered_execution_plan"],
+            deferred_checks=report["deferred_checks"],
+            warnings=report.get("warnings", []),
+            previews=sanitize_review_previews(
+                review, resources=self.config.resource_payload("measurement"),
+                upload_raw_module_settings=relay.upload_raw_module_settings,
+                **self._redactions(),
+            ),
+        )
+
     def recheck(self, review):
         review.check_time()
         try:
-            plan = Preflight(self.runtime.engine, *self.capabilities())
+            plan = self._preflight()
             current = plan.validate(json.loads(review.request), channel=review.channel)
         except (OSError, ValueError, ApiError) as exc:
             raise ApiError("APPROVAL_STALE", f"Revalidation failed: {exc}", 409) from exc

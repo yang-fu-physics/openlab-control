@@ -200,6 +200,27 @@ class RelayClientTests(unittest.TestCase):
             self.assertEqual(headers["Content-Length"], str(len(data)))
             self.assertNotIn("Transfer-Encoding", headers)
 
+    def test_capabilities_failure_does_not_break_state_or_recovery(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start(module=True)
+        service = self.runtime.api_service
+        with patch.object(service, "capabilities", side_effect=TypeError), self.assertRaises(TypeError):
+            self.client._heartbeat()
+        with patch.object(service, "capabilities", side_effect=ApiError("INVALID_SAVED_SETTINGS", MODULE, 500)):
+            self.client._heartbeat()
+        state = json.loads(self.requests("/state")[0][3])
+        self.assertEqual(set(state), {"station_id", "mode", "status", "active_run_id"})
+        self.assertFalse(self.requests("/capabilities"))
+        self.wait_for(lambda: any(e.code == "RELAY_CAPABILITIES_UNAVAILABLE"
+                                  for e in self.runtime.events.active_events()))
+        with patch.object(self.client, "_request", side_effect=[(200, b"{}"), HTTPException("503")]):
+            self.client._heartbeat()
+        self.assertIsNone(self.client._capabilities_sha)
+        self.client._heartbeat()
+        self.wait_for(lambda: not any(e.source == "relay" for e in self.runtime.events.active_events()))
+        self.assertEqual(len(self.requests("/capabilities")), 1)
+        self.assertNotIn("RELAY_UNREACHABLE", [e.code for e in self.runtime.events.recent_events(20)])
+
     def test_heartbeat_failure_during_loop_shutdown(self):
         with patch.object(OpenLabRelayClient, "start"):
             self.start()
@@ -560,6 +581,30 @@ class RelayClientTests(unittest.TestCase):
         time.sleep(0.25)
         deleted = [r[1] for r in self.http.requests if r[0] == "DELETE"]
         self.assertEqual(deleted, [f"/runs/{directory.name}/files/{raw}?generation=2"])
+
+    def test_backfill_retries_and_skips_finished_directories(self):
+        with patch.object(OpenLabRelayClient, "start"):
+            self.start()
+        ids = [f"20260101_000000_{i:02d}" for i in range(45)]
+        runs = self.runtime.api_service.runs
+        for key in ids:
+            folder = runs.root / key
+            folder.mkdir(parents=True)
+            (folder / "sequence.seq").write_text(SEQ)
+        self.http.file_replies = [(200, {})] * 20 + [(503, {})]
+        with self.assertLogs(level="WARNING"):
+            self.client._sync()
+        self.assertEqual(self.client._backfilled_runs, set(ids[5:24]))
+        self.assertEqual(self.requests("/sequence.sanitized.seq/append")[0][1],
+                         f"/runs/{ids[-1]}/files/sequence.sanitized.seq/append")
+        self.client._sync()
+        self.assertEqual(self.client._backfilled_runs, set(ids[:25]))
+        self.assertEqual({key for key, _ in self.client._uploads}, set(ids[25:]))
+        self.assertEqual(len(self.requests("/sequence.sanitized.seq/append")), 46)
+        with patch.object(runs, "info", wraps=runs.info) as info:
+            self.client._sync()
+            self.assertEqual(info.call_count, 20)
+        self.assertEqual(len(self.requests("/sequence.sanitized.seq/append")), 46)
 
     def test_historical_custom_logs_and_unchanged_files(self):
         with patch.object(OpenLabRelayClient, "start"):

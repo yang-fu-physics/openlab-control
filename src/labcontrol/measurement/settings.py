@@ -18,6 +18,34 @@ from typing import Any
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+def valid_setting(field: dict, value: Any) -> bool:
+    """Check a declared default or a submitted value without coercion."""
+    kind = field["type"]
+    if "choices" in field and not any(
+        value == item and (
+            type(value) in (int, float) and type(item) in (int, float)
+            if kind == "float" else type(value) is type(item)
+        )
+        for item in field["choices"]
+    ):
+        return False
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "choice":
+        return True
+    if type(value) not in (int, float) or (kind == "int" and type(value) is not int):
+        return False
+    return (
+        math.isfinite(value)
+        and ("minimum" not in field or value >= field["minimum"])
+        and ("maximum" not in field or value <= field["maximum"])
+        and ("exclusive_minimum" not in field or value > field["exclusive_minimum"])
+        and ("exclusive_maximum" not in field or value < field["exclusive_maximum"])
+    )
+
+
 def load_settings(path: Path) -> dict[str, Any]:
     """读取模块设置；文件尚不存在时返回空映射。"""
 

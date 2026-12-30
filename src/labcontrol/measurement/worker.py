@@ -31,6 +31,7 @@ from ..module_api import (
 )
 from ..module_commands import ModuleCommandSpec, normalize_module_commands
 from .manifest import ModuleColumn, ModuleDescriptor
+from .settings import valid_setting
 
 
 WorkerEventHandler = Callable[
@@ -190,6 +191,58 @@ def _normalize_columns(value: object) -> tuple[ModuleColumn, ...]:
     return tuple(columns)
 
 
+def _normalize_settings_schema(value: object) -> dict | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or value.keys() != {"fields"} or not isinstance(value["fields"], list):
+        raise TypeError("Module.settings_schema must contain a fields list")
+    fields = []
+    names = set()
+    bounds = {"minimum", "maximum", "exclusive_minimum", "exclusive_maximum"}
+    keys = bounds | {
+        "name", "type", "unit", "choices", "default", "required", "sensitive", "description", "label"
+    }
+    for raw in value["fields"]:
+        if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+            raise TypeError("Expected a named settings field")
+        name = raw["name"].strip()
+        kind = raw.get("type")
+        if raw.keys() - keys:
+            raise TypeError(f"Unknown settings metadata for {name}")
+        if not name or name in names or kind not in ("float", "int", "bool", "string", "choice"):
+            raise TypeError(f"Invalid or duplicate settings field: {name}")
+        names.add(name)
+        field = {**raw, "name": name}
+        for flag in ("required", "sensitive"):
+            if type(field.setdefault(flag, False)) is not bool:
+                raise TypeError(f"{name}.{flag} must be boolean")
+        for key in ("unit", "description", "label"):
+            if key in field and not isinstance(field[key], str):
+                raise TypeError(f"{name}.{key} must be a string")
+        for key in bounds.intersection(field):
+            limit = field[key]
+            if (
+                kind not in ("float", "int")
+                or type(limit) not in (int, float)
+                or not math.isfinite(limit)
+            ):
+                raise TypeError(f"Invalid {name}.{key}")
+        if kind == "choice" or "choices" in field:
+            choices = field.get("choices")
+            constraints = {k: v for k, v in field.items() if k != "choices"}
+            if not isinstance(choices, list) or not choices or any(
+                type(item) not in (str, int, float, bool)
+                or (type(item) is float and not math.isfinite(item))
+                or not valid_setting(constraints, item)
+                for item in choices
+            ):
+                raise TypeError(f"Invalid choices for {name}")
+        if "default" in field and not valid_setting(field, field["default"]):
+            raise TypeError(f"Invalid default for {name}")
+        fields.append(field)
+    return {"fields": fields}
+
+
 def _normalize_display_columns(
     value: object,
     columns: tuple[ModuleColumn, ...],
@@ -293,6 +346,7 @@ def module_worker_main(
         send({
             "type": "ready",
             "configurable": callable(getattr(backend, "configure", None)),
+            "settings_schema": _normalize_settings_schema(getattr(backend, "settings_schema", None)),
             "columns": [
                 {"name": column.name, "unit": column.unit}
                 for column in columns
@@ -583,6 +637,7 @@ class ModuleWorkerClient:
         self._request_number = 0
         self.sequence_commands: tuple[ModuleCommandSpec, ...] = ()
         self.display_columns: tuple[str, ...] = ()
+        self.settings_schema: dict[str, Any] | None = None
 
     @staticmethod
     def _timeout(value: float, operation: str) -> float:
@@ -791,14 +846,18 @@ class ModuleWorkerClient:
                 self.descriptor.id,
                 hello.get("sequence_commands", []),
             )
+            if type(hello.get("configurable")) is not bool or "settings_schema" not in hello:
+                raise TypeError("Expected boolean configurable and settings_schema")
+            settings_schema = _normalize_settings_schema(hello["settings_schema"])
         except (TypeError, ValueError) as exc:
             self._invalidate(parent, process, min(timeout, 1.0))
             raise WorkerRequestError(
-                f"Module worker returned invalid sequence command metadata: {exc}",
+                f"Module worker returned invalid startup metadata: {exc}",
                 "MODULE_WORKER_START_FAILED",
                 self.descriptor.id,
             ) from exc
         self.configurable = hello["configurable"]
+        self.settings_schema = settings_schema
         self.sequence_commands = sequence_commands
         self.display_columns = tuple(display_columns)
         return tuple(columns)

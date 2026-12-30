@@ -7,7 +7,7 @@ import json
 import tomllib
 from graphlib import TopologicalSorter, CycleError
 
-from ..measurement.settings import render_settings
+from ..measurement.settings import render_settings, valid_setting
 from ..sequence.module_settings import module_settings_equal
 
 
@@ -26,9 +26,20 @@ def digest(value):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def validate_settings(key, values):
+def validate_settings(key, values, schema=None):
     if not isinstance(values, dict):
         raise ApiError("INVALID_MODULE_SETTINGS_PERSISTENCE", key)
+    if schema is not None:
+        fields = {field["name"]: field for field in schema["fields"]}
+        unknown = values.keys() - fields.keys()
+        if unknown:
+            raise ApiError("INVALID_MODULE_SETTINGS", f"Unknown setting: {key}.{min(unknown)}")
+        for name, field in fields.items():
+            if name not in values:
+                if field.get("required", False):
+                    raise ApiError("INVALID_MODULE_SETTINGS", f"Missing setting: {key}.{name}")
+            elif not valid_setting(field, values[name]):
+                raise ApiError("INVALID_MODULE_SETTINGS", f"Invalid setting: {key}.{name}")
     try:
         tomllib.loads(render_settings(values))
     except (ValueError, TypeError, RecursionError) as exc:
@@ -64,7 +75,7 @@ def plan_module_write(job, modules, resources):
     steps = []
     if action == "settings":
         values = job.get("settings")
-        validate_settings(key, values)
+        validate_settings(key, values, module.get("settings_schema"))
         if module["configurable"] is False:
             raise ApiError("MODULE_NOT_CONFIGURABLE", key)
         addresses = setting_addresses(key, values, resources)
@@ -130,7 +141,7 @@ def plan_modules(job, modules, resources):
         if base is None:
             base = m["last_applied_request"]
         values = targets.get(key, base if base is not None else m["saved_settings"])
-        validate_settings(key, values)
+        validate_settings(key, values, m.get("settings_schema") if key in targets else None)
         settings[key] = values
         if key not in targets:
             if m["settings_state"] == "unapplied":

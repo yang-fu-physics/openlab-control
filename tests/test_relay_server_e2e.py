@@ -161,11 +161,22 @@ class RelayTests(RelayFixture):
         report = self.request("/jobs", job, 202, headers={"Idempotency-Key": "approved"})
         self.assertEqual(report["state"], "awaiting_approval")
         key = report["job_id"]
+        review_path = f"/jobs/{key}/review"
+        self.request(review_path, status=403, token=READ, code="SCOPE_FORBIDDEN")
+        self.request(f"/jobs/{key}", status=403, token=APPROVER, code="SCOPE_FORBIDDEN")
+        review = self.request(review_path, token=APPROVER)
+        for field in ("job_id", "approval_fingerprint", "sequence_bundle_sha256", "total_steps",
+                      "ordered_execution_plan", "deferred_checks", "warnings", "expires_at", "state"):
+            self.assertEqual(review[field], report[field])
+        self.assertEqual(review["station_id"], "lab_1")
+        self.assertEqual(review["action"], "run")
+        self.assertNotIn("private-note", json.dumps(review))
+        self.assertIn("[REDACTED_REMARK]", json.dumps(review))
         fields = dict(
             station_id="lab_1",
             job_id=key,
             decision="approve",
-            approval_fingerprint=report["approval_fingerprint"],
+            approval_fingerprint=review["approval_fingerprint"],
             nonce=secrets.token_hex(16),
             expires_at=report["expires_at"],
         )
@@ -182,6 +193,7 @@ class RelayTests(RelayFixture):
             code="INVALID_APPROVAL_SIGNATURE",
         )
         started = self.request(route, signed, 202, token=APPROVER)
+        self.request(review_path, status=409, token=APPROVER, code="APPROVAL_INVALID")
         self.wait_for(lambda: self.runtime.phase is RuntimePhase.RUNNING)
         paths = self.runtime.logger.paths
         run = paths.directory.name
@@ -289,6 +301,26 @@ class RelayTests(RelayFixture):
             )
         self.assertLess(time.monotonic() - before, 2)
         self.assertEqual(self.agent("/commands/next?wait=0", status=204), None)
+
+    def test_corrupt_disabled_settings_do_not_block_stop(self):
+        self.start(module=True)
+        report = self.request("/jobs", dict(action="run", sequence_text=WAIT, idempotency_key="run"), 202)
+        self.wait_for(lambda: self.runtime.phase is RuntimePhase.RUNNING)
+        cfg = self.runtime.config
+        path = cfg.resolve_project_path(cfg.modules.data_directory) / MODULE / "settings.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("bad = [")
+        station = self.relay.stations["lab_1"]
+        self.wait_for(lambda: "capabilities_sha256" not in station.state)
+        time.sleep(self.config.offline_threshold_seconds)
+        status = self.request("/status")
+        self.assertTrue(status["online"])
+        self.assertEqual(status["run_instance_id"], report["run_instance_id"])
+        self.request("/control", dict(action="stop", run_instance_id=status["run_instance_id"],
+                                      ttl_seconds=5, idempotency_key="stop"))
+        self.wait_for(lambda: self.runtime.phase is RuntimePhase.IDLE)
+        path.unlink()
+        self.wait_for(lambda: "capabilities_sha256" in station.state)
 
     def test_auto_control_and_recovery(self):
         self.start()

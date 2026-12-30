@@ -41,6 +41,11 @@ TOOLS = [
     tool("get_status", "Read station status, including online state and run instance."),
     tool("get_capabilities", "Read station mode, instruments and module capabilities."),
     tool(
+        "get_audit",
+        "Read recent API audit records.",
+        limit={"type": "integer", "minimum": 1, "maximum": 500},
+    ),
+    tool(
         "get_events",
         "Read recent station events.",
         active_only={"type": "boolean"},
@@ -52,6 +57,7 @@ TOOLS = [
         cursor=TEXT,
         limit={"type": "integer", "minimum": 1, "maximum": 100},
     ),
+    tool("get_run", "Read one run and its managed files.", ("run_id",), run_id=TEXT),
     tool(
         "get_run_summary",
         "Read DAT columns, committed counts and up to 200 trailing rows.",
@@ -133,6 +139,8 @@ def endpoint(name, arguments):
         return f'/modules/{quote(args.pop("module_id"), safe="")}/{args.pop("action")}', args
     if action == "get_job":
         return "/jobs/" + quote(args["job_id"], safe=""), None
+    if action == "get_run":
+        return "/runs/" + quote(args["run_id"], safe=""), None
     if action == "get_run_summary":
         path = f'/runs/{quote(args.pop("run_id"), safe="")}/data/summary'
     else:
@@ -140,6 +148,7 @@ def endpoint(name, arguments):
             "get_status": "/status",
             "get_capabilities": "/capabilities",
             "get_events": "/events",
+            "get_audit": "/audit",
             "list_runs": "/runs",
         }[action]
     if "active_only" in args:

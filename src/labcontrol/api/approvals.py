@@ -43,6 +43,7 @@ class Review:
     initial_state_digest: str
     steps: int
     previews: tuple[tuple[str, str], ...]
+    settings_schemas: dict[str, dict | None]
     action: str
     module_id: str | None
     overwrite_modules: frozenset[str]
@@ -98,6 +99,7 @@ class Review:
                     ),
                 ),
             ),
+            {key: plan.modules[key].get("settings_schema") for key in targets},
             job["action"],
             module_id,
             frozenset(overwrite),

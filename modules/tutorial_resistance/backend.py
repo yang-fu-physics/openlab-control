@@ -47,6 +47,15 @@ class Module:
     }
     display_columns = ("R1", "R2", "R3", "R4")
     slots = 4
+    settings_schema = {
+        "fields": [
+            dict(name="base_resistance_ohm", type="float", unit="Ohm", exclusive_minimum=0, default=100.0),
+            dict(name="channel_step_ohm", type="float", unit="Ohm", minimum=0, default=10.0),
+            dict(name="delay_seconds", type="float", unit="s", minimum=0, maximum=60, default=0.02),
+            dict(name="noise_ohm", type="float", unit="Ohm", minimum=0, default=0.001),
+            dict(name="over_range_ohm", type="float", unit="Ohm", exclusive_minimum=0, default=1e6),
+        ]
+    }
 
     # 声明只包含受限 JSON 元数据。模块成功 Enable 后，核心才会把这些指令加入右侧栏。
     sequence_commands = [
@@ -110,15 +119,9 @@ class Module:
         self.current_a = 1e-3
         self.settings = self._defaults()
 
-    @staticmethod
-    def _defaults() -> dict[str, float]:
-        return {
-            "base_resistance_ohm": 100.0,
-            "channel_step_ohm": 10.0,
-            "delay_seconds": 0.02,
-            "noise_ohm": 0.001,
-            "over_range_ohm": 1e6,
-        }
+    @classmethod
+    def _defaults(cls) -> dict[str, float]:
+        return {field["name"]: field["default"] for field in cls.settings_schema["fields"]}
 
     def open(self, api: ModuleAPI) -> Mapping[str, Any]:
         """Enable 阶段只进入安全初态，不自动应用保存设置。"""

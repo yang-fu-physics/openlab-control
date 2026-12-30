@@ -837,8 +837,6 @@ class Handler(BaseHTTPRequestHandler):
         with station.condition:
             if not station.online():
                 raise offline()
-        if self.command == "GET":
-            client.require("read")
 
         def forward(kind, payload):
             if not self.server.forward_slots.acquire(blocking=False):
@@ -849,9 +847,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.forward_slots.release()
 
         match self.command, route:
+            case "GET", ["jobs", key, "review"]:
+                client.require("approve")
+                return forward("get_approval_review", dict(job_id=key))
             case "GET", ["jobs", key]:
+                client.require("read")
                 return forward("get_job", dict(job_id=key))
             case "GET", [("events" | "audit") as kind]:
+                client.require("read")
                 payload = dict(limit=number(query.get("limit", "100"), 1, 500))
                 if kind == "events":
                     active = query.get("active_only", "true")

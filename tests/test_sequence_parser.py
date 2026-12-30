@@ -19,6 +19,15 @@ from labcontrol.sequence.parser import (  # noqa: E402
 
 
 class SequenceParserTests(unittest.TestCase):
+    def test_only_whitespace_may_follow_end_sequence(self):
+        result = parse_sequence("T Remark sample\nT End Sequence\n \t\nT Measure\nT End Sequence")
+        self.assertEqual(result.document.count_commands(), 1)
+        self.assertEqual([issue.line_number for issue in result.issues], [4, 5])
+        for issue in result.issues:
+            self.assertEqual(issue.level, "error")
+            self.assertEqual(issue.message, "Unexpected content after End Sequence")
+        self.assertFalse(parse_sequence("T End Sequence\n \t\n").issues)
+
     def test_original_legacy_template_is_preserved_but_rejected(self) -> None:
         result = load_sequence(ROOT / "examples" / "template_original.seq")
         self.assertTrue(result.has_errors)

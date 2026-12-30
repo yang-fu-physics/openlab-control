@@ -12,7 +12,8 @@ from pathlib import Path
 
 from .files import open_read
 from .planning import ApiError, digest, plan_module_write, plan_modules
-from .policy import checked, relative
+from .policy import checked, relative, run_dat
+from ..datafile import DatRunLogger
 from ..instruments.base import InstrumentError
 from ..models import InstrumentKind
 from ..measurement.settings import render_settings
@@ -54,7 +55,7 @@ def module_digest(modules):
 
 
 class Preflight:
-    def __init__(self, engine, capabilities, specs):
+    def __init__(self, engine, capabilities, specs, column_snapshot=None):
         self.engine = engine
         self.config = engine.config
         self.root = self.config.project_root
@@ -62,6 +63,7 @@ class Preflight:
         self.caps = capabilities
         self.modules = {m["id"]: m for m in capabilities["modules"]}
         self.specs = specs
+        self.column_snapshot = column_snapshot
         self.deadline = time.monotonic() + 5
         self.files = {}
         self.calls = {}
@@ -69,6 +71,7 @@ class Preflight:
         self.hashes = {}
         self.created = set()
         self.deferred = set()
+        self.has_measure = False
         self.frozen = False
         self.generated_limits = {}
         self.total_bytes = self.steps = self.points = 0
@@ -143,6 +146,10 @@ class Preflight:
         return self.report(job)
 
     def report(self, job):
+        for step in self.plan["ordered_apply_steps"]:
+            mid = step["module_id"]
+            if self.modules[mid].get("settings_schema") is None and "configure:" + mid not in self.deferred:
+                self.deferred.add("settings:" + mid)
         initial = module_digest(self.modules.values())
         static = self.caps["static_config_sha256"]
         bundle = digest(self.hashes)
@@ -161,6 +168,24 @@ class Preflight:
         )
         if "module_id" in job:
             response.update(module_id=job["module_id"], action=job["action"])
+        if "sequence_text" in job:
+            enabled = self.plan["final_enabled"]
+            warnings = []
+            if self.has_measure and not enabled:
+                warnings.append({
+                    "code": "NO_ENABLED_MODULES",
+                    "message": "Sequence contains Measure with no enabled measurement modules; "
+                               "DAT will record system columns only.",
+                })
+            columns = None
+            if not self.plan["to_enable"] and self.column_snapshot is not None:
+                descriptors, schemas = self.column_snapshot
+                columns = DatRunLogger.build_columns(
+                    self.config,
+                    tuple(d for d in descriptors if d.id in enabled),
+                    schemas,
+                )
+            response.update(warnings=warnings, expected_columns=columns)
         return response
 
     def stage(self, job, response):
@@ -219,8 +244,10 @@ class Preflight:
             self.check_budget()
             if kind in (T.UNKNOWN, T.INJECT_ERROR, T.INJECT_WARNING):
                 raise ApiError("UNSAFE_COMMAND", f"Line {cmd.source_line}: unsupported command")
-            if kind is T.MEASURE and not self.created:
-                self.created.add(self.config.logging.data_file_name.casefold())
+            if kind is T.MEASURE:
+                self.has_measure = True
+                if not self.created:
+                    self.created.add(self.config.logging.data_file_name.casefold())
             if kind is T.REMARK and len(p["text"].encode()) > 4096:
                 raise ApiError("REMARK_TOO_LONG", "Remark exceeds 4 KiB")
             if kind is T.CALL_SEQUENCE:
@@ -253,16 +280,14 @@ class Preflight:
                 else:
                     cmd.update_params({"path": Path(target).name if stack else target})
             elif kind is T.SET_DATAFILE:
-                path = relative(p["path"]).as_posix().casefold()
+                rel = relative(p["path"])
+                path = rel.as_posix().casefold()
                 log = self.config.logging
                 if (
-                    Path(path).suffix != ".dat"
+                    not run_dat(rel)
                     or p["path_scope"] == "Custom folder"
-                    or path.split("/")[0]
+                    or rel.parts[0].casefold()
                     in {
-                        "configuration",
-                        "module_settings",
-                        "rawdata",
                         "sequence.seq",
                         "events.dat",
                         "instrument_status.dat",

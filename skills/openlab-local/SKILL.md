@@ -9,7 +9,7 @@ description: 通过 OpenLab Control 本机 HTTP API 或远程 Relay 站点查询
 
 - **本机实例**：默认基址 `http://127.0.0.1:18765/api/v1`（或 IPv6 `[::1]`）。**必须使用数字回环地址，不要用 `http://localhost`**（本机 API 校验 `Host` 头，用 `localhost` 会返回 `403 ORIGIN_FORBIDDEN`）。从配置的环境变量、独立文件或 `%LOCALAPPDATA%\OpenLab\local-api-<pid>.json` 读取令牌。
 - **Relay 远程站点**：使用验证证书的 `HTTPSConnection` 与站点客户端令牌。可先调用 `GET https://<host>/api/v1/stations` 查看授权站点与在线状态，再以 `https://<host>/api/v1/stations/{station_id}` 作为基址沿用相同 REST 路径。审批由独立审批人完成，本 Skill 绝不读取或使用审批密钥。详见 [Relay 与 MCP](../../docs/RELAY_AND_MCP.md)。
-- **可选 MCP 适配器**：纯 MCP 聊天宿主可外挂 `python tools/openlab_mcp.py`（11 个薄工具，无审批与原始大文件下载）；具备终端和 Python 环境时优先直连 HTTP API 下载分析 DAT。
+- **可选 MCP 适配器**提供 13 个工具，包括 `openlab_get_run` 和 `openlab_get_audit`。通过 `python tools/openlab_mcp.py` 启动。审批和原始文件下载不在 MCP 内，下载分析 DAT 时优先直连 HTTP API。
 
 先读 `GET /capabilities` 和 `GET /status`，核对模式、在线态、控制面板角色、单位、限值、模块版本、启用状态和告警。默认只做只读查询、预检或保存草稿。
 
@@ -25,11 +25,15 @@ description: 通过 OpenLab Control 本机 HTTP API 或远程 Relay 站点查询
 
 - 未提供 `modules` 时保持当前启用模块集合；指定时按模块 ID 传入完整设置对象，建议附带 `module_versions`。仅在明确要求停用未指定模块时设置 `sync_disable_unspecified: true`。
 - 主 SEQ 的 `Call Sequence` 从项目根目录解析，子调用从调用方目录解析；仅使用白名单目录内的相对 `.seq` 路径。`Set Datafile` 须放在新运行目录内且以 `.dat` 结尾。
-- 预检后向用户报告 `ordered_execution_plan`、`deferred_checks`、`scan_points` 和 `approval_fingerprint`。注明待启用后才复核的命令或限值；`request_only` 仅代表请求已下发，不能等同于硬件确认值。
+- `End Sequence` 后只允许空行。运行目录顶层的 `configuration/`、`module_settings/`、`rawdata/` 及序列、日志文件名保留，嵌套路径如 `day1/rawdata/hall.dat` 可写可下载。
+- 按已启用模块的 `settings_schema.fields` 填写设置。检查 `deferred_checks` 中的 `settings:<模块ID>` 或 `configure:<模块ID>`，注明尚待复核的设置、命令和限值。`request_only` 仅代表请求已下发。
+- 预检后报告 `ordered_execution_plan`、`deferred_checks`、`scan_points`、`approval_fingerprint`、`warnings` 和 `expected_columns`。列名为 `null` 表示仍有模块待启用。`NO_ENABLED_MODULES` 表示 Measure 只写系统列。
 - 用户要求保存草稿时，沿用原请求把 `action` 改为 `stage` 并生成新 UUID `idempotency_key`。核对前后指纹是否变化，交付 `sequence_path` 供本机 GUI 打开审阅。
 - 网络超时重试必须保留原 `idempotency_key` 与完全相同的请求体；若返回 `STAGE_RESULT_UNKNOWN`，按响应 `error.details.job_id` 查询并核对草稿目录；若返回 `IDEMPOTENCY_KEY_CONFLICT`（该错误不返回 `job_id`），立即停止自动重试并核对原请求（仅在已知原 `job_id` 时查询），禁止换键盲重发。
 
 ## 提交运行与模块写入
+
+独立审批人可用 `approve` 权限访问 Relay 的 `GET /jobs/{job_id}/review`，核对待审批作业的脱敏预览和指纹。禁止代审批。
 
 仅在用户明确要求且 `GET /capabilities` 显示 `approval_required` 或 `auto_run` 时执行。将已预检的请求改为 `action: "run"`，或调用独立端点 `POST /modules/{id}/enable`、`/disable`、`/settings`（可带 `module_version`；启用不自动 Apply；`/settings` 需针对已启用模块传完整 `settings` 对象）。
 
