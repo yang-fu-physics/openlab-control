@@ -154,7 +154,7 @@ class InstrumentScannerModelTests(unittest.TestCase):
         handle.read.return_value = identity + "\r\n"
         address = "TCPIP0::192.168.0.254::4444::SOCKET"
         self.assertEqual(
-            scan_visa_resources(socket_address=address),
+            scan_visa_resources(socket_address=address.lower()),
             (VisaScanResult("ASRL3::INSTR", identity), VisaScanResult(address, identity)),
         )
         handle.read.assert_called_once_with()

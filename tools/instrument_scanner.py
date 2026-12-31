@@ -430,7 +430,7 @@ def scan_visa_resources(
     try:
         addresses = manager.list_resources()
         if socket_address and socket_address.casefold() not in {a.casefold() for a in addresses}:
-            addresses = (*addresses, socket_address)
+            addresses = (*addresses, socket_address.upper())
         for raw_address in addresses:
             address = str(raw_address)
             handle: Any | None = None
