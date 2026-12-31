@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 温度和磁场控制面板新增 Check Slope，默认关闭。未声明 `stability_check_slope` 的配置也按关闭处理。需要沿用旧斜率检查的实验台，请在扫描器重新勾选并保存。
+
+- 仪表扫描器支持指定一个 TCPIP SOCKET 地址，串口返回 `*IDN?` 回显时继续读取型号。配套仪表仓库新增 Cryomagnetics 4G 单模块磁场控制器。
+
 - 加固外部 API、Relay 与可选 MCP 适配器：解耦 Relay 状态心跳与 `capabilities()`（含 `settings.toml` 损坏或不支持的 TOML 日期/`NaN` 值时保持在线与远程停止，仅上报 `RELAY_CAPABILITIES_UNAVAILABLE`）；拒绝 `End Sequence` 后的非空内容并返回精确行号；新增可选 `Module.settings_schema` 双向握手校验、预检及首次启用后 Apply 前补检（`422 INVALID_MODULE_SETTINGS` / `deferred_checks`）；预检返回基于一致性运行时快照的 `expected_columns` 与 `NO_ENABLED_MODULES` 告警；统一运行目录顶层保留目录规则使 `day1/rawdata/hall.dat` 读写下载一致；Relay 历史运行支持游标分页补传与逐目录权限容错；新增仅需 `approve` 权限的远程审批脱敏预览端点 `GET /jobs/{job_id}/review`（超限返 `413 REVIEW_TOO_LARGE`）；MCP 补充 `openlab_get_run` 与 `openlab_get_audit`（共 13 个工具）。
 
 - 补全外部控制 API / Relay / MCP 文档、MkDocs 导航、`configs/general.default.toml` 默认配置模板与 `skills/openlab-local/SKILL.md`（修复在线文档站严格校验链接问题）。

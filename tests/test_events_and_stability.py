@@ -75,8 +75,30 @@ class EventTests(unittest.TestCase):
 
 
 class StabilityTests(unittest.TestCase):
+    def test_slope_off_by_default_still_requires_uninterrupted_dwell(self):
+        evaluator = StabilityEvaluator(StabilityConfig(
+            tolerance=0.5, max_slope_per_minute=0.01, dwell_seconds=1.0,
+            timeout_seconds=10, window_seconds=0.2,
+        ))
+        for moment, value in [(0, 0.1), (0.8, 0.6), (1, -0.5), (1.5, 0.4)]:
+            self.assertNotEqual(evaluator.update(value, 0, moment).state, StabilityState.STABLE)
+        result = evaluator.update(0.5, 0, 2)
+        self.assertEqual(result.state, StabilityState.STABLE)
+        self.assertIsNone(result.slope_per_minute)
+
+    def test_enabled_slope_blocks_in_tolerance_drift(self):
+        evaluator = StabilityEvaluator(StabilityConfig(
+            tolerance=0.5, max_slope_per_minute=0.01, dwell_seconds=0,
+            timeout_seconds=10, window_seconds=1, check_slope=True,
+        ))
+        for i in range(3):
+            result = evaluator.update(i * 0.1, 0, i * 0.5)
+            self.assertEqual(result.state, StabilityState.SETTLING)
+        self.assertAlmostEqual(result.slope_per_minute, 12.0)
+
     def test_requires_tolerance_slope_and_dwell(self) -> None:
         evaluator = StabilityEvaluator(StabilityConfig(
+            check_slope=True,
             tolerance=0.1,
             max_slope_per_minute=0.05,
             dwell_seconds=1.0,

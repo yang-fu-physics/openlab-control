@@ -408,6 +408,7 @@ class SavePlan:
 
 def scan_visa_resources(
     timeout_seconds: float = 1.0,
+    socket_address: str = "",
 ) -> tuple[VisaScanResult, ...]:
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive")
@@ -427,13 +428,20 @@ def scan_visa_resources(
     timeout_ms = max(1, int(timeout_seconds * 1000.0))
     results: list[VisaScanResult] = []
     try:
-        for raw_address in manager.list_resources():
+        addresses = manager.list_resources()
+        if socket_address and socket_address.casefold() not in {a.casefold() for a in addresses}:
+            addresses = (*addresses, socket_address)
+        for raw_address in addresses:
             address = str(raw_address)
             handle: Any | None = None
             try:
                 handle = manager.open_resource(address, open_timeout=timeout_ms)
                 handle.timeout = timeout_ms
+                if address.upper().endswith("::SOCKET"):
+                    handle.read_termination = handle.write_termination = "\n"
                 identity = str(handle.query("*IDN?")).strip()
+                if address.upper().startswith("ASRL") and identity == "*IDN?":
+                    identity = handle.read().strip()
                 if not identity:
                     raise RuntimeError("empty *IDN? response")
                 if len(identity) > 1024 or any(
@@ -789,13 +797,14 @@ class VisaScanThread(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, timeout_seconds: float, parent: QWidget) -> None:
+    def __init__(self, timeout_seconds: float, parent: QWidget, socket_address: str) -> None:
         super().__init__(parent)
         self.timeout_seconds = timeout_seconds
+        self.socket_address = socket_address
 
     def run(self) -> None:
         try:
-            self.completed.emit(scan_visa_resources(self.timeout_seconds))
+            self.completed.emit(scan_visa_resources(self.timeout_seconds, self.socket_address))
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
@@ -963,6 +972,11 @@ class InstrumentScannerWindow(QMainWindow):
         self.scan_button.clicked.connect(self.start_scan)
         heading.addWidget(self.scan_button)
         layout.addLayout(heading)
+        self.socket_address = QLineEdit(page)
+        self.socket_address.setPlaceholderText(
+            "Optional TCP socket for this scan, e.g. TCPIP0::192.168.0.254::4444::SOCKET"
+        )
+        layout.addWidget(self.socket_address)
         self.resource_summary = QLabel()
         self.resource_summary.setObjectName("mutedText")
         layout.addWidget(self.resource_summary)
@@ -1111,10 +1125,16 @@ class InstrumentScannerWindow(QMainWindow):
     def start_scan(self) -> None:
         if self.scan_thread is not None:
             return
+        address = self.socket_address.text().strip()
+        if address:
+            match = re.fullmatch(r"TCPIP\d*::[^:\s]+::([0-9]{1,5})::SOCKET", address, re.I)
+            if not match or not 1 <= int(match[1]) <= 65535:
+                self.footer_status.setText("Use TCPIP0::host::port::SOCKET with a port from 1 to 65535.")
+                return
         self.scan_button.setEnabled(False)
         self.scan_button.setText("Scanning…")
         self.footer_status.setText("Scanning VISA resources with one *IDN? query…")
-        worker = VisaScanThread(self.timeout_seconds, self)
+        worker = VisaScanThread(self.timeout_seconds, self, address)
         self.scan_thread = worker
         worker.completed.connect(self._scan_completed)
         worker.failed.connect(self._scan_failed)
@@ -1679,7 +1699,12 @@ class InstrumentScannerWindow(QMainWindow):
                 )
                 panel_fields["reading"] = reading
                 panel_fields["role"] = role
+                check_slope = QCheckBox(details)
+                check_slope.setChecked(saved.get("stability_check_slope", False))
+                panel_fields["stability_check_slope"] = check_slope
                 for key, label, default in numeric_specs:
+                    if key == "stability_max_slope_per_minute":
+                        details_form.addRow("Check Slope", check_slope)
                     box = self._number_box(
                         float(saved.get(key, default)),
                         decimals=(
@@ -1689,6 +1714,9 @@ class InstrumentScannerWindow(QMainWindow):
                         ),
                     )
                     panel_fields[key] = box
+                    if key in ("stability_max_slope_per_minute", "stability_window_seconds"):
+                        box.setEnabled(check_slope.isChecked())
+                        check_slope.toggled.connect(box.setEnabled)
                     details_form.addRow(label, box)
                 enabled.toggled.connect(details.setVisible)
                 details.setVisible(enabled.isChecked())
@@ -1922,6 +1950,7 @@ class InstrumentScannerWindow(QMainWindow):
                 "stability_tolerance": fields[
                     "stability_tolerance"
                 ].value(),
+                "stability_check_slope": fields["stability_check_slope"].isChecked(),
                 "stability_max_slope_per_minute": fields[
                     "stability_max_slope_per_minute"
                 ].value(),

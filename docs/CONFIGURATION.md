@@ -217,6 +217,7 @@ max_value = 400.0
 default_rate_per_minute = 1.0
 max_rate_per_minute = 30.0
 stability_tolerance = 0.01
+stability_check_slope = false
 stability_max_slope_per_minute = 0.01
 stability_dwell_seconds = 5.0
 stability_timeout_seconds = 1800.0
@@ -232,6 +233,7 @@ role = "none"
 规则要点：
 
 - 实例只能启用/关闭作者清单中声明好的固定面板；
+- 温度和磁场控制面板的 `stability_check_slope` 默认为 `false`，包括未写该字段的旧配置。设为 `true` 后，斜率上限和采样窗口参与判稳。容差、驻留时间、超时和仪表状态始终生效。
 - 全部已启用面板的全局 `order` 必须从 1 开始连续且不重复；
 - `role` 只能是 `none`、`sample_temp` 或 `field`，后两者全局各最多 1 个，且只能赋给支持对应类型的 `controller` 面板。
 

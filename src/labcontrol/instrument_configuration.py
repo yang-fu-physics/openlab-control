@@ -68,6 +68,7 @@ _CONTROLLER_FIELDS = {
     "default_rate_per_minute",
     "max_rate_per_minute",
     "stability_tolerance",
+    "stability_check_slope",
     "stability_max_slope_per_minute",
     "stability_dwell_seconds",
     "stability_timeout_seconds",
@@ -464,6 +465,9 @@ def _configured_panel(
                 except ValueError as exc:
                     raise ConfigurationError(str(exc)) from exc
         stability = StabilityConfig(
+            check_slope=_boolean(
+                raw.get("stability_check_slope", False), f"{prefix} stability_check_slope"
+            ),
             tolerance=_nonnegative(
                 raw.get(
                     "stability_tolerance",

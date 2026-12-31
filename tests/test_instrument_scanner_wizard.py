@@ -30,6 +30,7 @@ from instrument_scanner import (  # noqa: E402
     merge_resource_drafts,
     render_generated_instrument,
     render_simulation,
+    scan_visa_resources,
 )
 from labcontrol.config import ConfigurationError, load_config  # noqa: E402
 from labcontrol.instrument_resources import (  # noqa: E402
@@ -143,6 +144,23 @@ def _write_tcp_instrument(root: Path) -> Path:
 
 
 class InstrumentScannerModelTests(unittest.TestCase):
+    @patch("pyvisa.ResourceManager")
+    def test_serial_echo_and_explicit_tcp_socket(self, factory) -> None:
+        manager = factory.return_value
+        manager.list_resources.return_value = ("ASRL3::INSTR",)
+        handle = manager.open_resource.return_value
+        identity = "Cryomagnetics,4G,2239,1.14,245"
+        handle.query.side_effect = ["*IDN?\r\n", identity]
+        handle.read.return_value = identity + "\r\n"
+        address = "TCPIP0::192.168.0.254::4444::SOCKET"
+        self.assertEqual(
+            scan_visa_resources(socket_address=address),
+            (VisaScanResult("ASRL3::INSTR", identity), VisaScanResult(address, identity)),
+        )
+        handle.read.assert_called_once_with()
+        self.assertEqual(handle.read_termination, "\n")
+        self.assertEqual(handle.write_termination, "\n")
+
     def test_merge_marks_only_absent_resources_missing(self) -> None:
         drafts = merge_resource_drafts(
             (
@@ -329,6 +347,11 @@ class InstrumentScannerWindowTests(unittest.TestCase):
             controller_fields = instance["panels"][0]["fields"]
             self.assertEqual(controller_fields["stability_dwell_seconds"].decimals(), 1)
             self.assertEqual(controller_fields["stability_tolerance"].decimals(), 9)
+            slope = controller_fields["stability_check_slope"]
+            self.assertFalse(slope.isChecked())
+            self.assertFalse(controller_fields["stability_window_seconds"].isEnabled())
+            slope.setChecked(True)
+            self.assertTrue(controller_fields["stability_max_slope_per_minute"].isEnabled())
             with self.assertRaises(ValueError):
                 window._number_box(0.25, decimals=1)
             resource = instance["resource"]
@@ -358,6 +381,8 @@ class InstrumentScannerWindowTests(unittest.TestCase):
                 [item.id for item in plan.resources], ["offline_meter"]
             )
             self.assertEqual(len(plan.writes), 1)
+            panel = tomllib.loads(plan.writes[0].text)["instances"][0]["panels"][0]
+            self.assertTrue(panel["stability_check_slope"])
             self.assertEqual(plan.deletions, (stale.resolve(),))
             self.assertEqual(len(plan.pid_creations), 1)
             self.assertTrue(plan.pid_creations[0].requires_validated_zones)

@@ -54,6 +54,7 @@ class StabilityConfig:
     timeout_seconds: float
     window_seconds: float
     stale_after_seconds: float = 3.0
+    check_slope: bool = False
 
 
 @dataclass(frozen=True, slots=True)
