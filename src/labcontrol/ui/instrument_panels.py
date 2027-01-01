@@ -25,6 +25,7 @@ from ..config import (
     InstrumentPanelConfig,
     InstrumentReadingConfig,
 )
+from ..units import rate_factor, rate_unit
 from ..formatting import control_decimals, fixed_number
 from ..instruments.frontend_api import InstrumentUIAPI
 from ..instruments.manifest import SystemInstrumentDescriptor
@@ -168,8 +169,8 @@ class ControllerPanel(QFrame):
         rate = (
             "—"
             if state.rate_per_minute is None
-            else f"{fixed_number(state.rate_per_minute, precision)} "
-            f"{self.reading.unit}/min"
+            else f"{fixed_number(state.rate_per_minute / rate_factor(self.reading.unit), precision)} "
+            f"{rate_unit(self.reading.unit)}"
         )
         self.value_label.setText(current)
         detail = f"Target {target}"

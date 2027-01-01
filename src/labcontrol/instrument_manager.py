@@ -39,6 +39,7 @@ from .instruments.worker import (
     _hold_payload,
 )
 from .events import EventManager
+from .units import rate_factor, rate_unit
 from .formatting import require_precision
 from .package_support.loading import load_import_object, load_source_object
 from .models import (
@@ -2210,8 +2211,8 @@ class InstrumentManager:
                 )
             if rate_per_minute <= 0 or rate_per_minute > panel.max_rate_per_minute:
                 raise SafetyViolation(
-                    f"{panel.display_name} rate {rate_per_minute:g} {reading.unit}/min is outside the allowed range "
-                    f"(0, {panel.max_rate_per_minute:g}]",
+                    f"{panel.display_name} rate {rate_per_minute / rate_factor(reading.unit):g} {rate_unit(reading.unit)} is outside the allowed range "
+                    f"(0, {panel.max_rate_per_minute / rate_factor(reading.unit):g}]",
                     "RATE_OUT_OF_RANGE",
                     instrument_id,
                 )

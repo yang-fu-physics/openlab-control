@@ -23,7 +23,7 @@
    - **Set Datafile**：Mode 选 `create`，Location 选 `Run folder`，文件名填 `experiment.dat`
    - **Set Temperature**：`300 K`，速率 `10 K/min`
    - **Wait**：勾选 `Wait for Temperature`，`Delay (s)` 设为 `0.0`
-   - **Scan Field**：从 `0 Oe` 到 `200 Oe`，共 `3` 个点，速率 `5000 Oe/min`，模式 `Settle`
+   - **Scan Field**：从 `0 Oe` 到 `200 Oe`，共 `3` 个点，速率 `50 Oe/s`，模式 `Settle`
 3. 选中刚插入的 **Scan Field**（或它的 **End Scan**），双击右侧的 **Measure**，它会自动缩进放进 `Scan Field` 内部。
 4. 点击 **File → Save As**，保存为 `first-run.seq`。
 
@@ -34,7 +34,7 @@ T Remark First simulated run
 T Set Datafile create experiment.dat
 T Set Temperature 300 K at 10 K/min
 T Wait For Temperature
-T Scan Field 0 Oe to 200 Oe in 3 steps at 5000 Oe/min, Settle
+T Scan Field 0 Oe to 200 Oe in 3 steps at 50 Oe/s, Settle
 T     Measure
 T End Scan
 T End Sequence

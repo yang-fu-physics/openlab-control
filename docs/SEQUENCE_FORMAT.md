@@ -20,7 +20,7 @@
 
 ```text
 T Scan Temperature 300.000 K to 10.000 K in 10 steps at 5.000 K/min, Settle
-T     Scan Field -10000.00 Oe to 10000.00 Oe in 21 steps at 5000.00 Oe/min, Settle
+T     Scan Field -10000.00 Oe to 10000.00 Oe in 21 steps at 50.00 Oe/s, Settle
 T         Measure
 T     End Scan
 T End Scan
@@ -71,8 +71,8 @@ T Wait For Temperature, Field, Delay 60.0 secs
 
 ```text
 T Set Temperature 20.000 K at 5.000 K/min
-T Set Field 10000.00 Oe at 5000.00 Oe/min
-T Set Field 1.000000 T at 0.500000 T/min
+T Set Field 10000.00 Oe at 50.00 Oe/s
+T Set Field 1.000000 T at 0.005000 T/s
 ```
 
 - 温度固定使用角色为 `sample_temp` 的控制器面板，磁场固定使用角色为 `field` 的控制器面板；
@@ -108,12 +108,12 @@ T End Scan
 ### Scan Field（扫场）
 
 ```text
-T Scan Field -90000.00 Oe to 90000.00 Oe in 181 steps at 5000.00 Oe/min, Settle
+T Scan Field -90000.00 Oe to 90000.00 Oe in 181 steps at 50.00 Oe/s, Settle
 T     Measure
 T End Scan
 
 # 可选“就近极性”：根据执行时当前真实磁场决定按原路径或整条反号路径扫描
-T Scan Field 9.000000 T to 3.000000 T in 7 steps at 1.000000 T/min, Settle, Nearest +/- Polarity
+T Scan Field 9.000000 T to 3.000000 T in 7 steps at 0.010000 T/s, Settle, Nearest +/- Polarity
 T     Measure
 T End Scan
 ```

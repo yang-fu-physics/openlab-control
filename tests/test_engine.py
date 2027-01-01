@@ -219,7 +219,7 @@ class SequenceEngineTests(unittest.TestCase):
             measure = Command(CommandType.MEASURE)
             field_scan = Command(CommandType.SCAN_FIELD, {
                 "start": 0.0, "stop": 0.01, "unit": "T",
-                "steps": 2, "rate": 0.5, "mode": "Settle",
+                "steps": 2, "rate": 0.005, "mode": "Settle",
             }, [measure])
             temperature_scan = Command(CommandType.SCAN_TEMPERATURE, {
                 "start": 300.0, "stop": 299.9,
@@ -272,7 +272,7 @@ class SequenceEngineTests(unittest.TestCase):
                         {
                             "target": -6.0,
                             "unit": "T",
-                            "rate": 1.0,
+                            "rate": 0.01,
                         },
                     ),
                     Command(
@@ -290,7 +290,7 @@ class SequenceEngineTests(unittest.TestCase):
                             "stop": 3.0,
                             "unit": "T",
                             "steps": 2,
-                            "rate": 1.0,
+                            "rate": 0.01,
                             "mode": "Settle",
                             "nearest_polarity": True,
                         },
@@ -334,7 +334,7 @@ class SequenceEngineTests(unittest.TestCase):
                     "stop": 0.5,
                     "unit": "T",
                     "steps": 2,
-                    "rate": 1.0,
+                    "rate": 0.01,
                     "mode": "Settle",
                     "nearest_polarity": True,
                 },
@@ -385,7 +385,7 @@ class SequenceEngineTests(unittest.TestCase):
                     "stop": 3.0,
                     "unit": "T",
                     "steps": 2,
-                    "rate": 1.0,
+                    "rate": 0.01,
                     "mode": "Settle",
                     "nearest_polarity": True,
                 },
@@ -436,7 +436,7 @@ class SequenceEngineTests(unittest.TestCase):
             config = self._fast_config(Path(temp))
             document = SequenceDocument([
                 Command(CommandType.SET_FIELD, {
-                    "target": 1.0, "unit": "T", "rate": 0.5,
+                    "target": 1.0, "unit": "T", "rate": 0.005,
                 }),
                 Command(CommandType.WAIT, {"seconds": 0.1}),
                 Command(CommandType.INJECT_ERROR, {"code": "FATAL", "message": "fatal"}),
@@ -780,7 +780,7 @@ class SequenceEngineTests(unittest.TestCase):
                     "stop": 1.0,
                     "unit": "Oe",
                     "steps": 2,
-                    "rate": 1.0,
+                    "rate": 0.01,
                     "mode": "Settle",
                     "nearest_polarity": "yes",
                 },
@@ -1218,7 +1218,7 @@ class SequenceEngineTests(unittest.TestCase):
             document = SequenceDocument(
                 [
                     Command(CommandType.SET_TEMPERATURE, {"target": 299.5, "rate": 10.0}),
-                    Command(CommandType.SET_FIELD, {"target": 5000.0, "unit": "Oe", "rate": 5000.0}),
+                    Command(CommandType.SET_FIELD, {"target": 5000.0, "unit": "Oe", "rate": 50.0}),
                     Command(
                         CommandType.WAIT,
                         {"wait_temperature": True, "wait_field": True, "seconds": 0.2},

@@ -446,7 +446,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         FieldSpec("stop", "Stop", "float", 10000.0),
         FieldSpec("unit", "Unit", "choice", "Oe", choices=("Oe", "T")),
         FieldSpec("steps", "Points", "int", 11, 1, 100000),
-        FieldSpec("rate", "Rate per minute", "float", 5000.0, 0.000001),
+        FieldSpec("rate", "Rate", "float", 50.0, 0.000001),
         FieldSpec("mode", "Mode", "choice", "Settle", choices=("Settle", "Sweep")),
         FieldSpec(
             "nearest_polarity",
@@ -476,7 +476,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(CommandType.SET_FIELD, "Set Field", "System Commands", (
         FieldSpec("target", "Target", "float", 0.0),
         FieldSpec("unit", "Unit", "choice", "Oe", choices=("Oe", "T")),
-        FieldSpec("rate", "Rate per minute", "float", 5000.0, 0.000001),
+        FieldSpec("rate", "Rate", "float", 50.0, 0.000001),
     )),
     CommandSpec(CommandType.SET_TEMPERATURE, "Set Temperature", "System Commands", (
         FieldSpec("target", "Target (K)", "float", 300.0),

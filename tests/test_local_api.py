@@ -43,7 +43,7 @@ TOKEN = "T" * 48
 HALL = {
     "name": "Hall_5K_sweep",
     "action": "preflight",
-    "sequence_text": 'T Set Datafile open|create hall_5k.dat\nT Module Command "tutorial_resistance" "set_current" {"current": "100 uA", "settle_seconds": 0.0}\nT Set Temperature 5 K at 5 K/min\nT Wait For Temperature, Delay 10.0 secs\nT Scan Field from -5 T to 5 T in 21 steps at 0.5 T/min, Settle\n    T Measure\nT End Scan\nT End Sequence\n',
+    "sequence_text": 'T Set Datafile open|create hall_5k.dat\nT Module Command "tutorial_resistance" "set_current" {"current": "100 uA", "settle_seconds": 0.0}\nT Set Temperature 5 K at 5 K/min\nT Wait For Temperature, Delay 10.0 secs\nT Scan Field from -5 T to 5 T in 21 steps at 0.005 T/s, Settle\n    T Measure\nT End Scan\nT End Sequence\n',
     "modules": {
         "tutorial_resistance": {
             "base_resistance_ohm": 120.0,
@@ -175,7 +175,7 @@ class LocalApiTests(ApiFixture):
             "T Set Datafile create AUX.dat",
             "T Set Datafile create external bad.dat",
             "T Remark " + "a" * 4097,
-            "T Scan Field from 0 T to 1 T in 100001 steps at 0.5 T/min, Settle\nT End Scan",
+            "T Scan Field from 0 T to 1 T in 100001 steps at 0.005 T/s, Settle\nT End Scan",
         ]:
             with self.subTest(line=line[:40]):
                 self.request(

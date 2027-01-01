@@ -92,13 +92,17 @@ class SequenceParserTests(unittest.TestCase):
         self.assertFalse(command.params["nearest_polarity"])
         self.assertEqual(
             format_command(command),
-            "Scan Field 0.00 Oe to 10000.00 Oe in 11 steps at 5000.00 Oe/min, Settle",
+            "Scan Field 0.00 Oe to 10000.00 Oe in 11 steps at 50.00 Oe/s, Settle",
         )
+
+    def test_field_commands_reject_per_minute_rates(self) -> None:
+        for line in ("Set Field 1 T at 0.5 T/min", "Scan Field 0 Oe to 1 Oe in 2 steps at 1 Oe/min, Settle"):
+            self.assertTrue(parse_sequence(f"T {line}\nT End Sequence\n").issues)
 
     def test_field_scan_nearest_polarity_round_trips(self) -> None:
         source = (
             "T Scan Field 9.000000 T to 3.000000 T in 4 steps at "
-            "1.000000 T/min, Settle, Nearest +/- Polarity\n"
+            "1.000000 T/s, Settle, Nearest +/- Polarity\n"
             "T     Measure\n"
             "T End Scan\n"
             "T End Sequence\n"
@@ -114,12 +118,12 @@ class SequenceParserTests(unittest.TestCase):
         self.assertEqual(
             format_command(command),
             "Scan Field 9.000000 T to 3.000000 T in 4 steps at "
-            "1.000000 T/min, Settle, Nearest +/- Polarity",
+            "1.000000 T/s, Settle, Nearest +/- Polarity",
         )
 
     def test_field_scan_accepts_unicode_plus_minus_alias(self) -> None:
         result = parse_sequence(
-            "T Scan Field 9 T to 3 T in 2 steps at 1 T/min, "
+            "T Scan Field 9 T to 3 T in 2 steps at 1 T/s, "
             "Sweep, Nearest ± Polarity\n"
             "T End Scan\n"
             "T End Sequence\n"
@@ -143,7 +147,7 @@ class SequenceParserTests(unittest.TestCase):
         )
         self.assertEqual(
             format_command(legacy_t),
-            "Set Field 0.001234 T at 0.000567 T/min",
+            "Set Field 0.001234 T at 0.000567 T/s",
         )
 
     def test_wait_conditions_and_delay_parse_and_round_trip(self) -> None:
@@ -379,7 +383,7 @@ class SequenceParserTests(unittest.TestCase):
                 "Duration (s) must be at least 0",
             ),
             (
-                "T Scan Field 0 Oe to 1 Oe in 100001 steps at 1 Oe/min, Settle\n"
+                "T Scan Field 0 Oe to 1 Oe in 100001 steps at 1 Oe/s, Settle\n"
                 "T End Scan\nT End Sequence\n",
                 "no more than 100000",
             ),
@@ -400,7 +404,7 @@ class SequenceParserTests(unittest.TestCase):
             "T Set Temperature 20.000 K at 5.000 K/min "
             'using instrument "cryostat temperature"',
             "T Scan Field 0.00 Oe to 100.00 Oe in 2 steps at "
-            "50.00 Oe/min, Sweep using instrument magnet_primary",
+            "50.00 Oe/s, Sweep using instrument magnet_primary",
         ):
             with self.subTest(line=line):
                 result = parse_sequence(line + "\nT End Sequence\n")
@@ -426,8 +430,8 @@ class SequenceParserTests(unittest.TestCase):
             "T Set Temperature 20 K at 5 K/min in Settle mode",
             "T Set Temperature 20 K at 5 K/min in Sweep mode",
             "T Set Temperature 20 K at 5 K/min in Unsafe mode",
-            "T Set Field 1000 Oe at 500 Oe/min in Settle mode",
-            "T Set Field 1 T at 0.5 T/min in Sweep mode",
+            "T Set Field 1000 Oe at 500 Oe/s in Settle mode",
+            "T Set Field 1 T at 0.005 T/s in Sweep mode",
         ):
             with self.subTest(line=line):
                 result = parse_sequence(line + "\nT End Sequence\n")

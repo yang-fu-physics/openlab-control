@@ -67,6 +67,7 @@ from labcontrol.instruments.manifest import (  # noqa: E402
     SystemInstrumentDescriptor,
     load_instrument_manifest,
 )
+from labcontrol.units import rate_factor, rate_unit  # noqa: E402
 from labcontrol.ui.theme import apply_light_theme  # noqa: E402
 from labcontrol.ui.widgets import PrecisionDoubleSpinBox  # noqa: E402
 
@@ -1658,17 +1659,18 @@ class InstrumentScannerWindow(QMainWindow):
                 )
                 details_form.addRow("Reading", reading)
                 details_form.addRow("Sequence Role", role)
+                unit = descriptor.reading(reading.currentData()).unit
                 numeric_specs = (
                     ("min_value", "Minimum", panel.min_value),
                     ("max_value", "Maximum", panel.max_value),
                     (
                         "default_rate_per_minute",
-                        "Default Rate / min",
+                        f"Default Rate ({rate_unit(unit)})",
                         panel.default_rate_per_minute,
                     ),
                     (
                         "max_rate_per_minute",
-                        "Maximum Rate / min",
+                        f"Maximum Rate ({rate_unit(unit)})",
                         panel.max_rate_per_minute,
                     ),
                     (
@@ -1678,7 +1680,7 @@ class InstrumentScannerWindow(QMainWindow):
                     ),
                     (
                         "stability_max_slope_per_minute",
-                        "Maximum Stable Slope / min",
+                        f"Maximum Stable Slope ({rate_unit(unit)})",
                         panel.stability_max_slope_per_minute,
                     ),
                     (
@@ -1705,14 +1707,15 @@ class InstrumentScannerWindow(QMainWindow):
                 for key, label, default in numeric_specs:
                     if key == "stability_max_slope_per_minute":
                         details_form.addRow("Check Slope", check_slope)
-                    box = self._number_box(
-                        float(saved.get(key, default)),
-                        decimals=(
-                            panel.rate_decimals if key in {"default_rate_per_minute", "max_rate_per_minute"}
-                            and panel.rate_decimals is not None
-                            else 1 if key.endswith("_seconds") else 9
-                        ),
-                    )
+                    decimals = 1 if key.endswith("_seconds") else 9
+                    if key.endswith("_rate_per_minute") and panel.rate_decimals is not None:
+                        decimals = panel.rate_decimals
+                    value = float(saved.get(key, default))
+                    if key.endswith("_per_minute") and rate_factor(unit) == 60:
+                        box = self._number_box(round(value / 60, decimals), decimals=decimals)
+                        box.setProperty("originalRate", value)
+                    else:
+                        box = self._number_box(value, decimals=decimals)
                     panel_fields[key] = box
                     if key in ("stability_max_slope_per_minute", "stability_window_seconds"):
                         box.setEnabled(check_slope.isChecked())
@@ -1965,6 +1968,12 @@ class InstrumentScannerWindow(QMainWindow):
                 ].value(),
             }
         )
+        for key in ("default_rate_per_minute", "max_rate_per_minute", "stability_max_slope_per_minute"):
+            box = fields[key]
+            original = box.property("originalRate")
+            if original is not None:
+                # Preserve the stored value when a repeating decimal was only displayed.
+                result[key] = original if box.value() == round(original / 60, box.decimals()) else box.value() * 60
         if result["min_value"] >= result["max_value"]:
             raise ScannerConfigurationError(
                 f"{descriptor.name} / {instance_id} / {panel.label}: "

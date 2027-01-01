@@ -227,6 +227,30 @@ class InstrumentScannerWindowTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.application = QApplication.instance() or QApplication([])
 
+    def test_field_rate_display_and_saved_per_minute_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = _write_instrument(root / "system_instruments")
+            manifest = MANIFEST.replace('unit = "K"', 'unit = "Oe"').replace("temperature", "field")
+            (directory / "instrument.toml").write_text(manifest, encoding="utf-8")
+            with patch("instrument_scanner.QTimer.singleShot"):
+                window = InstrumentScannerWindow(root / "configs", root / "system_instruments")
+            self.addCleanup(window.close)
+            descriptor = window.descriptors[0]
+            window._scan_completed([VisaScanResult("GPIB0::1::INSTR", "TEST,CTRL,1")])
+            window._add_instance(descriptor)
+            instance = window._instrument_pages[descriptor.id]["instances"][0]
+            resource = instance["resource"]
+            resource.setCurrentIndex(resource.findData("GPIB0::1::INSTR"))
+            fields = instance["panels"][0]["fields"]
+            self.assertAlmostEqual(fields["max_rate_per_minute"].value(), 10 / 60)
+            fields["default_rate_per_minute"].setValue(0.1)
+            window.pages.setCurrentIndex(window.review_page_index)
+            plan = window._build_save_plan()
+            panel = tomllib.loads(plan.writes[0].text)["instances"][0]["panels"][0]
+            self.assertEqual(panel["default_rate_per_minute"], 6)
+            self.assertEqual(panel["max_rate_per_minute"], 10)
+
     def test_successful_save_closes_scanner_without_an_extra_confirmation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

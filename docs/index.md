@@ -22,7 +22,7 @@ hide:
     <pre><code><span class="olc-keyword"># 1. 用树状 SEQ 编排变温、扫场与测量</span>
 T Set Temperature 10 K at 5 K/min
 T Wait For Temperature
-T Scan Field -1 T to 1 T in 21 steps at 0.5 T/min, Settle
+T Scan Field -1 T to 1 T in 21 steps at 0.005 T/s, Settle
 T     Measure
 T End Scan
 T End Sequence

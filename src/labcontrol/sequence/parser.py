@@ -59,7 +59,7 @@ _SET_TEMPERATURE = re.compile(
 )
 _SET_FIELD = re.compile(
     rf"^Set\s+Field\s+(?P<target>{NUMBER})\s*(?P<unit>T|Oe)\s+at\s+"
-    rf"(?P<rate>{NUMBER})\s*(?P<rate_unit>T|Oe)/min$",
+    rf"(?P<rate>{NUMBER})\s*(?P<rate_unit>T|Oe)/s$",
     re.IGNORECASE,
 )
 _SCAN_TEMPERATURE = re.compile(
@@ -82,7 +82,7 @@ _SCAN_TEMPERATURE_LIST = re.compile(
 _SCAN_FIELD = re.compile(
     rf"^Scan\s+Field\s+(?:from\s+)?(?P<start>{NUMBER})\s*(?P<unit>T|Oe)\s+(?:to|through)\s+"
     rf"(?P<stop>{NUMBER})\s*(?P<stop_unit>T|Oe)\s+in\s+(?P<steps>\d+)\s+steps\s+at\s+"
-    rf"(?P<rate>{NUMBER})\s*(?P<rate_unit>T|Oe)/min\s*,?\s*(?P<mode>Settle|Sweep)"
+    rf"(?P<rate>{NUMBER})\s*(?P<rate_unit>T|Oe)/s\s*,?\s*(?P<mode>Settle|Sweep)"
     r"(?:\s*,\s*(?P<nearest_polarity>Nearest\s+(?:\+/-|±)\s+Polarity))?$",
     re.IGNORECASE,
 )
@@ -857,7 +857,7 @@ def format_command(command: Command, *, preserve_raw: bool = True) -> str:
         decimals = field_decimals(unit)
         return (
             f"Set Field {_format_number(p.get('target', 0.0), decimals)} {unit} at "
-            f"{_format_number(p.get('rate', 5000.0), decimals)} {unit}/min"
+            f"{_format_number(p.get('rate', 50.0), decimals)} {unit}/s"
         )
     if command.type is CommandType.SCAN_TEMPERATURE:
         point_mode = str(p.get("point_mode", "Linear")).casefold()
@@ -887,7 +887,7 @@ def format_command(command: Command, *, preserve_raw: bool = True) -> str:
         return (
             f"Scan Field {_format_number(p.get('start', 0.0), decimals)} {unit} to "
             f"{_format_number(p.get('stop', 10000.0), decimals)} {unit} in {int(p.get('steps', 11))} steps at "
-            f"{_format_number(p.get('rate', 5000.0), decimals)} {unit}/min, {p.get('mode', 'Settle')}"
+            f"{_format_number(p.get('rate', 50.0), decimals)} {unit}/s, {p.get('mode', 'Settle')}"
             f"{polarity_suffix}"
         )
     if command.type is CommandType.SCAN_TIME:

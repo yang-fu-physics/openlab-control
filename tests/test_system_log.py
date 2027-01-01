@@ -49,6 +49,13 @@ def log_rows(path):
 
 
 class SystemLogRecorderTests(unittest.TestCase):
+    def test_field_log_converts_rate_to_seconds(self):
+        config = load_simulated_config()
+        field = next(f for f in system_log_fields(config) if f.id == "field.control:main:rate_per_minute")
+        snapshot = SimpleNamespace(controls={"main": InstrumentControlState(rate_per_minute=3000.0)})
+        self.assertIn("Rate(Oe/s)", field.column)
+        self.assertEqual(float(field.value({"field": snapshot}, 0)), 50)
+
     def test_selected_cached_values_and_same_name_append_without_duplicate_header(self):
         config, snapshots = log_fixture()
         with tempfile.TemporaryDirectory() as directory:

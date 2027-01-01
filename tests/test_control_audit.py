@@ -19,7 +19,7 @@ from labcontrol.events import EventManager
 from labcontrol.instrument_manager import InstrumentManager
 from labcontrol.instruments.base import InstrumentError, InstrumentWarning
 from labcontrol.measurement.service import MeasurementModuleService
-from labcontrol.models import InstrumentActivity, RunState, Severity, StabilityState
+from labcontrol.models import InstrumentActivity, InstrumentKind, RunState, Severity, StabilityState
 from labcontrol.sequence.engine import SequenceEngine
 from labcontrol.sequence.model import Command, CommandType, SequenceDocument
 from labcontrol.ui.main_window import MainWindow
@@ -46,11 +46,23 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         self.modules = MeasurementModuleService((), events, self.manager)
         self.engine = SequenceEngine(self.config, self.manager, events, self.logger, self.modules)
 
+    async def test_field_set_and_scan_use_seconds_with_per_minute_driver(self):
+        for unit, speed in [("T", 0.005), ("Oe", 50.0)]:
+            params = {"unit": unit, "rate": speed}
+            panel, _, rate = self.engine._set_parameters(Command(CommandType.SET_FIELD, params))
+            self.assertEqual(rate, 3000.0)
+            scan = Command(CommandType.SCAN_FIELD, dict(params, start=0, stop=1, steps=2))
+            _, rate, _ = self.engine._scan_parameters(scan, InstrumentKind.FIELD)
+            self.assertEqual(rate, 3000.0)
+            del scan.params["rate"]
+            _, rate, _ = self.engine._scan_parameters(scan, InstrumentKind.FIELD)
+            self.assertEqual(rate, panel.default_rate_per_minute)
+
     async def test_stop_during_last_child_prevents_sweep_endpoint_write(self) -> None:
         scan = Command(
             CommandType.SCAN_TEMPERATURE,
             {"start": 300, "stop": 120, "steps": 2, "rate": 5, "mode": "Sweep"},
-            [Command(CommandType.SET_FIELD, {"target": 100, "rate": 500})],
+            [Command(CommandType.SET_FIELD, {"target": 100, "rate": 5})],
         )
         field = self.manager.instruments["field"]
         field.set_target = AsyncMock(side_effect=lambda *a, **kw: self.engine.request_stop())
@@ -180,9 +192,9 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         self.manager.set_target = AsyncMock(return_value=True)
         first = Command(CommandType.SET_TEMPERATURE, {"target": 290, "rate": 5})
         for invalid in (
-            Command(CommandType.SET_FIELD, {"target": 10, "rate": 0.1, "unit": "T"}),
+            Command(CommandType.SET_FIELD, {"target": 10, "rate": 0.001, "unit": "T"}),
             Command(CommandType.SCAN_FIELD, {"start": 0, "stop": 10, "steps": 2,
-                                             "rate": 0.1, "unit": "T"}),
+                                             "rate": 0.001, "unit": "T"}),
         ):
             with self.subTest(command=invalid.type):
                 result = await self.engine.run(SequenceDocument([first, invalid]))
@@ -376,7 +388,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nearest_polarity_preflight_checks_negative_path(self) -> None:
         scan = Command(CommandType.SCAN_FIELD, {
-            "start": 100, "stop": 200, "steps": 2, "rate": 500,
+            "start": 100, "stop": 200, "steps": 2, "rate": 5,
             "unit": "Oe", "nearest_polarity": True,
         })
         validate = self.manager.validate_target
@@ -606,7 +618,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         self.modules.measure_all = AsyncMock()
         scan = Command(
             CommandType.SCAN_FIELD,
-            {"start": 0.0, "stop": 10.0, "steps": 2, "rate": 500.0, "unit": "Oe", "mode": "Sweep"},
+            {"start": 0.0, "stop": 10.0, "steps": 2, "rate": 5.0, "unit": "Oe", "mode": "Sweep"},
             [Command(CommandType.MEASURE)],
         )
 
@@ -659,7 +671,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
     async def test_preflight_rejects_broken_missing_and_cyclic_called_sequences_before_write(self) -> None:
         root = self.config.project_root
         bad_sub = root / "bad_sub.seq"
-        bad_sub.write_text("T Set Field 100 Oe at 0 Oe/min\nT End Sequence\n", encoding="utf-8")
+        bad_sub.write_text("T Set Field 100 Oe at 0 Oe/s\nT End Sequence\n", encoding="utf-8")
         cycle_a = root / "cycle_a.seq"
         cycle_b = root / "cycle_b.seq"
         cycle_a.write_text("T Call Sequence cycle_b.seq\nT End Sequence\n", encoding="utf-8")
@@ -884,13 +896,13 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
             ),
             (
                 "field",
-                Command(CommandType.SET_FIELD, {"target": 1.0, "rate": 0.5, "unit": "T"}),
+                Command(CommandType.SET_FIELD, {"target": 1.0, "rate": 0.005, "unit": "T"}),
             ),
             (
                 "field",
                 Command(
                     CommandType.SCAN_FIELD,
-                    {"start": 0.0, "stop": 1.0, "steps": 2, "rate": 0.5, "unit": "T"},
+                    {"start": 0.0, "stop": 1.0, "steps": 2, "rate": 0.005, "unit": "T"},
                 ),
             ),
         ):
@@ -1090,7 +1102,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                         "start": 100.0,
                         "stop": 400.12,
                         "steps": 3,
-                        "rate": 500.0,
+                        "rate": 5.0,
                         "unit": "Oe",
                         "nearest_polarity": True,
                     },
@@ -1105,7 +1117,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                         "start": 100.0,
                         "stop": 500.04,
                         "steps": 3,
-                        "rate": 500.0,
+                        "rate": 5.0,
                         "unit": "Oe",
                         "nearest_polarity": True,
                     },
@@ -1120,7 +1132,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                         "start": 100.0,
                         "stop": 500.1,
                         "steps": 3,
-                        "rate": 500.0,
+                        "rate": 5.0,
                         "unit": "Oe",
                         "nearest_polarity": True,
                     },
@@ -1676,7 +1688,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         field.backend._target = 0.0
         await self.manager.poll_all()
         doc = SequenceDocument([
-            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 50.0, "unit": "Oe"}),
             Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.2}),
             Command(CommandType.MEASURE),
         ])
@@ -1817,7 +1829,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
 
         self.modules.execute_sequence_command = AsyncMock(side_effect=long_module_command)
         doc = SequenceDocument([
-            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 50.0, "unit": "Oe"}),
             Command(
                 CommandType.MODULE_COMMAND,
                 {},
@@ -1939,7 +1951,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
         field.backend._target = 0.0
         await self.manager.poll_all()
         doc = SequenceDocument([
-            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 50.0, "unit": "Oe"}),
             Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.2}),
             Command(CommandType.MEASURE),
         ])
@@ -2058,7 +2070,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
             side_effect=module_command_during_warning
         )
         doc = SequenceDocument([
-            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.SET_FIELD, {"target": 500.0, "rate": 50.0, "unit": "Oe"}),
             Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.0}),
             Command(
                 CommandType.MODULE_COMMAND,
@@ -2213,7 +2225,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
                 "start": 0.0,
                 "stop": 500.0,
                 "steps": 2,
-                "rate": 5000.0,
+                "rate": 50.0,
                 "unit": "Oe",
                 "mode": "Sweep",
             },
@@ -2371,7 +2383,7 @@ class ControlAuditTests(unittest.IsolatedAsyncioTestCase):
 
         doc = SequenceDocument([
             Command(CommandType.WAIT, {"wait_field": True, "seconds": 0.0}),
-            Command(CommandType.SET_FIELD, {"target": 300.0, "rate": 5000.0, "unit": "Oe"}),
+            Command(CommandType.SET_FIELD, {"target": 300.0, "rate": 50.0, "unit": "Oe"}),
             Command(CommandType.MEASURE),
         ])
         with patch.object(

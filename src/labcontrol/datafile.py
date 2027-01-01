@@ -25,6 +25,7 @@ from . import __version__
 from .config import AppConfig
 from .api.journal import RunFileJournal
 from .events import EventManager
+from .units import rate_factor, rate_unit
 from .formatting import control_decimals, fixed_number
 from .models import InstrumentKind, InstrumentMetric, InstrumentSnapshot, EventNotice, Severity
 from .measurement.manifest import ModuleDescriptor
@@ -639,7 +640,7 @@ class DatRunLogger:
                 prefix = panel.key
                 unit = instrument.reading(panel.reading).unit
                 unit_suffix = f"({unit})" if unit else ""
-                rate_suffix = f"({unit}/min)" if unit else ""
+                rate_suffix = f"({rate_unit(unit)})" if unit else ""
                 columns.extend(
                     [
                         f"{prefix}.Current{unit_suffix}",
@@ -803,7 +804,7 @@ class DatRunLogger:
                             ""
                             if state.rate_per_minute is None
                             else self._format_control_setting(
-                                state.rate_per_minute,
+                                state.rate_per_minute / rate_factor(reading.unit),
                                 current_decimals,
                                 panel.rate_decimals,
                             )

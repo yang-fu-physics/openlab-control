@@ -1,9 +1,18 @@
 """框架内部允许的显式单位换算。
 
-目前只在 Tesla 与 Oersted 间换算；未知组合必须报错，不能在真实仪表控制前静默猜测单位。
+磁场使用 Tesla 或 Oersted，显示和序列速率按秒，驱动接口按分钟；未知组合必须报错，不能在真实仪表控制前静默猜测单位。
 """
 
 from __future__ import annotations
+
+
+def rate_factor(unit: str) -> int:
+    """Multiply a displayed rate by this factor for the per-minute driver API."""
+    return 60 if unit.strip().lower() in {"t", "oe"} else 1
+
+
+def rate_unit(unit: str) -> str:
+    return f"{unit}/s" if rate_factor(unit) == 60 else f"{unit}/min"
 
 
 class UnitConversionError(ValueError):

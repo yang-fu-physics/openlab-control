@@ -426,7 +426,7 @@ class DatafileTests(unittest.TestCase):
                         "field": InstrumentControlState(
                             current=12.3456,
                             target=100.0,
-                            rate_per_minute=0.001,
+                            rate_per_minute=0.06,
                             activity=InstrumentActivity.MOVING,
                         ),
                     },
@@ -469,7 +469,7 @@ class DatafileTests(unittest.TestCase):
             status = paths.instrument_status_file.read_text(encoding="utf-8")
             row = next(csv.DictReader(status.split("[Data]\n", 1)[1].splitlines()))
             self.assertEqual(row["temp_primary.field.Current(Oe)"], "12.35")
-            self.assertEqual(row["temp_primary.field.Rate(Oe/min)"], "0.001")
+            self.assertEqual(row["temp_primary.field.Rate(Oe/s)"], "0.001")
             self.assertEqual(row["field_primary.temp.Current(K)"], "4.123")
             self.assertEqual(row["field_primary.temp.Target(K)"], "4.1234")
             temp_primary_undeclared = replace(
@@ -508,7 +508,7 @@ class DatafileTests(unittest.TestCase):
                         "field": InstrumentControlState(
                             current=12.3456,
                             target=12.345,
-                            rate_per_minute=0.001,
+                            rate_per_minute=0.06,
                             activity=InstrumentActivity.MOVING,
                         ),
                     },
@@ -542,7 +542,7 @@ class DatafileTests(unittest.TestCase):
             )
             self.assertEqual(row_undeclared["temp_primary.field.Current(Oe)"], "12.35")
             self.assertEqual(row_undeclared["temp_primary.field.Target(Oe)"], "12.345")
-            self.assertEqual(row_undeclared["temp_primary.field.Rate(Oe/min)"], "0.001")
+            self.assertEqual(row_undeclared["temp_primary.field.Rate(Oe/s)"], "0.001")
             self.assertEqual(row_undeclared["field_primary.temp.Current(K)"], "4.123")
             self.assertEqual(row_undeclared["field_primary.temp.Target(K)"], "4.1234")
             self.assertEqual(row_undeclared["field_primary.temp.Rate(K/min)"], "0.0005")
@@ -562,7 +562,7 @@ class DatafileTests(unittest.TestCase):
                         "field": InstrumentControlState(
                             current=10.0,
                             target=1.00000000000025,
-                            rate_per_minute=0.000001,
+                            rate_per_minute=0.00006,
                             activity=InstrumentActivity.MOVING,
                         ),
                     },
@@ -582,8 +582,8 @@ class DatafileTests(unittest.TestCase):
             row_tiny = next(csv.DictReader(status_tiny.split("[Data]\n", 1)[1].splitlines()))
             self.assertEqual(row_tiny["temp_primary.field.Current(Oe)"], "10")
             self.assertEqual(float(row_tiny["temp_primary.field.Target(Oe)"]), 1.00000000000025)
-            self.assertEqual(float(row_tiny["temp_primary.field.Rate(Oe/min)"]), 0.000001)
-            self.assertNotEqual(row_tiny["temp_primary.field.Rate(Oe/min)"], "0")
+            self.assertEqual(float(row_tiny["temp_primary.field.Rate(Oe/s)"]), 0.000001)
+            self.assertNotEqual(row_tiny["temp_primary.field.Rate(Oe/s)"], "0")
 
     def test_compact_duplicate_module_columns_use_instance_names(
         self,

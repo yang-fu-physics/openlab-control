@@ -869,7 +869,7 @@ class InstrumentPanelTests(unittest.TestCase):
         self.assertIn("Target 299.900 K", temperature_panel.detail_label.text())
         self.assertEqual(field_panel.value_label.text(), "123.456 Oe")
         self.assertIn("Target 200.000 Oe", field_panel.detail_label.text())
-        self.assertIn("5000.000 Oe/min", field_panel.detail_label.text())
+        self.assertIn("83.333 Oe/s", field_panel.detail_label.text())
         temperature_panel.close()
         field_panel.close()
 
@@ -895,6 +895,14 @@ class InstrumentPanelTests(unittest.TestCase):
         )
         self.assertEqual(temperature_dialog.target_input.decimals(), 3)
         self.assertEqual(field_dialog.target_input.decimals(), 2)
+        self.assertEqual(field_dialog.rate_input.suffix(), " Oe/s")
+        self.assertEqual(field_dialog.rate_input.maximum(), 166.66)
+        self.assertEqual(temperature_dialog.rate_input.suffix(), " K/min")
+        requests = []
+        field_dialog.setRequested.connect(lambda *args: requests.append(args))
+        field_dialog.rate_input.setValue(50)
+        field_dialog._emit_set()
+        self.assertEqual(requests[0][-1], 3000)
 
         spec = SPECS_BY_TYPE[CommandType.SET_FIELD]
         command = spec.create()
@@ -910,7 +918,7 @@ class InstrumentPanelTests(unittest.TestCase):
         scan_dialog.inputs["unit"].setCurrentText("T")
         self.assertAlmostEqual(scan_dialog.inputs["start"].value(), 0.0)
         self.assertAlmostEqual(scan_dialog.inputs["stop"].value(), 1.0)
-        self.assertAlmostEqual(scan_dialog.inputs["rate"].value(), 0.5)
+        self.assertAlmostEqual(scan_dialog.inputs["rate"].value(), 0.005)
         polarity = scan_dialog.inputs["nearest_polarity"]
         self.assertIsInstance(polarity, QCheckBox)
         self.assertFalse(polarity.isChecked())
@@ -1001,11 +1009,11 @@ class InstrumentPanelTests(unittest.TestCase):
         )
         self.assertAlmostEqual(field_dialog.inputs["target"].minimum(), -90000.0)
         self.assertAlmostEqual(field_dialog.inputs["target"].maximum(), 90000.0)
-        self.assertAlmostEqual(field_dialog.inputs["rate"].maximum(), 10000.0)
+        self.assertAlmostEqual(field_dialog.inputs["rate"].maximum(), 166.66)
         field_dialog.inputs["unit"].setCurrentText("T")
         self.assertAlmostEqual(field_dialog.inputs["target"].minimum(), -9.0)
         self.assertAlmostEqual(field_dialog.inputs["target"].maximum(), 9.0)
-        self.assertAlmostEqual(field_dialog.inputs["rate"].maximum(), 1.0)
+        self.assertAlmostEqual(field_dialog.inputs["rate"].maximum(), 0.016666)
         self.assertIn("-9.000000 to 9.000000 T", field_dialog.limit_label.text())
 
         field_scan_spec = SPECS_BY_TYPE[CommandType.SCAN_FIELD]
@@ -1017,7 +1025,7 @@ class InstrumentPanelTests(unittest.TestCase):
         for name in ("start", "stop"):
             self.assertAlmostEqual(field_scan_dialog.inputs[name].minimum(), -90000.0)
             self.assertAlmostEqual(field_scan_dialog.inputs[name].maximum(), 90000.0)
-        self.assertAlmostEqual(field_scan_dialog.inputs["rate"].maximum(), 10000.0)
+        self.assertAlmostEqual(field_scan_dialog.inputs["rate"].maximum(), 166.66)
 
         temperature_dialog.close()
         temperature_scan_dialog.close()

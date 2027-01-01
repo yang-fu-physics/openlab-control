@@ -11,6 +11,7 @@ from typing import Mapping
 
 from .config import AppConfig
 from .datafile import LABVIEW_UNIX_OFFSET_SECONDS
+from .units import rate_factor, rate_unit
 from .formatting import fixed_number
 from .models import InstrumentKind, InstrumentSnapshot
 
@@ -40,6 +41,8 @@ class SystemLogField:
             _, panel_id, attribute = self.key.split(":")
             state = snapshot.controls.get(panel_id)
             value = None if state is None else getattr(state, attribute)
+            if attribute == "rate_per_minute" and value is not None:
+                value /= rate_factor(self.unit.partition("/")[0])
         elif self.key.startswith("metric:"):
             metric = snapshot.metrics.get(self.key.split(":", 1)[1])
             value = None if metric is None else metric.value
@@ -67,7 +70,7 @@ def system_log_fields(config: AppConfig) -> tuple[SystemLogField, ...]:
             for key, label, unit, decimals in (
                 ("current", "Current", reading.unit, reading.decimals),
                 ("target", "Target", reading.unit, reading.decimals),
-                ("rate_per_minute", "Rate", f"{reading.unit}/min" if reading.unit else "", panel.rate_decimals),
+                ("rate_per_minute", "Rate", rate_unit(reading.unit) if reading.unit else "", panel.rate_decimals),
                 ("activity", "Activity", "", None),
                 ("stability", "Stability", "", None),
                 ("ready", "Ready", "", None),
