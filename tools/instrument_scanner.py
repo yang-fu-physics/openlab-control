@@ -67,7 +67,7 @@ from labcontrol.instruments.manifest import (  # noqa: E402
     SystemInstrumentDescriptor,
     load_instrument_manifest,
 )
-from labcontrol.units import rate_factor, rate_unit  # noqa: E402
+from labcontrol.units import driver_rate, rate_factor, rate_limit, rate_unit  # noqa: E402
 from labcontrol.ui.theme import apply_light_theme  # noqa: E402
 from labcontrol.ui.widgets import PrecisionDoubleSpinBox  # noqa: E402
 
@@ -1712,8 +1712,9 @@ class InstrumentScannerWindow(QMainWindow):
                         decimals = panel.rate_decimals
                     value = float(saved.get(key, default))
                     if key.endswith("_per_minute") and rate_factor(unit) == 60:
-                        box = self._number_box(round(value / 60, decimals), decimals=decimals)
-                        box.setProperty("originalRate", value)
+                        displayed = rate_limit(value, unit, decimals)
+                        box = self._number_box(displayed, decimals=decimals)
+                        box.setProperty("originalRate", (displayed, value))
                     else:
                         box = self._number_box(value, decimals=decimals)
                     panel_fields[key] = box
@@ -1968,12 +1969,14 @@ class InstrumentScannerWindow(QMainWindow):
                 ].value(),
             }
         )
+        unit = descriptor.reading(result["reading"]).unit
         for key in ("default_rate_per_minute", "max_rate_per_minute", "stability_max_slope_per_minute"):
             box = fields[key]
             original = box.property("originalRate")
             if original is not None:
                 # Preserve the stored value when a repeating decimal was only displayed.
-                result[key] = original if box.value() == round(original / 60, box.decimals()) else box.value() * 60
+                displayed, stored = original
+                result[key] = stored if box.value() == displayed else driver_rate(box.value(), unit)
         if result["min_value"] >= result["max_value"]:
             raise ScannerConfigurationError(
                 f"{descriptor.name} / {instance_id} / {panel.label}: "

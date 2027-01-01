@@ -51,7 +51,7 @@ from ..module_commands import (
 )
 from ..sequence.model import Command, CommandSpec, CommandType, command_decimals
 from ..sequence.parser import format_temperature_points, parse_temperature_points
-from ..units import UnitConversionError, convert_value, rate_factor, rate_unit
+from ..units import UnitConversionError, convert_value, driver_rate, rate_factor, rate_limit, rate_unit
 from .scaling import scaled, scaled_text
 from .window_sizing import fit_initial_window_width
 from .widgets import PrecisionDoubleSpinBox
@@ -59,14 +59,6 @@ from .widgets import PrecisionDoubleSpinBox
 
 TEMPERATURE_COMMANDS = {CommandType.SET_TEMPERATURE, CommandType.SCAN_TEMPERATURE}
 FIELD_COMMANDS = {CommandType.SET_FIELD, CommandType.SCAN_FIELD}
-
-
-def _rate_limit(per_minute: float, unit: str, decimals: int) -> float:
-    # Qt rounds the maximum to the nearest tick, which can exceed a field limit.
-    if rate_factor(unit) == 1:
-        return per_minute
-    scale = 10 ** decimals
-    return math.floor(per_minute * scale / 60) / scale
 
 
 class CommandDialog(QDialog):
@@ -795,7 +787,7 @@ class CommandDialog(QDialog):
                 widget.setToolTip(limit_tooltip)
         rate_input = self.inputs.get("rate")
         if isinstance(rate_input, QDoubleSpinBox):
-            maximum_rate = _rate_limit(maximum_rate, unit, rate_input.decimals())
+            maximum_rate = rate_limit(maximum_rate, unit, rate_input.decimals())
             smallest_rate = min(10 ** -rate_input.decimals(), maximum_rate)
             rate_input.setRange(smallest_rate, maximum_rate)
             rate_input.setToolTip(limit_tooltip)
@@ -982,7 +974,7 @@ class ManualControlDialog(QDialog):
         self.rate_input = QDoubleSpinBox()
         self.rate_input.setDecimals(rate_precision)
         self.rate_input.setRange(
-            10 ** -rate_precision, _rate_limit(panel.max_rate_per_minute, self.reading.unit, rate_precision)
+            10 ** -rate_precision, rate_limit(panel.max_rate_per_minute, self.reading.unit, rate_precision)
         )
         self.rate_input.setSuffix(f" {rate_unit(self.reading.unit)}")
         self.rate_input.setValue(panel.default_rate_per_minute / rate_factor(self.reading.unit))
@@ -1052,7 +1044,7 @@ class ManualControlDialog(QDialog):
             self.config.id,
             self.panel.control_id,
             self.target_input.value(),
-            self.rate_input.value() * rate_factor(self.reading.unit),
+            driver_rate(self.rate_input.value(), self.reading.unit),
         )
 
     def update_snapshot(self, snapshot: InstrumentSnapshot) -> None:

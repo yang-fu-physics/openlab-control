@@ -897,6 +897,16 @@ class InstrumentPanelTests(unittest.TestCase):
         self.assertEqual(field_dialog.target_input.decimals(), 2)
         self.assertEqual(field_dialog.rate_input.suffix(), " Oe/s")
         self.assertEqual(field_dialog.rate_input.maximum(), 166.66)
+        exact_limit = ManualControlDialog(
+            field_config, replace(field_config.panel("main"), max_rate_per_minute=17.4)
+        )
+        self.assertEqual(exact_limit.rate_input.maximum(), 0.29)
+        requests = []
+        exact_limit.setRequested.connect(lambda *args: requests.append(args))
+        exact_limit.rate_input.setValue(0.27)
+        exact_limit._emit_set()
+        self.assertEqual(requests[0][-1], 16.2)
+        exact_limit.close()
         self.assertEqual(temperature_dialog.rate_input.suffix(), " K/min")
         requests = []
         field_dialog.setRequested.connect(lambda *args: requests.append(args))

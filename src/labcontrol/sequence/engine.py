@@ -31,7 +31,7 @@ from ..models import InstrumentActivity, InstrumentKind, EventNotice, RunProgres
 from ..measurement.service import MeasurementModuleService
 from ..module_commands import resolve_module_scan_points
 from ..instrument_manager import InstrumentManager
-from ..units import UnitConversionError, convert_value, rate_factor
+from ..units import UnitConversionError, convert_value, driver_rate
 from .model import (
     Command,
     CommandType,
@@ -671,7 +671,7 @@ class SequenceEngine:
         return (
             panel,
             convert_value(float(p.get("target", default_target)), source, unit),
-            convert_value(float(p.get("rate", default_rate)), source, unit) * rate_factor(unit),
+            driver_rate(convert_value(float(p.get("rate", default_rate)), source, unit), unit),
         )
 
     def _scan_parameters(
@@ -692,7 +692,9 @@ class SequenceEngine:
             )
         rate = panel.default_rate_per_minute
         if "rate" in p:
-            rate = convert_value(float(p["rate"]), source_unit, instrument_unit) * rate_factor(instrument_unit)
+            rate = driver_rate(
+                convert_value(float(p["rate"]), source_unit, instrument_unit), instrument_unit
+            )
         point_mode = (
             str(p.get("point_mode", "Linear")).casefold()
             if kind is InstrumentKind.TEMPERATURE

@@ -243,12 +243,12 @@ class InstrumentScannerWindowTests(unittest.TestCase):
             resource = instance["resource"]
             resource.setCurrentIndex(resource.findData("GPIB0::1::INSTR"))
             fields = instance["panels"][0]["fields"]
-            self.assertAlmostEqual(fields["max_rate_per_minute"].value(), 10 / 60)
-            fields["default_rate_per_minute"].setValue(0.1)
+            self.assertEqual(fields["max_rate_per_minute"].value(), 0.166666666)
+            fields["default_rate_per_minute"].setValue(fields["max_rate_per_minute"].value())
             window.pages.setCurrentIndex(window.review_page_index)
             plan = window._build_save_plan()
             panel = tomllib.loads(plan.writes[0].text)["instances"][0]["panels"][0]
-            self.assertEqual(panel["default_rate_per_minute"], 6)
+            self.assertAlmostEqual(panel["default_rate_per_minute"], 9.99999996, places=9)
             self.assertEqual(panel["max_rate_per_minute"], 10)
 
     def test_successful_save_closes_scanner_without_an_extra_confirmation(self):

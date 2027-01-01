@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 
 def rate_factor(unit: str) -> int:
     """Multiply a displayed rate by this factor for the per-minute driver API."""
@@ -13,6 +15,21 @@ def rate_factor(unit: str) -> int:
 
 def rate_unit(unit: str) -> str:
     return f"{unit}/s" if rate_factor(unit) == 60 else f"{unit}/min"
+
+
+def driver_rate(value: float, unit: str) -> float:
+    """Preserve exact decimal ceilings, e.g. 0.27 Oe/s is 16.2 Oe/min."""
+    if rate_factor(unit) == 1:
+        return value
+    return float(Decimal(str(value)) * 60)
+
+
+def rate_limit(per_minute: float, unit: str, decimals: int) -> float:
+    """Round a field limit down to the last selectable tick, preserving exact ticks."""
+    if rate_factor(unit) == 1:
+        return per_minute
+    scale = 10 ** decimals
+    return int(Decimal(str(per_minute)) * scale / 60) / scale
 
 
 class UnitConversionError(ValueError):
