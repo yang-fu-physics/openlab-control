@@ -2438,6 +2438,7 @@
 <p>规则要点：</p>
 <ul>
 <li>实例只能启用/关闭作者清单中声明好的固定面板；</li>
+<li>磁场速率和斜率在界面、序列及数据列中使用 Oe/s 或 T/s，温度使用 K/min。配置文件和驱动接口中的 <code>_per_minute</code> 字段仍按分钟计。磁场序列只接受每秒单位。</li>
 <li>温度和磁场控制面板的 <code>stability_check_slope</code> 默认为 <code>false</code>，包括未写该字段的旧配置。设为 <code>true</code> 后，斜率上限和采样窗口参与判稳。容差、驻留时间、超时和仪表状态始终生效。</li>
 <li>全部已启用面板的全局 <code>order</code> 必须从 1 开始连续且不重复；</li>
 <li><code>role</code> 只能是 <code>none</code>、<code>sample_temp</code> 或 <code>field</code>，后两者全局各最多 1 个，且只能赋给支持对应类型的 <code>controller</code> 面板。</li>
